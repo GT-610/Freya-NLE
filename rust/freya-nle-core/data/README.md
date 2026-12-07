@@ -6,11 +6,8 @@ code page commonly called Shift-JIS), and some tools write UTF-8. Rust ships no 
 does not take a decoding dependency for one file format, so the two
 double-byte maps are generated once and committed here.
 
-Regenerate with Python 3 from the repository root:
-
-```sh
-python tools/gen_exo_encoding_tables.py
-```
+To rebuild one, encode every valid lead/trail pair with Python 3's `gbk` or
+`cp932` codec and write the results in the layout below.
 
 ## Format
 

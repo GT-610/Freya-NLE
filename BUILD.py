@@ -1848,8 +1848,8 @@ class XcodeBuilder(PlatformBuilder):
     # refuses a bundle whose real floor is higher than this, so the plist can
     # never promise an older system than the contents support.
     DEPLOYMENT_TARGET = "12.0"
-    # App icon in the bundle. `tools/gen_app_icon.py` writes it from the same
-    # SVG that produces the Windows ICO.
+    # App icon in the bundle, built from the same SVG that produces the Windows
+    # ICO.
     APP_ICON_NAME = "icon.icns"
 
     def platform_architecture(self) -> str:
@@ -2211,13 +2211,8 @@ class XcodeBuilder(PlatformBuilder):
         self.run_cmd(["codesign", "--verify", "--deep", "--strict", str(app)])
 
     def copy_app_icon(self, resources: Path):
-        """Install the bundle icon, generating it from the SVG when absent."""
+        """Install the bundle icon the repository ships."""
         icon = self.config.source_dir / "assets" / self.APP_ICON_NAME
-        if not icon.is_file():
-            generator = self.config.source_dir / "tools" / "gen_app_icon.py"
-            if generator.is_file():
-                self.logger.log("Generating the macOS icon from assets/icon.svg")
-                self.run_cmd([sys.executable, str(generator)], force_host=True)
         if not icon.is_file():
             self.logger.log("No macOS icon available; the bundle will use the default")
             return

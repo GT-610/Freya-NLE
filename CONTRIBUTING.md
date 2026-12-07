@@ -70,8 +70,6 @@ effect-packages/ - native, installable effect and object packages
 assets/        - icons, screenshots, and other shipped resources
 i18n/          - effect-metadata translations and translated READMEs
 tests/         - build metadata checks (Python)
-tools/         - repository utilities
-no-gpu-probes/ - standalone probes used to measure GPU-support decisions
 ```
 
 ## Adding Effects or Objects

@@ -158,8 +158,8 @@ A CPU adapter is not merely slow: on a host whose only adapter is
 `Microsoft Basic Render Driver` (WARP, `DeviceType::Cpu`), compiling the
 compositor shader kills the process instead of returning an error, so `gpu.rs`
 checks for a GPU-backed adapter first and exits naming the adapters it found.
-[`../../no-gpu-probes/README.md`](../../no-gpu-probes/README.md) is the record of
-what was measured, layer by layer, and worth reading before changing that gate.
+That was measured layer by layer on a WARP-only host, so keep the gate unless a
+replacement has been measured on one too.
 
 ### Commands
 

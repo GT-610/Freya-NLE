@@ -3,9 +3,8 @@
 //! AviUtl stores `.exo` strings in the operating system's ANSI code page. The
 //! Chinese translation packs write GBK, Japanese installs write Shift-JIS, and
 //! a few tools write UTF-8. Rust ships no multi-byte Asian codec, so the two
-//! double-byte maps are committed as generated tables; see
-//! `tools/gen_exo_encoding_tables.py` for how they are produced and
-//! `data/README.md` for what each index means.
+//! double-byte maps are committed as generated tables; see `data/README.md` for
+//! how they are produced and what each index means.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
