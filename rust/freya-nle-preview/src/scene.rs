@@ -56,9 +56,9 @@ impl PreviewPlanner {
     /// Separate from [`Self::new`] because a session restored from a backup is
     /// unsaved and has no project file, but its media still sits beside the
     /// project the backup was taken from.
-    pub fn with_media_directory(document: &ProjectDocument, directory: Option<PathBuf>) -> Self {
+    pub fn with_media_directory(_document: &ProjectDocument, directory: Option<PathBuf>) -> Self {
         Self {
-            plans: build_render_plans(document),
+            plans: BTreeMap::new(),
             project_directory: directory,
             native_definitions: BTreeMap::new(),
             known_objects: BTreeSet::new(),
@@ -93,16 +93,32 @@ impl PreviewPlanner {
     /// [`Self::with_media_directory`].
     pub fn rebuild_with_media_directory(
         &mut self,
-        document: &ProjectDocument,
+        _document: &ProjectDocument,
         directory: Option<PathBuf>,
     ) {
-        self.plans = build_render_plans(document);
+        self.plans.clear();
         self.project_directory = directory;
         // Scene problems are keyed by clip and scene ids, which only mean
         // something inside one document: another project that reuses an id
         // must still report its own broken reference. The catalog-keyed sets
         // above stay, since a package id means the same thing everywhere.
         self.warned_scene_problems.clear();
+    }
+
+    // Bake only scenes reached by preview, nesting, or audio, rather than
+    // rebuilding every unopened scene after each document revision.
+    fn scene_plan(
+        &mut self,
+        document: &ProjectDocument,
+        scene_id: i32,
+    ) -> Option<&mut SceneRenderPlan> {
+        match self.plans.entry(scene_id) {
+            std::collections::btree_map::Entry::Occupied(entry) => Some(entry.into_mut()),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let plan = SceneRenderPlan::from_document(document, scene_id).ok()?;
+                Some(entry.insert(plan))
+            }
+        }
     }
 
     pub fn build(
@@ -232,7 +248,7 @@ impl PreviewPlanner {
         }
         let current = clock.frame.floor();
         *end = (*end).min(start + (current + 1.0 - clock.frame) / frames_per_output_frame);
-        let Some(plan) = self.plans.get_mut(&scene_id) else {
+        let Some(plan) = self.scene_plan(document, scene_id) else {
             return;
         };
         let evaluated = plan.evaluate(current as i32);
@@ -314,7 +330,7 @@ impl PreviewPlanner {
                     scene.hidden_layers.clone(),
                 )
             })?;
-        let frame_plan = self.plans.get_mut(&scene_id)?.evaluate(frame);
+        let frame_plan = self.scene_plan(document, scene_id)?.evaluate(frame);
         let camera = frame_plan.camera;
         let mut planned_layers = frame_plan.layers;
         planned_layers.sort_by_key(|layer| layer.timeline_layer);
@@ -534,18 +550,6 @@ impl PreviewPlanner {
             layers: sources,
         })
     }
-}
-
-fn build_render_plans(document: &ProjectDocument) -> BTreeMap<i32, SceneRenderPlan> {
-    document
-        .scenes
-        .iter()
-        .filter_map(|scene| {
-            SceneRenderPlan::from_document(document, scene.id)
-                .ok()
-                .map(|plan| (scene.id, plan))
-        })
-        .collect()
 }
 
 fn resolve_project_path(project_directory: Option<&Path>, source: &str) -> PathBuf {
@@ -1141,6 +1145,44 @@ mod tests {
         TimelineState::from_json(&bytes)
             .expect("preview fixture parses")
             .snapshot()
+    }
+
+    #[test]
+    fn plans_are_lazy_include_nested_scenes_and_invalidate_after_edits() {
+        let mut document = document(json!({
+            "version": 3,
+            "scenes": [
+                {"id": 1, "name": "Root", "duration": 300},
+                {"id": 2, "name": "Child", "duration": 300},
+                {"id": 3, "name": "Unopened", "duration": 300}
+            ],
+            "clips": [
+                {"id": 1, "sceneId": 1, "type": "scene", "start": 0, "duration": 60,
+                 "effects": [{"id": "scene", "params": {"targetSceneId": 2}}]},
+                {"id": 2, "sceneId": 2, "type": "rect", "start": 0, "duration": 60,
+                 "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]}
+            ]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        assert!(planner.plans.is_empty());
+        let planned = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(planner.plans.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        let PreviewContent::Scene { scene } = &planned.scene.layers[0].content else {
+            panic!("child scene should be planned");
+        };
+        assert_eq!(scene.layers.len(), 1);
+
+        document.clips[1].start = 200;
+        planner.rebuild(&document, None);
+        assert!(planner.plans.is_empty());
+        let planned = planner.build(&document, 1, 0).unwrap();
+        let PreviewContent::Scene { scene } = &planned.scene.layers[0].content else {
+            panic!("child scene should still be planned");
+        };
+        assert!(scene.layers.is_empty());
+        assert_eq!(planner.plans.len(), 2);
+        assert!(planner.build(&document, 3, 0).is_some());
+        assert_eq!(planner.plans.len(), 3);
     }
 
     fn catalog_entries(directory: &str) -> Vec<(String, BTreeMap<String, Value>)> {

@@ -25,7 +25,7 @@ use freya_nle_core::api::{
     snap_scene_frame, timeline_duration as core_timeline_duration,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -109,6 +109,7 @@ pub struct TimelineClip {
     pub selected: bool,
     pub primary: bool,
     pub grouped: bool,
+    pub midpoints: Vec<i32>,
 }
 
 /// One object that is visible at the playhead, as AviUtl2's object list shows it.
@@ -384,6 +385,12 @@ impl WorkspaceModel {
     }
 
     pub fn timeline_clips(&self) -> Vec<TimelineClip> {
+        let selected: HashSet<i32> = self
+            .selection
+            .visually_selected_ids()
+            .iter()
+            .copied()
+            .collect();
         let locked_layers = self
             .selected_scene_document()
             .map(|scene| scene.locked_layers.as_slice())
@@ -404,9 +411,10 @@ impl WorkspaceModel {
                 locked: locked_layers.contains(&clip.layer),
                 control_layer_count: control_layer_count(clip),
                 clip_by_upper_object: clip.clip_by_upper_object,
-                selected: self.selection.is_visually_selected(clip.id),
+                selected: selected.contains(&clip.id),
                 primary: self.selection.primary() == Some(clip.id),
                 grouped: clip.group.is_some(),
+                midpoints: freya_nle_core::api::clip_midpoints(clip),
             })
             .collect()
     }

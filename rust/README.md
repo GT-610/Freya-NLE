@@ -48,14 +48,14 @@ whole project document.
 The raw C ABI that used to live next to the crates is gone. The Qt frontend was its only
 consumer, so every export was retired with it, the header and its contract checker left
 the tree, and the plain data the Rust pipelines share now lives in `freya-nle-core`'s
-`types` module. New integration work calls the Rust API; the
-[retirement audit](../audits/2026-10-26-qt-retirement.md) records how the surface was
-retired module by module.
+`types` module. New integration work calls the Rust API; the old surface was retired
+module by module when the Qt frontend left the tree.
 
 ## Toolchain and validation
 
-The workspace uses Rust edition 2024. `rust-toolchain.toml` pins Rust 1.100.0, and the crates'
-minimum supported Rust version matches that toolchain. Changes must pass:
+The workspace uses Rust edition 2024. `rust-toolchain.toml` pins the 1.100 release line, so a
+patch release is picked up without editing the file, and the crates' minimum supported Rust
+version is 1.100.0. Changes must pass:
 
 ```sh
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check

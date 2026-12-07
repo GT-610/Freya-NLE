@@ -1,43 +1,19 @@
 # Builds
 /vcpkg/
-/vcpkg_installed/
 /build/
-/*build-*/
 /.build_tmp/
 /dist/
 /rust/target/
-/rust/target-*/
-# Standalone no-GPU probe crates are separate Cargo workspaces
-/no-gpu-probes/*/target/
-/no-gpu-probes/*/Cargo.lock
-
-# Offscreen UI snapshot tool (standalone crate)
-/tools/ui-snapshot/target/
-/tools/ui-snapshot/Cargo.lock
-
-# Exports
-/project_context.json
 
 # Local agent session notes and screenshots
 /.dsh/
 
-# ---> VisualStudioCode
+# Editor state; nothing under it is tracked, and working notes live here too
 .vscode/
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
-!.vscode/*.code-snippets
-.vscode/.venv/
 
-# Local History for Visual Studio Code
-.history/
 
-# Built Visual Studio Code Extensions
-*.vsix
-
-# ---> Python
+# Python
 __pycache__/
 
-# ---> macOS
+# macOS
 .DS_Store

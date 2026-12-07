@@ -40,10 +40,14 @@ impl ClipSelection {
     }
 
     pub fn is_visually_selected(&self, clip_id: i32) -> bool {
+        self.visually_selected_ids().contains(&clip_id)
+    }
+
+    pub(crate) fn visually_selected_ids(&self) -> &[i32] {
         if self.preview_ids.is_empty() {
-            self.is_selected(clip_id)
+            &self.ids
         } else {
-            self.preview_ids.contains(&clip_id)
+            &self.preview_ids
         }
     }
 

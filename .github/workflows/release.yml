@@ -88,6 +88,7 @@ jobs:
       - name: Collect artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: '!macos-symbols'
           path: dist
           merge-multiple: true
       - name: Check the artifact set

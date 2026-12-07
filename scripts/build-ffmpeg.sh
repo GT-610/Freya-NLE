@@ -93,9 +93,12 @@ JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 
 log() { printf '>>> %s\n' "$*"; }
 
-# A build directory that already holds a finished install is reused; the CI
-# cache relies on that to skip the twenty minutes this takes.
-if [ -f "$PREFIX/lib/pkgconfig/libavcodec.pc" ] && [ "${FORCE_REBUILD:-0}" != "1" ]; then
+# The install must match this recipe as well as the target. A local prefix
+# can outlive a configure change even when CI uses a new cache key.
+CACHE_STAMP="$PREFIX/.freya-ffmpeg-build"
+BUILD_SIGNATURE="$TARGET ${MACOSX_DEPLOYMENT_TARGET:-12.0} $(cksum < "${BASH_SOURCE[0]}")"
+if [ -f "$PREFIX/lib/pkgconfig/libavcodec.pc" ] && [ -f "$CACHE_STAMP" ] \
+    && [ "$(cat "$CACHE_STAMP")" = "$BUILD_SIGNATURE" ] && [ "${FORCE_REBUILD:-0}" != "1" ]; then
     log "Reusing the FFmpeg install in $PREFIX"
     echo "FFMPEG_DIR=$PREFIX"
     exit 0
@@ -129,8 +132,8 @@ case "$TARGET" in
         FF_EXTRA=(
             --enable-pthreads
             --enable-videotoolbox --enable-audiotoolbox
-            --enable-avfoundation --enable-videotoolbox --enable-appkit
-            --enable-coreimage --enable-audiotoolbox
+            --enable-avfoundation --enable-appkit --enable-coreimage
+            --enable-encoder=h264_videotoolbox,hevc_videotoolbox
             --install-name-dir=@rpath
         )
         ;;
@@ -258,11 +261,8 @@ export PKG_CONFIG_PATH="$X264_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFI
 log "Configuring FFmpeg for $TARGET"
 pushd "$SRC/ffmpeg" >/dev/null
 
-# Dynamic, GPL, x264: the same feature set vcpkg's overlay produces on Windows,
-# so the three platforms expose one encoder list to the application.
-# Dynamic on purpose: ffmpeg-sys-the-third links dylibs unless its "static"
-# feature is on, and a user must be able to swap in their own FFmpeg. The comment
-# stays outside the array because backticks would be command substitution here.
+# Keep the encoders the editor offers with this recipe. The macOS hardware
+# encoders are enabled in FF_EXTRA. Import still uses the full decoder set.
 CONFIGURE=(
     --prefix="$PREFIX"
     --disable-programs --disable-doc --disable-debug
@@ -270,11 +270,13 @@ CONFIGURE=(
     --enable-pic --enable-runtime-cpudetect --disable-autodetect
     --enable-gpl --enable-version3
     --enable-libx264
+    --disable-encoders --enable-encoder=libx264,aac,flac,pcm_s16le
     --extra-cflags="-I$X264_PREFIX/include"
     --extra-ldflags="-L$X264_PREFIX/lib"
     "${FF_ARCH_FLAGS[@]}"
     "${FF_EXTRA[@]}"
 )
+: > "$CACHE_STAMP"
 ./configure "${CONFIGURE[@]}" >"$WORK/configure-$TARGET.log" 2>&1 || {
     echo "configure failed; see $WORK/configure-$TARGET.log" >&2
     tail -30 "$WORK/configure-$TARGET.log" >&2
@@ -288,6 +290,7 @@ make -j"$JOBS" >"$WORK/make-$TARGET.log" 2>&1 || {
 }
 make install >"$WORK/install-$TARGET.log" 2>&1
 popd >/dev/null
+printf '%s\n' "$BUILD_SIGNATURE" > "$CACHE_STAMP"
 
 log "FFmpeg for $TARGET installed in $PREFIX"
 # The application's build script reads this.

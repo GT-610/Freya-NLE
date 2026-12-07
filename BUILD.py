@@ -331,7 +331,10 @@ class PlatformBuilder:
         for parts in self.RESOURCE_DIRECTORIES:
             source = self.config.source_dir.joinpath(*parts)
             if source.exists():
-                shutil.copytree(source, destination / parts[-1], dirs_exist_ok=True)
+                shutil.copytree(
+                    source, destination / parts[-1],
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns(".DS_Store"),
+                )
                 self.logger.log(f"Bundled resources: {source.relative_to(self.config.source_dir)}")
 
     def find_carla_discovery_tool(self, windows: bool = False) -> Path | None:
@@ -1085,7 +1088,7 @@ class AppImageBuilder(LinuxBuilderBase):
         self.create_podman_container()
         # The pinned image is Ubuntu 22.04, so the packages come from apt. Rust
         # comes from rustup, not from the distribution: 22.04's rustc is far too
-        # old for this workspace and `rust-toolchain.toml` pins 1.100.0.
+        # old for this workspace and `rust-toolchain.toml` pins 1.100.
         self.run_cmd([
             "bash", "-c",
             "export DEBIAN_FRONTEND=noninteractive && "
@@ -1845,8 +1848,8 @@ class XcodeBuilder(PlatformBuilder):
     # refuses a bundle whose real floor is higher than this, so the plist can
     # never promise an older system than the contents support.
     DEPLOYMENT_TARGET = "12.0"
-    # App icon in the bundle. `tools/gen_app_icon.py` writes it from the same
-    # SVG that produces the Windows ICO.
+    # App icon in the bundle, built from the same SVG that produces the Windows
+    # ICO.
     APP_ICON_NAME = "icon.icns"
 
     def platform_architecture(self) -> str:
@@ -2161,6 +2164,10 @@ class XcodeBuilder(PlatformBuilder):
         self.bundle_macos_dependencies(executable, frameworks)
         if discovery:
             self.bundle_macos_dependencies(macos / discovery.name, frameworks)
+        if not self.config.is_debug:
+            # Keep Cargo's executable for symbolication and strip only the
+            # staged copy, before the bundle is signed.
+            self.run_cmd(["strip", str(executable)])
         # Both metadata files are written once the frameworks are in place: the
         # floor the bundle really has is only knowable then, and `build-info.json`
         # reporting a different floor than `Info.plist` would be a contradiction.
@@ -2204,13 +2211,8 @@ class XcodeBuilder(PlatformBuilder):
         self.run_cmd(["codesign", "--verify", "--deep", "--strict", str(app)])
 
     def copy_app_icon(self, resources: Path):
-        """Install the bundle icon, generating it from the SVG when absent."""
+        """Install the bundle icon the repository ships."""
         icon = self.config.source_dir / "assets" / self.APP_ICON_NAME
-        if not icon.is_file():
-            generator = self.config.source_dir / "tools" / "gen_app_icon.py"
-            if generator.is_file():
-                self.logger.log("Generating the macOS icon from assets/icon.svg")
-                self.run_cmd([sys.executable, str(generator)], force_host=True)
         if not icon.is_file():
             self.logger.log("No macOS icon available; the bundle will use the default")
             return

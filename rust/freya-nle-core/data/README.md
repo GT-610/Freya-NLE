@@ -6,11 +6,9 @@ code page commonly called Shift-JIS), and some tools write UTF-8. Rust ships no 
 does not take a decoding dependency for one file format, so the two
 double-byte maps are generated once and committed here.
 
-Regenerate with Python 3 from the repository root:
-
-```sh
-python tools/gen_exo_encoding_tables.py
-```
+To rebuild one, decode every valid lead/trail pair with Python 3's `gbk` or
+`cp932` codec, keep the pairs that yield exactly one BMP character, and write
+their code points in the layout below.
 
 ## Format
 
@@ -27,9 +25,8 @@ above it, because `0x7F` is never a valid trail byte. Single bytes are handled
 in code: ASCII below `0x80`, and the half-width katakana block `0xA1..=0xDF`
 for Shift-JIS.
 
-Both tables were produced by encoding every valid lead/trail pair and recording
-which ones decode to exactly one BMP code point, so they contain no hand-edited
-exceptions.
+Both tables were produced by decoding every valid lead/trail pair with those
+codecs, so they contain no hand-edited exceptions.
 
 The Japanese table is built from Python's `cp932` codec, not `shift_jis`. The
 strict codec is JIS X 0208: it leaves the NEC-selected characters at lead `0x87`

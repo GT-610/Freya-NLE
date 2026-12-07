@@ -125,6 +125,9 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
         timeline.set_scene_label_filter(SharedString::default());
     }
     update_vec_model(&timeline.get_scene_label_names(), label_names);
+    let clip_model = timeline.get_clips();
+    let previous: std::collections::HashMap<_, _> =
+        clip_model.iter().map(|clip| (clip.id, clip)).collect();
     let clips = workspace
         .timeline_clips()
         .into_iter()
@@ -132,6 +135,16 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
             let style = timeline_clip_style(&clip.clip_type);
             let has_clip_color = style.is_some();
             let (clip_color, dark_text) = style.unwrap_or_default();
+            let old = previous.get(&clip.id);
+            let waveform = old.map_or_else(
+                || ModelRc::new(VecModel::<f32>::default()),
+                |old| old.waveform.clone(),
+            );
+            let midpoints = old.map_or_else(
+                || ModelRc::new(VecModel::<i32>::default()),
+                |old| old.midpoints.clone(),
+            );
+            update_vec_model(&midpoints, clip.midpoints);
             TimelineClipData {
                 id: clip.id,
                 label: SharedString::from(localized_effect_metadata(&clip.label).into_owned()),
@@ -139,7 +152,7 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
                 clip_color,
                 has_clip_color,
                 dark_text,
-                waveform: ModelRc::new(VecModel::<f32>::default()),
+                waveform,
                 start: clip.start,
                 duration: clip.duration,
                 layer: clip.layer,
@@ -150,11 +163,11 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
                 selected: clip.selected,
                 primary: clip.primary,
                 grouped: clip.grouped,
-                midpoints: ModelRc::new(VecModel::from(workspace.clip_midpoints(clip.id))),
+                midpoints,
             }
         })
         .collect::<Vec<_>>();
-    update_vec_model(&timeline.get_clips(), clips);
+    update_vec_model(&clip_model, clips);
     let kinds = workspace.object_kinds_at_playhead();
     // The panel stores a kind id; the combo box shows its localized label. A
     // kind that disappears from the frame falls back to "all" so the list never
@@ -425,14 +438,16 @@ pub(super) fn sync_project_tabs(
     timeline.set_current_project(current);
 }
 
-pub(super) fn update_vec_model<T: Clone + 'static>(model: &ModelRc<T>, rows: Vec<T>) {
+pub(super) fn update_vec_model<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: Vec<T>) {
     let Some(model) = model.as_any().downcast_ref::<VecModel<T>>() else {
         log::warn!(target: "ui", "UI list was replaced with a non-VecModel; skipping sync");
         return;
     };
     let common_rows = model.row_count().min(rows.len());
-    for (index, row) in rows.iter().take(common_rows).cloned().enumerate() {
-        model.set_row_data(index, row);
+    for (index, row) in rows.iter().take(common_rows).enumerate() {
+        if model.row_data(index).as_ref() != Some(row) {
+            model.set_row_data(index, row.clone());
+        }
     }
     if rows.len() > common_rows {
         model.extend(rows.into_iter().skip(common_rows));
@@ -617,6 +632,53 @@ mod tests {
     use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
     use std::cell::Cell;
     use std::time::Duration;
+
+    #[test]
+    fn timeline_sync_keeps_waveforms_and_updates_midpoints_in_place() {
+        i_slint_backend_testing::init_no_event_loop();
+        let main = MainWindow::new().unwrap();
+        let timeline = TimelineWindow::new().unwrap();
+        let clips = ModelRc::new(VecModel::<TimelineClipData>::default());
+        timeline.set_clips(clips.clone());
+        let mut model = ApplicationModel::default();
+        let project = freya_nle_app::ProjectSession::from_json(
+            br#"{
+            "version": 3,
+            "scenes": [{"id": 1, "name": "Root", "duration": 300}],
+            "clips": [{"id": 1, "sceneId": 1, "type": "text",
+                       "start": 0, "duration": 80, "midpoints": [20]}]
+        }"#,
+        )
+        .unwrap();
+        model.add_project_session(project);
+        sync_windows(&main, &timeline, &model);
+        let mut row = clips.row_data(0).unwrap();
+        let midpoints = row.midpoints.clone();
+        let waveform = ModelRc::new(VecModel::from(vec![0.25_f32, 0.5]));
+        row.waveform = waveform.clone();
+        clips.set_row_data(0, row);
+        sync_windows(&main, &timeline, &model);
+        let unchanged = clips.row_data(0).unwrap();
+        assert_eq!(unchanged.midpoints, midpoints);
+        assert_eq!(unchanged.waveform, waveform);
+
+        let workspace = model.current_workspace_mut().unwrap();
+        let mut replacement = workspace.document().clips[0].clone();
+        replacement
+            .extra
+            .insert("midpoints".into(), serde_json::json!([10, 30]));
+        assert!(
+            workspace.execute(freya_nle_core::api::TimelineCommand::ReplaceClip {
+                clip_id: 1,
+                clip: replacement,
+            })
+        );
+        sync_windows(&main, &timeline, &model);
+        let changed = clips.row_data(0).unwrap();
+        assert_eq!(changed.midpoints, midpoints);
+        assert_eq!(changed.midpoints.iter().collect::<Vec<_>>(), [10, 30]);
+        assert_eq!(changed.waveform, waveform);
+    }
 
     fn object(clip_id: i32, layer: i32, locked: bool) -> TimelineObjectData {
         TimelineObjectData {

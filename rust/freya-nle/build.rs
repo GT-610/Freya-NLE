@@ -11,6 +11,7 @@ const EFFECT_METADATA_LOCALES: &[(&str, &str)] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=../../i18n/effect-metadata.json");
+    println!("cargo:rerun-if-changed=translations");
     generate_effect_metadata_translations().expect("generate effect metadata translations");
     embed_windows_resources();
 
@@ -68,8 +69,8 @@ fn write_translation_array(output: &mut String, name: &str, translations: &[(Str
 ///
 /// Without a resource section Explorer shows `freya-nle.exe` with a generic icon
 /// and no version, which makes a redistributed copy impossible to identify.
-/// The icon comes from `assets/icon.ico`; `tools/gen_app_icon.py` regenerates it
-/// from `assets/icon.svg`, so the SVG stays the single source of the artwork.
+/// The icon comes from `assets/icon.ico`, which is built from `assets/icon.svg`,
+/// so the SVG stays the single source of the artwork.
 #[cfg(windows)]
 fn embed_windows_resources() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
