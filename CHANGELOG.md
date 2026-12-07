@@ -45,8 +45,9 @@ All notable changes to Freya NLE are documented in this file.
   content and identify the affected frame and objects. A failed export preserves
   the previous video or removes the incomplete sequence. Batch results list the
   details of each failed item alongside any audio notices.
-- The macOS symbol files travel as a separate build artifact, so the release page
-  lists only the six installable packages.
+- The macOS symbol files travel as a separate build artifact, so the release
+  page carries the six installable packages and the `SHA256SUMS` list that
+  verifies them, and nothing else.
 
 ## [0.8.2] - 2026-11-19
 
