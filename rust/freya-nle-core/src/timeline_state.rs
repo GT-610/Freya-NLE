@@ -1073,12 +1073,21 @@ impl TimelineState {
     }
 
     fn apply_patch(&mut self, patch: &Patch) -> Result<(), StateError> {
-        let mut candidate = self.document.clone();
-        for operation in &patch.operations {
-            apply_operation(&mut candidate, operation)?;
+        for (index, operation) in patch.operations.iter().enumerate() {
+            // Every operation checks its preconditions before changing anything.
+            if let Err(error) = apply_operation(&mut self.document, operation) {
+                for applied in patch.operations[..index].iter().rev() {
+                    rollback_operation(&mut self.document, applied);
+                }
+                return Err(error);
+            }
         }
-        validate_document(&candidate)?;
-        self.document = candidate;
+        if let Err(error) = validate_document(&self.document) {
+            for applied in patch.operations.iter().rev() {
+                rollback_operation(&mut self.document, applied);
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -2048,6 +2057,38 @@ fn apply_operation(
     Ok(())
 }
 
+// Called only for operations successfully applied in this patch, in reverse
+// order. Restore their payloads directly: validation may have failed, so rollback
+// must not impose the forward operations' preconditions on an intermediate state.
+fn rollback_operation(document: &mut ProjectDocument, operation: &PatchOperation) {
+    match operation {
+        PatchOperation::ReplaceProjectSettings { before, .. } => {
+            document.settings = before.clone();
+        }
+        PatchOperation::ReplaceProjectExtras { before, .. } => {
+            document.extra = before.clone();
+        }
+        PatchOperation::InsertScene { index, .. } => {
+            document.scenes.remove(*index);
+        }
+        PatchOperation::RemoveScene { index, scene } => {
+            document.scenes.insert(*index, scene.clone());
+        }
+        PatchOperation::ReplaceScene { index, before, .. } => {
+            document.scenes[*index] = before.clone();
+        }
+        PatchOperation::InsertClip { index, .. } => {
+            document.clips.remove(*index);
+        }
+        PatchOperation::RemoveClip { index, clip } => {
+            document.clips.insert(*index, clip.clone());
+        }
+        PatchOperation::ReplaceClip { index, before, .. } => {
+            document.clips[*index] = before.clone();
+        }
+    }
+}
+
 /// A scene's marks must be addressable and ordered, so the mark list can walk
 /// them by frame without sorting again on every redraw.
 fn valid_scene_marks(marks: &[SceneMark]) -> bool {
@@ -2219,6 +2260,79 @@ mod tests {
         };
         assert_eq!(state.apply_patch(&patch), Err(StateError::Conflict));
         assert_eq!(state.document, before);
+    }
+
+    #[test]
+    fn rollback_restores_every_operation_after_conflict_or_validation_failure() {
+        for validation_failure in [false, true] {
+            let mut state = TimelineState::new(document(), 2, 1).unwrap();
+            let before = state.document.clone();
+            let mut settings = before.settings.clone();
+            settings.width = 1280;
+            let mut extras = before.extra.clone();
+            extras.insert("note".into(), json!("changed"));
+            let mut scene = before.scenes[0].clone();
+            scene.id = 1;
+            let mut renamed = scene.clone();
+            renamed.name = "Renamed".into();
+            let mut clip = before.clips[0].clone();
+            clip.id = 2;
+            clip.scene_id = 1;
+            let mut changed_clip = clip.clone();
+            changed_clip.start = 10;
+            let mut operations = vec![
+                PatchOperation::ReplaceProjectSettings {
+                    before: before.settings.clone(),
+                    after: settings,
+                },
+                PatchOperation::ReplaceProjectExtras {
+                    before: before.extra.clone(),
+                    after: extras,
+                },
+                PatchOperation::InsertScene {
+                    index: 1,
+                    scene: scene.clone(),
+                },
+                PatchOperation::ReplaceScene {
+                    index: 1,
+                    before: scene,
+                    after: renamed,
+                },
+                PatchOperation::InsertClip {
+                    index: 1,
+                    clip: clip.clone(),
+                },
+                PatchOperation::ReplaceClip {
+                    index: 1,
+                    before: clip.clone(),
+                    after: changed_clip,
+                },
+                PatchOperation::RemoveClip {
+                    index: 0,
+                    clip: before.clips[0].clone(),
+                },
+                PatchOperation::RemoveScene {
+                    index: 0,
+                    scene: before.scenes[0].clone(),
+                },
+            ];
+            if validation_failure {
+                clip.id = 3;
+                clip.duration = 0;
+                operations.push(PatchOperation::InsertClip { index: 1, clip });
+            } else {
+                operations.push(PatchOperation::RemoveClip { index: 99, clip });
+            }
+            assert_eq!(
+                state.apply_patch(&Patch { operations }),
+                Err(if validation_failure {
+                    StateError::InvalidArgument
+                } else {
+                    StateError::Conflict
+                }),
+            );
+            assert_eq!(state.document, before);
+        }
     }
 
     #[test]
