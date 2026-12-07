@@ -12,8 +12,8 @@ keyframes, drag grips, and splitter hit regions remain custom Slint editing surf
 Editor chrome — panel headers, window footers, ruler timecode, and layer rows — uses the
 explicit tokens in `ui/theme.slint` instead of per-window pixel values. They follow AviUtl2's
 `style.conf` tables with light and dark values; `ui/chrome.slint` holds the shared `PanelHeader`,
-`FooterBar`, and `TimeFormat`. The batches follow AviUtl2's own tables, and
-`tools/ui-snapshot` renders the windows offscreen for design review.
+`FooterBar`, and `TimeFormat`. The batches follow AviUtl2's own tables; the
+`--validate-gpu` run below renders the editor windows for design review.
 
 ## Architecture
 
@@ -142,8 +142,9 @@ when moving presentation code so callbacks and translation contexts retain their
   custom pointer surfaces for editor interactions that standard widgets cannot express.
 - Assign explicit geometry to small overlay hit regions such as resize handles; implicit placement
   is not accepted for timeline input surfaces.
-- Parity with the retired Qt frontend is the acceptance record. Compile success and a visually
-  plausible mockup do not establish parity.
+- Parity with the retired Qt frontend is checked by the behavior tests that encode its
+  conventions across these crates. Compile success and a visually plausible mockup do not
+  establish parity.
 
 ## Running
 
