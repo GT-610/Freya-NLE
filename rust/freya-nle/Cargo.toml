@@ -36,6 +36,10 @@ slint = { version = "1.17.1", default-features = false, features = ["accessibili
 sys-locale = "0.3.2"
 webbrowser = "1.2.4"
 
+[[bench]]
+name = "editor"
+harness = false
+
 [dev-dependencies]
 i-slint-backend-testing = "=1.17.1"
 tempfile = "3.27"
