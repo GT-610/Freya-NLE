@@ -54,8 +54,9 @@ retired module by module.
 
 ## Toolchain and validation
 
-The workspace uses Rust edition 2024. `rust-toolchain.toml` pins Rust 1.100.0, and the crates'
-minimum supported Rust version matches that toolchain. Changes must pass:
+The workspace uses Rust edition 2024. `rust-toolchain.toml` pins the 1.100 release line, so a
+patch release is picked up without editing the file, and the crates' minimum supported Rust
+version is 1.100.0. Changes must pass:
 
 ```sh
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
