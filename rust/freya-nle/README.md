@@ -13,7 +13,8 @@ Editor chrome — panel headers, window footers, ruler timecode, and layer rows 
 explicit tokens in `ui/theme.slint` instead of per-window pixel values. They follow AviUtl2's
 `style.conf` tables with light and dark values; `ui/chrome.slint` holds the shared `PanelHeader`,
 `FooterBar`, and `TimeFormat`. The batches follow AviUtl2's own tables; the
-`--validate-gpu` run below renders the editor windows for design review.
+validation run below opens the editor so a change can be compared against
+AviUtl2 by eye.
 
 ## Architecture
 
@@ -185,6 +186,18 @@ timeline models, and the production preview planning/decoding/compositing bridge
 ```sh
 cargo run --release -p freya-nle -- --validate-gpu --frames 120
 ```
+
+`--frames` counts 16 ms animation ticks and the run closes every window when it reaches the
+limit, so that command is a smoke test of about two seconds, not a review session. Raise the
+count to keep the editor on screen and compare a change against AviUtl2 by eye:
+
+```sh
+cargo run --release -p freya-nle -- --validate-gpu --frames 100000
+```
+
+Either run opens the validation project in the main and timeline windows only; the object
+settings, export, and system-settings windows still come from their menu entries. Inspect or drive
+any of them with the Slint MCP server in the next block.
 
 For Slint MCP interaction checks, build with debug metadata and enable the feature only on the
 command line:
