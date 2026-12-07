@@ -30,8 +30,9 @@ debug = "line-tables-only"
 
 # Third-party crates are never stepped through in a debugger. Their DWARF is
 # still most of an object file's bytes on this workspace (68% over a 40-file
-# sample), so dropping it roughly halves a clean debug tree. Re-enable one crate
-# at a time when needed, e.g. CARGO_PROFILE_DEV_PACKAGE_WGPU_CORE_DEBUG=2.
+# sample), so dropping it roughly halves a clean debug tree. To debug wgpu-core,
+# run the following command from the repository root.
+#   cargo --config profile.dev.package.wgpu-core.debug=2 build --manifest-path rust/Cargo.toml
 [profile.dev.package."*"]
 debug = false
 
