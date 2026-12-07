@@ -4,16 +4,50 @@ All notable changes to Freya NLE are documented in this file.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-07
+
 ### Added
 - Object midpoints now divide existing effect and audio-plugin keyframe tracks
   across numeric linear and stepped segments. Other curves keep their original
   timing, and manually placed or edited keyframes remain independent.
+- The merged workspace stays usable at 480 × 500 logical pixels: a Panels menu
+  switches between the media library and the object list, and the media library
+  keeps its search, source ranges, and insert actions inside its width.
+- Object settings gain a Back to Timeline action and an F6 shortcut that finishes
+  the caption being edited before the timeline takes the keyboard. Project, Scene,
+  and Layer Settings keep Apply and Cancel in reach while the form scrolls.
+- Object parameter names and units get their own column, the animation mode is
+  shown apart from the value fields, and the ending value appears when it can be
+  edited.
+- The export window shows the percentage, processed frames, and estimated time
+  remaining together, and keeps its cancel confirmation available while a job
+  runs.
+
+### Changed
+- Release builds use thin LTO with a single codegen unit, and the macOS bundle
+  ships stripped: the application is 29% smaller and its zip 10% smaller.
+- The pinned FFmpeg build covers only the encoders the editor uses, and reuses an
+  install tree while its build signature is unchanged.
+- Development builds keep line tables for this workspace and drop dependency debug
+  information, roughly halving a clean debug tree.
+- The Rust toolchain is pinned to the 1.100 release line instead of 1.100.0, so a
+  patch release is picked up without editing the file.
+- Timeline selection and drag feedback show where an allowed move would land and
+  mark the source clip while a move is blocked.
+- Applying a timeline patch is 34× faster on a 9,000-clip project, a workspace
+  edit 2.7× faster, a 3,000-row timeline projection 15× faster, and a preview plan
+  refresh 3.5× faster.
 
 ### Fixed
+- A rejected timeline patch rolls its operations back instead of leaving the
+  document half-applied.
 - Video and image-sequence exports stop on the first frame with unreadable visual
   content and identify the affected frame and objects. A failed export preserves
   the previous video or removes the incomplete sequence. Batch results list the
   details of each failed item alongside any audio notices.
+- The macOS symbol files travel as a separate build artifact, so the release
+  page carries the six installable packages and the `SHA256SUMS` list that
+  verifies them, and nothing else.
 
 ## [0.8.2] - 2026-11-19
 
