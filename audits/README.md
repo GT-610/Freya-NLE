@@ -12,7 +12,8 @@ whether it can still be trusted as written.
 | [2026-10-23-slint-ui-parity-gate.md](2026-10-23-slint-ui-parity-gate.md) | Authoritative | The behavior the Slint frontend was held to before Qt was removed; still the reference when a parity question comes up |
 | [2026-10-26-qt-retirement.md](2026-10-26-qt-retirement.md) | Authoritative | What was migrated off Qt, what deliberately changed, and what is still open |
 | [2026-11-05-aviutl2-ui-analysis.zh-CN.md](2026-11-05-aviutl2-ui-analysis.zh-CN.md) | Active design input | AviUtl2's UI, and which of its conventions this project follows |
-| [2026-12-07-performance-and-size-audit.zh-CN.md](2026-12-07-performance-and-size-audit.zh-CN.md) | Active input | Where the shipped binary's bytes actually go, and why one edit costs four passes. Also records the optimization hypotheses that were measured and falsified, so they are not re-derived |
+| [2026-12-07-performance-and-size-audit.zh-CN.md](2026-12-07-performance-and-size-audit.zh-CN.md) | Partly implemented; see follow-up | Original size and runtime hypotheses, including the ones measured and falsified |
+| [2026-12-07-performance-and-size-followup.zh-CN.md](2026-12-07-performance-and-size-followup.zh-CN.md) | Measured implementation | Rechecked conclusions, reproducible editor benchmarks, release size changes, validation, and remaining work |
 
 ## Removed, with their conclusions kept here
 
