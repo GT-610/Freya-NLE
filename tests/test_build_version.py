@@ -1683,7 +1683,7 @@ class TestLinuxArm64RecipeGuard(unittest.TestCase):
     cases need neither a compiler nor a network.
     """
 
-    def run_recipe(self, *, host_system, host_machine, target, cached):
+    def run_recipe(self, *, host_system, host_machine, target, cached, current_signature=True):
         """Run the real script against a controlled host and cached prefix."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1710,6 +1710,16 @@ class TestLinuxArm64RecipeGuard(unittest.TestCase):
                 pkgconfig = prefix / "lib" / "pkgconfig"
                 pkgconfig.mkdir(parents=True)
                 (pkgconfig / "libavcodec.pc").write_text("", encoding="utf-8")
+                checksum = subprocess.run(
+                    ["cksum"], input=(scripts / "build-ffmpeg.sh").read_bytes(),
+                    capture_output=True, check=True,
+                ).stdout.decode().strip()
+                signature = f"{target} 12.0 {checksum}" if current_signature else "obsolete"
+                (prefix / ".freya-ffmpeg-build").write_text(signature + "\n", encoding="utf-8")
+            # An invalid cache must not send a unit test onto the network.
+            git = bin_dir / "git"
+            git.write_text("#!/bin/sh\nexit 88\n", encoding="utf-8")
+            git.chmod(0o755)
             env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                 "HOME": os.environ.get("HOME", str(root)),
@@ -1755,6 +1765,17 @@ class TestLinuxArm64RecipeGuard(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("Reusing the FFmpeg install", completed.stdout)
+
+    def test_a_changed_recipe_does_not_reuse_the_cached_install(self):
+        completed = self.run_recipe(
+            host_system="Linux",
+            host_machine="aarch64",
+            target="aarch64-unknown-linux-gnu",
+            cached=True,
+            current_signature=False,
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertNotIn("Reusing the FFmpeg install", completed.stdout)
 
     def test_a_darwin_target_is_not_held_to_the_host_architecture(self):
         # clang there crosses Apple architectures by design, so the Linux

@@ -11,6 +11,7 @@ const EFFECT_METADATA_LOCALES: &[(&str, &str)] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=../../i18n/effect-metadata.json");
+    println!("cargo:rerun-if-changed=translations");
     generate_effect_metadata_translations().expect("generate effect metadata translations");
     embed_windows_resources();
 

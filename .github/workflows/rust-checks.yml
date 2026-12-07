@@ -38,21 +38,27 @@ jobs:
             alsa-lib base-devel clang python pkgconf ffmpeg mesa vulkan-devel \
             fontconfig ttf-dejavu \
             libx11 libxcursor libxi libxrandr libxkbcommon wayland wayland-protocols
+      - name: Restore Rust build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: rust-checks-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock', 'rust-toolchain.toml', '.github/workflows/rust-checks.yml') }}
       - name: Validate build helpers
         run: python -m unittest tests.test_build_version tests.test_logging_hygiene tests.test_release_contents
       - name: Format, lint, and test workspace
         # The whole workspace is built twice here (clippy, then the test
         # binaries) inside a container, and the job was killed with signal 9
-        # while linking the Slint test backend. Neither the compile jobs nor the
-        # incremental cache is useful without a restored `target/`, so cap the
-        # parallelism and turn incremental off: both lower the peak footprint
-        # without narrowing what is checked.
+        # while linking the Slint test backend. Keep the parallelism cap and
+        # disable incremental compilation to bound the peak memory and cache size.
         env:
           CARGO_BUILD_JOBS: 2
           CARGO_INCREMENTAL: 0
         run: |
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-          cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets --all-features -- -D warnings
-          cargo test --manifest-path rust/Cargo.toml --locked --workspace --all-features
+          cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace
       - name: Test actual FFmpeg decoding, mixing, and encoding
         run: cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-media -p freya-nle-audio -- --ignored

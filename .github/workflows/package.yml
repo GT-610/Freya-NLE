@@ -288,6 +288,14 @@ jobs:
         run: |
           python3 BUILD.py --xcode --strict-deployment-target \
             --target x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-symbols
+          include-hidden-files: true
+          path: |
+            .build_tmp/xcode/Release/aarch64-apple-darwin/cargo-target/aarch64-apple-darwin/release/freya-nle
+            .build_tmp/xcode/Release/x86_64-apple-darwin/cargo-target/x86_64-apple-darwin/release/freya-nle
+          if-no-files-found: error
       - name: Verify both bundles
         id: name
         run: |

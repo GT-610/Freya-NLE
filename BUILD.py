@@ -331,7 +331,10 @@ class PlatformBuilder:
         for parts in self.RESOURCE_DIRECTORIES:
             source = self.config.source_dir.joinpath(*parts)
             if source.exists():
-                shutil.copytree(source, destination / parts[-1], dirs_exist_ok=True)
+                shutil.copytree(
+                    source, destination / parts[-1],
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns(".DS_Store"),
+                )
                 self.logger.log(f"Bundled resources: {source.relative_to(self.config.source_dir)}")
 
     def find_carla_discovery_tool(self, windows: bool = False) -> Path | None:
@@ -2161,6 +2164,10 @@ class XcodeBuilder(PlatformBuilder):
         self.bundle_macos_dependencies(executable, frameworks)
         if discovery:
             self.bundle_macos_dependencies(macos / discovery.name, frameworks)
+        if not self.config.is_debug:
+            # Keep Cargo's executable for symbolication and strip only the
+            # staged copy, before the bundle is signed.
+            self.run_cmd(["strip", str(executable)])
         # Both metadata files are written once the frameworks are in place: the
         # floor the bundle really has is only knowable then, and `build-info.json`
         # reporting a different floor than `Info.plist` would be a contradiction.
