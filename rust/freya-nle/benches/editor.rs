@@ -39,7 +39,7 @@ fn main() {
     measure("timeline rows with midpoints", 24, || {
         let clips = workspace.timeline_clips();
         for clip in &clips {
-            black_box(workspace.clip_midpoints(clip.id));
+            black_box(&clip.midpoints);
         }
         black_box(clips);
     });
