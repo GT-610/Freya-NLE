@@ -4,8 +4,7 @@ This crate is the Rust desktop frontend for Freya NLE. It preserves the existing
 start/end parameter, independent-window, project ownership, and save-confirmation workflows.
 The September 2026 workflow improvements deliberately extend the Qt baseline with AviUtl-style
 numeric scrubbing and layer selection, standard Slint menu shortcuts, compact object settings,
-and optional workspace layouts. See [the implementation status](../../audits/2026-09-24-slint-workflow-implementation.md)
-for the supported behavior, validation, and deferred architecture work.
+and optional workspace layouts.
 
 Standard widgets use the active platform palette and metrics. Timeline clips, waveforms,
 keyframes, drag grips, and splitter hit regions remain custom Slint editing surfaces.
@@ -13,8 +12,7 @@ keyframes, drag grips, and splitter hit regions remain custom Slint editing surf
 Editor chrome — panel headers, window footers, ruler timecode, and layer rows — uses the
 explicit tokens in `ui/theme.slint` instead of per-window pixel values. They follow AviUtl2's
 `style.conf` tables with light and dark values; `ui/chrome.slint` holds the shared `PanelHeader`,
-`FooterBar`, and `TimeFormat`. The rationale and the remaining batches are in
-[the AviUtl2 UI analysis](../../audits/2026-11-05-aviutl2-ui-analysis.zh-CN.md), and
+`FooterBar`, and `TimeFormat`. The batches follow AviUtl2's own tables, and
 `tools/ui-snapshot` renders the windows offscreen for design review.
 
 ## Architecture
@@ -131,9 +129,7 @@ when moving presentation code so callbacks and translation contexts retain their
 
 ### Ownership and behavior
 
-- The [Qt UI parity gate](../../audits/2026-10-23-slint-ui-parity-gate.md) is the behavioral
-  reference; the Qt frontend itself was retired on 2026-10-26
-  ([audit](../../audits/2026-10-26-qt-retirement.md)).
+- The retired Qt frontend is the behavioral reference; it was removed on 2026-10-26.
 - Keep preview, timeline, object settings, launcher, settings, recovery, package manager, and export
   flows as separately owned native windows, as the reference did.
 - Do not move business rules into `.slint` files. Slint forwards intent; `freya-nle-app` commits state.
@@ -146,8 +142,8 @@ when moving presentation code so callbacks and translation contexts retain their
   custom pointer surfaces for editor interactions that standard widgets cannot express.
 - Assign explicit geometry to small overlay hit regions such as resize handles; implicit placement
   is not accepted for timeline input surfaces.
-- Treat the [parity gate](../../audits/2026-10-23-slint-ui-parity-gate.md) as the acceptance
-  record. Compile success and a visually plausible mockup do not establish parity.
+- Parity with the retired Qt frontend is the acceptance record. Compile success and a visually
+  plausible mockup do not establish parity.
 
 ## Running
 

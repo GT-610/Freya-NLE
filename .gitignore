@@ -21,6 +21,9 @@
 # Local agent session notes and screenshots
 /.dsh/
 
+# Audit records are working notes, not shipped documentation
+/audits/
+
 # ---> VisualStudioCode
 .vscode/
 !.vscode/settings.json

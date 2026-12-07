@@ -48,9 +48,8 @@ whole project document.
 The raw C ABI that used to live next to the crates is gone. The Qt frontend was its only
 consumer, so every export was retired with it, the header and its contract checker left
 the tree, and the plain data the Rust pipelines share now lives in `freya-nle-core`'s
-`types` module. New integration work calls the Rust API; the
-[retirement audit](../audits/2026-10-26-qt-retirement.md) records how the surface was
-retired module by module.
+`types` module. New integration work calls the Rust API; the old surface was retired
+module by module when the Qt frontend left the tree.
 
 ## Toolchain and validation
 
