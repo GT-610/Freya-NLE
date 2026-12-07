@@ -23,6 +23,17 @@ truce-rack-vst3 = { path = "../vendor/truce-rack-vst3" }
 
 [profile.dev]
 panic = "abort"
+# Full DWARF is 68% of the bytes in this workspace's object files (40-file
+# sample), and day-to-day work only needs the file and line in a backtrace.
+# `line-tables-only` keeps exactly that and drops types and locals.
+debug = "line-tables-only"
+
+# Third-party crates are never stepped through in a debugger. Their DWARF is
+# still most of an object file's bytes on this workspace (68% over a 40-file
+# sample), so dropping it roughly halves a clean debug tree. Re-enable one crate
+# at a time when needed, e.g. CARGO_PROFILE_DEV_PACKAGE_WGPU_CORE_DEBUG=2.
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 panic = "abort"

@@ -18,4 +18,12 @@ slint-build = "=1.17.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[profile.dev]
+# Same reasoning as rust/Cargo.toml: full DWARF made this one Slint dependency
+# graph 14.7 GB on disk, and a snapshot tool does not need types and locals.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace]
