@@ -12,6 +12,11 @@ All notable changes to Freya NLE are documented in this file.
   ranges, defaults, and units instead of bare `track0` keys. Imports without
   the setting behave exactly as before, and no AviUtl-side file is ever
   written.
+- Trackbar motions that name the `uf_easing` script (the easing pack shipped
+  with the Chinese pack) now import their exact curve: the motion parameter
+  selects from the script's 41-entry Tweener table, which is the same curve set
+  our evaluator implements in the same order. `16@…` becomes
+  `ease_in_out_quint` instead of the previous linear stand-in.
 
 ## [0.8.3] - 2026-12-07
 

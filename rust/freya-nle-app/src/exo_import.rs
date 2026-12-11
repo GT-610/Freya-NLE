@@ -461,7 +461,7 @@ fn figure_shape(
         let interpolation = size_track
             .motion
             .as_deref()
-            .map(interpolation_for)
+            .map(|motion| interpolation_for(motion, size_track.motion_parameter))
             .unwrap_or("linear");
         let mut options = json!({"interp": interpolation});
         if let Some(motion) = &size_track.motion
@@ -904,7 +904,7 @@ fn apply_track(
     let interpolation = track
         .motion
         .as_deref()
-        .map(interpolation_for)
+        .map(|motion| interpolation_for(motion, track.motion_parameter))
         .unwrap_or("linear");
     let mut options = json!({"interp": interpolation});
     if let Some(motion) = &track.motion
@@ -935,15 +935,32 @@ fn track_at(filter: &ExoFilter, key: &str) -> Option<TrackValue> {
 /// Maps an ExEdit motion identifier onto one of our interpolation names.
 ///
 /// ExEdit stores a motion as `<index>@<name>@<script>`, where the name is a label inside the
-/// easing script rather than a curve identifier. Only labels whose meaning matches a built-in
-/// curve are converted; everything else stays linear and keeps the original text in the
-/// keyframe options, so the label is not lost.
-fn interpolation_for(motion: &str) -> &'static str {
-    let name = motion
-        .split('@')
-        .nth(1)
-        .unwrap_or(motion)
-        .to_ascii_lowercase();
+/// easing script rather than a curve identifier. Two cases resolve exactly:
+///
+/// * The `uf_easing` script (Undofish's easing pack, the one shipped with the Chinese pack)
+///   reads its curve from a 41-entry table whose order is the canonical Tweener set —
+///   `1 linear, 2 inQuad, 3 outQuad, … 40 inOutBounce, 41 outInBounce` — selected by the
+///   object's motion parameter (`obj.getpoint("param")`, the fourth field of the stored
+///   value). Our evaluator implements the same curve set in the same order, so the number
+///   maps one to one onto `EasingKind::NAMES[param - 1]`. Every easing-labelled motion in
+///   the pack's shipped project files uses this script, so this covers the common case with
+///   an exact curve rather than a linear approximation.
+/// * Names whose meaning matches a built-in curve (`加速`, `減速`, …) keep their label match.
+///
+/// Everything else stays linear and keeps the original text in the keyframe options, so the
+/// label is not lost.
+fn interpolation_for(motion: &str, parameter: Option<i32>) -> &'static str {
+    let mut parts = motion.split('@');
+    let _index = parts.next().unwrap_or("");
+    let name = parts.next().unwrap_or("");
+    let script = parts.next().unwrap_or("");
+    if script.eq_ignore_ascii_case("uf_easing")
+        && let Some(parameter) = parameter
+        && (1..=41).contains(&parameter)
+    {
+        return UF_EASING_CURVES[(parameter - 1) as usize];
+    }
+    let name = name.to_ascii_lowercase();
     if name.contains("普通") || name.contains("linear") {
         "linear"
     } else if name.contains("加速") && name.contains("減速") || name.contains("加減速") {
@@ -956,6 +973,54 @@ fn interpolation_for(motion: &str) -> &'static str {
         "linear"
     }
 }
+
+/// The `uf_easing` script's curve table, in its 1-based order: the canonical Tweener set the
+/// script's `easing.lua` builds its `ft` table from. `EasingKind::NAMES` in `freya-nle-core`
+/// lists the same curves in the same order (both golden-tested against the C++ evaluator), so
+/// entry *n* of this table is entry *n-1* of that one.
+const UF_EASING_CURVES: [&str; 41] = [
+    "linear",
+    "ease_in_quad",
+    "ease_out_quad",
+    "ease_in_out_quad",
+    "ease_out_in_quad",
+    "ease_in_cubic",
+    "ease_out_cubic",
+    "ease_in_out_cubic",
+    "ease_out_in_cubic",
+    "ease_in_quart",
+    "ease_out_quart",
+    "ease_in_out_quart",
+    "ease_out_in_quart",
+    "ease_in_quint",
+    "ease_out_quint",
+    "ease_in_out_quint",
+    "ease_out_in_quint",
+    "ease_in_sine",
+    "ease_out_sine",
+    "ease_in_out_sine",
+    "ease_out_in_sine",
+    "ease_in_expo",
+    "ease_out_expo",
+    "ease_in_out_expo",
+    "ease_out_in_expo",
+    "ease_in_circ",
+    "ease_out_circ",
+    "ease_in_out_circ",
+    "ease_out_in_circ",
+    "ease_in_elastic",
+    "ease_out_elastic",
+    "ease_in_out_elastic",
+    "ease_out_in_elastic",
+    "ease_in_back",
+    "ease_out_back",
+    "ease_in_out_back",
+    "ease_out_in_back",
+    "ease_in_bounce",
+    "ease_out_bounce",
+    "ease_in_out_bounce",
+    "ease_out_in_bounce",
+];
 
 /// ExEdit's `align` is an index into its 揃え list; ours is a bit flag.
 fn apply_text_alignment(effect: &mut EffectDocument, filter: &ExoFilter) {
@@ -1102,11 +1167,37 @@ mod tests {
 
     #[test]
     fn maps_exedit_motion_labels_onto_our_curves() {
-        assert_eq!(interpolation_for("15@easing_普通@uf_easing"), "linear");
-        assert_eq!(interpolation_for("2@加減速@builtin"), "ease_in_out_cubic");
-        assert_eq!(interpolation_for("3@加速@builtin"), "ease_in_cubic");
-        assert_eq!(interpolation_for("4@減速@builtin"), "ease_out_cubic");
-        assert_eq!(interpolation_for("7@不明@builtin"), "linear");
+        // The uf_easing script picks its curve by the motion parameter, so the same
+        // motion label resolves to a different curve for every parameter: 16 is
+        // inOutQuint and 18 is inSine in the script's own 1-based table.
+        assert_eq!(
+            interpolation_for("15@easing_普通@uf_easing", Some(16)),
+            "ease_in_out_quint"
+        );
+        assert_eq!(
+            interpolation_for("15@easing_普通@uf_easing", Some(18)),
+            "ease_in_sine"
+        );
+        assert_eq!(
+            interpolation_for("15@easing_普通@uf_easing", Some(1)),
+            "linear"
+        );
+        // A parameter outside the table, or a motion with no script, does not guess.
+        assert_eq!(
+            interpolation_for("15@easing_普通@uf_easing", Some(42)),
+            "linear"
+        );
+        assert_eq!(
+            interpolation_for("15@easing_普通@uf_easing", None),
+            "linear"
+        );
+        assert_eq!(
+            interpolation_for("2@加減速@builtin", None),
+            "ease_in_out_cubic"
+        );
+        assert_eq!(interpolation_for("3@加速@builtin", None), "ease_in_cubic");
+        assert_eq!(interpolation_for("4@減速@builtin", None), "ease_out_cubic");
+        assert_eq!(interpolation_for("7@不明@builtin", None), "linear");
     }
 
     /// A text object with a mapped effect and a script object, as the Chinese pack writes them.
@@ -1208,6 +1299,12 @@ mod tests {
         assert_eq!(
             track["points"][0]["options"]["exoMotionParameter"],
             Value::from(16)
+        );
+        // The motion named the uf_easing script with parameter 16, which is inOutQuint in
+        // its table: the import lands on the exact curve, not a linear stand-in.
+        assert_eq!(
+            track["points"][0]["interp"],
+            Value::from("ease_in_out_quint")
         );
     }
 
