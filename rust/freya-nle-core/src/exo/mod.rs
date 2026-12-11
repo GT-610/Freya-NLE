@@ -15,9 +15,13 @@
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
 mod encoding;
+mod script;
 mod track;
 
 pub use encoding::TextEncoding;
+pub use script::{
+    DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptTrack,
+};
 pub use track::TrackValue;
 
 use std::fmt::{Display, Formatter};

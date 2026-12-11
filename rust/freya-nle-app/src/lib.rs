@@ -20,6 +20,7 @@ pub mod package_manager;
 pub mod preset_store;
 pub mod project_io;
 pub mod recovery;
+pub mod script_catalog;
 pub mod selection;
 pub mod selection_edit;
 pub mod settings;

@@ -161,12 +161,16 @@ pub(super) fn install_timeline_file_drop(
                             return None;
                         }
                     };
-                    return workspace.drop_exo_object_file(
+                    return workspace.drop_exo_object_file_with_scripts(
                         &file,
                         frame,
                         layer,
                         &catalog,
                         window.get_maximum_layers(),
+                        freya_nle_app::script_catalog::catalog_from_settings(
+                            &dropped_settings.borrow(),
+                        )
+                        .as_ref(),
                     );
                 }
                 // A fragment is the same idea without the translation step.

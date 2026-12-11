@@ -5,7 +5,7 @@ use freya_nle_core::api::{
     evaluate_keyframe_track, inspect_keyframe_track,
 };
 pub use freya_nle_core::api::{KeyframePoint, keyframe_interpolation_names};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,15 +350,100 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
     // `check0` are lists rather than parameters of their own. Reading only the top-level
     // `exo_` keys meant a preserved script object showed none of its numbers, which are the
     // settings it actually has.
+    //
+    // When the script catalog resolved the entry, each trackbar row shows the label the
+    // script gave it with its range and unit instead of the bare key: `E序号` rather than
+    // `track0`. The value comes from `exoTracks`, which is what this object had the
+    // control set to.
+    let descriptions = script_param_descriptions(effect);
     for group in ["exoTracks", "exoChecks"] {
         let Some(entries) = effect.params.get(group).and_then(Value::as_object) else {
             continue;
         };
         for (key, value) in entries {
-            controls.push(unsupported_control(key, key, value.clone()));
+            let description = descriptions.as_ref().and_then(|map| map.get(key));
+            let label = description
+                .map(|(label, _)| label.clone())
+                .unwrap_or_else(|| key.clone());
+            let range = description.and_then(|(_, range)| range.clone());
+            controls.push(unsupported_script_control(
+                key,
+                &label,
+                value.clone(),
+                range,
+            ));
         }
     }
     controls
+}
+
+/// `(label, range)` per Lua name, from the script entry's parameter descriptions.
+type ScriptParamDescriptions = std::collections::BTreeMap<String, (String, Option<Value>)>;
+
+/// Collects the control descriptions a placeholder's `exoScriptParams` carries.
+///
+/// The map is keyed by the value's Lua name — `track0`, a check slot, or a dialog variable —
+/// which is the same key `exoTracks` and `exoChecks` store the object's values under, so a
+/// row and its description find each other without any position arithmetic.
+fn script_param_descriptions(effect: &EffectDocument) -> Option<ScriptParamDescriptions> {
+    let descriptions = effect
+        .params
+        .get("exoScriptParams")
+        .and_then(Value::as_array)?;
+    let mut map = ScriptParamDescriptions::new();
+    for description in descriptions {
+        let Some(object) = description.as_object() else {
+            continue;
+        };
+        let name = object.get("name").and_then(Value::as_str)?;
+        let label = object
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or(name)
+            .to_owned();
+        // A numeric control carries its range and unit; the settings row displays them the
+        // way the catalogue effects do. A dialog check or colour shows its kind instead.
+        let mut range = Map::new();
+        if let Some(min) = object.get("min") {
+            range.insert("minimum".to_owned(), min.clone());
+        }
+        if let Some(max) = object.get("max") {
+            range.insert("maximum".to_owned(), max.clone());
+        }
+        if let Some(step) = object.get("step") {
+            range.insert("step".to_owned(), step.clone());
+        }
+        if let Some(scale) = object.get("scale") {
+            range.insert("unit".to_owned(), Value::from(format!("×{scale}")));
+        }
+        map.insert(
+            name.to_owned(),
+            (label, (!range.is_empty()).then_some(Value::Object(range))),
+        );
+    }
+    Some(map)
+}
+
+/// One read-only row for a preserved value whose script control is known.
+///
+/// The range and unit come from the script entry's `--track` declaration, so the row shows
+/// the same numbers the script author wrote into AviUtl's dialog.
+fn unsupported_script_control(
+    param: &str,
+    label: &str,
+    value: Value,
+    range: Option<Value>,
+) -> ObjectControl {
+    let mut control = unsupported_control(param, label, value);
+    if let Some(range) = range.and_then(|range| range.as_object().cloned()) {
+        control.minimum = range.get("minimum").and_then(Value::as_f64);
+        control.maximum = range.get("maximum").and_then(Value::as_f64);
+        control.step = range.get("step").and_then(Value::as_f64);
+        if let Some(unit) = range.get("unit").and_then(Value::as_str) {
+            control.unit = unit.to_owned();
+        }
+    }
+    control
 }
 
 /// One read-only row for a preserved value.
@@ -817,6 +902,90 @@ mod placeholder_tests {
                 .all(|row| row.kind == ObjectControlKind::Unsupported),
             "a placeholder must not look editable"
         );
+    }
+
+    #[test]
+    fn resolved_script_parameters_label_their_rows() {
+        // What `placeholder_effect` writes when the script catalog resolved the entry: the
+        // entry's parameter model under `exoScriptParams`, alongside the raw values.
+        let effect = EffectDocument {
+            id: "aviutl.exo.placeholder".to_owned(),
+            name: "自定义物件".to_owned(),
+            enabled: false,
+            params: serde_json::Map::from_iter([
+                ("exoDisplayName".to_owned(), json!("自定义物件")),
+                (
+                    "exoTracks".to_owned(),
+                    json!({"track0": "25.00", "track1": "3.00"}),
+                ),
+                (
+                    "exoScriptParams".to_owned(),
+                    json!([
+                        {
+                            "name": "track0",
+                            "label": "E序号",
+                            "min": 1.0,
+                            "max": 99999999.0,
+                            "default": 1.0,
+                            "step": 1.0,
+                        },
+                        {
+                            "name": "track1",
+                            "label": "连接点",
+                            "min": -99.0,
+                            "max": 99.0,
+                            "default": 0.0,
+                            "step": 0.01,
+                        },
+                        {
+                            "name": "check0",
+                            "label": "结合",
+                            "kind": "check",
+                            "default": false,
+                        },
+                    ]),
+                ),
+            ]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        };
+        let controls = placeholder_controls(&effect);
+        let track0 = controls
+            .iter()
+            .find(|row| row.param.as_deref() == Some("track0"))
+            .expect("the trackbar row is present");
+        // The row carries the script's label and range rather than the bare key.
+        assert_eq!(track0.label, "E序号");
+        assert_eq!(track0.minimum, Some(1.0));
+        assert_eq!(track0.maximum, Some(99_999_999.0));
+        assert_eq!(track0.step, Some(1.0));
+        assert_eq!(track0.value, json!("25.00"));
+        let track1 = controls
+            .iter()
+            .find(|row| row.param.as_deref() == Some("track1"))
+            .unwrap();
+        assert_eq!(track1.label, "连接点");
+        assert_eq!(track1.step, Some(0.01));
+        // A row the descriptions do not cover keeps the bare key as its label.
+        let other = placeholder_controls(&EffectDocument {
+            id: "aviutl.exo.placeholder".to_owned(),
+            name: String::new(),
+            enabled: false,
+            params: serde_json::Map::from_iter([(
+                "exoTracks".to_owned(),
+                json!({"track9": "1.00"}),
+            )]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        });
+        // The first row is always the display name; the trackbar rows follow.
+        assert_eq!(other[0].label, "");
+        let track9 = other
+            .iter()
+            .find(|row| row.param.as_deref() == Some("track9"))
+            .expect("the trackbar row is present");
+        assert_eq!(track9.label, "track9");
+        assert_eq!(track9.minimum, None);
     }
 }
 

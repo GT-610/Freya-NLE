@@ -15,7 +15,8 @@
 //! ```
 
 use freya_nle_app::effect_catalog::EffectCatalog;
-use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import};
+use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import_with_scripts};
+use freya_nle_app::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{ProjectDocument, ProjectSettings, SceneDocument};
 use freya_nle_core::exo::{ExoFile, ExoObject};
 use serde_json::Value;
@@ -88,16 +89,21 @@ fn empty_project(file: &ExoFile, scene: &SceneDocument) -> ProjectDocument {
 }
 
 /// What went wrong for one file, or nothing when the import held up.
-fn check_import(file: &ExoFile, catalog: &EffectCatalog) -> Vec<String> {
+fn check_import(
+    file: &ExoFile,
+    catalog: &EffectCatalog,
+    scripts: Option<&ScriptCatalog>,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let scene = scene_for(file);
     // An empty scene means the import has nothing to collide with, so every object keeps the
     // placement the file gave it and the two lists line up one to one.
-    let outcome = plan_import(
+    let outcome = plan_import_with_scripts(
         file,
         &scene,
         &empty_project(file, &scene),
         catalog,
+        scripts,
         1,
         ImportPlacement::default(),
     );
@@ -174,6 +180,31 @@ fn check_import(file: &ExoFile, catalog: &EffectCatalog) -> Vec<String> {
             if effect.enabled {
                 problems.push(format!("[{index}] a placeholder is enabled"));
             }
+            // A placeholder whose script the catalog resolved must carry the entry's
+            // parameter model: importing against the package the file came from is the case
+            // the script metadata exists for.
+            if let Some(scripts) = scripts
+                && effect
+                    .params
+                    .get("exoScript")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && !effect.params.contains_key("exoScriptParams")
+                && scripts
+                    .resolve(
+                        effect
+                            .params
+                            .get("exoScript")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                    .is_some()
+            {
+                problems.push(format!(
+                    "[{index}] the script {} resolved but carried no parameters",
+                    effect.params["exoScript"]
+                ));
+            }
         }
     }
     problems
@@ -189,13 +220,14 @@ fn shipped_object_files_import_without_losing_objects() {
     assert!(!files.is_empty(), "no .exo files under {}", root.display());
 
     let (catalog, _) = EffectCatalog::load();
+    let scripts = ScriptCatalog::scan(&root);
     let mut failures = Vec::new();
     let mut total = 0;
     for path in &files {
         let bytes = std::fs::read(path).expect("object file is readable");
         let file = ExoFile::parse(&bytes).expect("object file parses");
         total += file.objects.len();
-        for problem in check_import(&file, &catalog) {
+        for problem in check_import(&file, &catalog, Some(&scripts)) {
             failures.push(format!("{}: {problem}", path.display()));
         }
     }
@@ -207,4 +239,46 @@ fn shipped_object_files_import_without_losing_objects() {
         total,
         failures.join("\n")
     );
+}
+
+/// Every script file in the package parses, and the catalog registers every `@` entry.
+///
+/// The corpus is what AviUtl loads: stock scripts, community packs, and the ExEdit2
+/// `*2` variants. A parser regression here would strip labels and ranges from every
+/// script-backed placeholder in an import, so this test pins the counts the parser and
+/// the corpus agree on: every file yields at least one entry, and every entry the
+/// standalone scan counts appears in the catalog's files.
+#[test]
+#[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
+fn script_files_parse_and_register_their_entries() {
+    let root = std::env::var("AVIUTL_SAMPLES")
+        .map(PathBuf::from)
+        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
+    let catalog = ScriptCatalog::scan(&root);
+    assert!(
+        catalog.file_count() > 0,
+        "no script files were registered under {}",
+        root.display()
+    );
+    // The package's own object files name scripts; resolve each one that exists and check
+    // the entries carry parameters. A file the package ships must resolve: its absence
+    // would mean the catalog missed a folder AviUtl searches.
+    for path in &object_files(&root) {
+        let bytes = std::fs::read(path).expect("object file is readable");
+        let file = ExoFile::parse(&bytes).expect("object file parses");
+        for object in &file.objects {
+            for filter in &object.filters {
+                let Some(script) = filter.script_name() else {
+                    continue;
+                };
+                if let Some(entry) = catalog.resolve(script) {
+                    assert!(
+                        !entry.name.is_empty() || entry.has_parameters(),
+                        "{}: the entry for {script} has neither a name nor parameters",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 }

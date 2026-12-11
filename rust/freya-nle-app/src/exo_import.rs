@@ -15,10 +15,13 @@ use crate::exo_mapping::{
     BLEND_MODES, DRAWING_TRACKS, FilterMapping, ObjectMapping, TrackMapping, filter_mapping,
     is_drawing_filter, object_mapping,
 };
+use crate::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{
     ClipDocument, EffectDocument, EffectMetadata, ProjectDocument, SceneDocument,
 };
-use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject, TextEncoding, TrackValue};
+use freya_nle_core::exo::{
+    DialogKind, ExoFile, ExoFilter, ExoObject, ScriptEntry, TextEncoding, TrackValue,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -152,6 +155,33 @@ pub fn plan_import(
     first_clip_id: i32,
     placement: ImportPlacement,
 ) -> ImportOutcome {
+    plan_import_with_scripts(
+        file,
+        scene,
+        document,
+        catalog,
+        None,
+        first_clip_id,
+        placement,
+    )
+}
+
+/// Plans an import, resolving script-backed placeholders against an AviUtl package's script
+/// catalog.
+///
+/// A placeholder that names a script the catalog knows (`name=设定@uf_easing`) carries its
+/// parameters with labels, ranges, and defaults, so the object settings panel shows what
+/// the script's controls mean instead of `track0`. The catalog is optional: without one
+/// the import behaves as before, and the report names the missing script the same way.
+pub fn plan_import_with_scripts(
+    file: &ExoFile,
+    scene: &SceneDocument,
+    document: &ProjectDocument,
+    catalog: &EffectCatalog,
+    scripts: Option<&ScriptCatalog>,
+    first_clip_id: i32,
+    placement: ImportPlacement,
+) -> ImportOutcome {
     let mut outcome = ImportOutcome::default();
     let maximum_layer = placement.maximum_layers.clamp(1, 512) - 1;
     for (index, object) in file.objects.iter().enumerate() {
@@ -166,6 +196,7 @@ pub fn plan_import(
             catalog,
             target,
             file.encoding,
+            scripts,
             &mut outcome.report,
         ) else {
             continue;
@@ -202,6 +233,7 @@ fn translate_object(
     catalog: &EffectCatalog,
     target: ObjectTarget,
     encoding: TextEncoding,
+    scripts: Option<&ScriptCatalog>,
     report: &mut ImportReport,
 ) -> Option<ClipDocument> {
     let ObjectTarget {
@@ -230,6 +262,11 @@ fn translate_object(
 
     let display = object_filter.display_name();
     let mut effects = Vec::new();
+    // The script catalog is consulted only for placeholders; a translated object has a
+    // catalogue entry whose parameters already carry labels and ranges.
+    let object_script = scripts
+        .and_then(|scripts| scripts.resolve(object_filter.script_name().unwrap_or_default()));
+    let object_placeholder = || placeholder_effect(object_filter, object_script);
     let (clip_type, object_effect) = match figure_shape(object_filter, catalog, duration) {
         Some((clip_type, effect)) => {
             report.translated += 1;
@@ -248,7 +285,7 @@ fn translate_object(
                             "{display}: the {} object is not available",
                             mapping.object_id
                         ));
-                        (placeholder_type(display), placeholder_effect(object_filter))
+                        (placeholder_type(display), object_placeholder())
                     }
                 }
             }
@@ -257,7 +294,7 @@ fn translate_object(
                 report
                     .notes
                     .push(placeholder_note(display, object_filter.script_name()));
-                (placeholder_type(display), placeholder_effect(object_filter))
+                (placeholder_type(display), object_placeholder())
             }
         },
     };
@@ -279,7 +316,11 @@ fn translate_object(
     };
     for filter in filters.iter().take(effect_end).skip(1) {
         if !internal(filter) {
-            effects.push(translate_filter(filter, catalog, report, duration));
+            let script = scripts
+                .and_then(|scripts| scripts.resolve(filter.script_name().unwrap_or_default()));
+            effects.push(translate_filter_with_script(
+                filter, catalog, report, duration, script,
+            ));
         }
     }
 
@@ -567,11 +608,12 @@ fn build_transform(
     Some(effect)
 }
 
-fn translate_filter(
+fn translate_filter_with_script(
     filter: &ExoFilter,
     catalog: &EffectCatalog,
     report: &mut ImportReport,
     duration: i32,
+    script: Option<&ScriptEntry>,
 ) -> EffectDocument {
     let display = filter.display_name();
     let Some(mapping): Option<&FilterMapping> = filter_mapping(display) else {
@@ -579,7 +621,7 @@ fn translate_filter(
         report
             .notes
             .push(placeholder_note(display, filter.script_name()));
-        return placeholder_effect(filter);
+        return placeholder_effect(filter, script);
     };
     let Some(metadata) = catalog.find(mapping.effect_id) else {
         report.placeholders += 1;
@@ -587,11 +629,11 @@ fn translate_filter(
             "{display}: the {} effect is not available",
             mapping.effect_id
         ));
-        return placeholder_effect(filter);
+        return placeholder_effect(filter, script);
     };
     let Some(mut effect) = catalog_effect(catalog, mapping.effect_id) else {
         report.placeholders += 1;
-        return placeholder_effect(filter);
+        return placeholder_effect(filter, script);
     };
     apply_mappings(
         &mut effect,
@@ -627,7 +669,13 @@ fn placeholder_note(display: &str, script: Option<&str>) -> String {
 }
 
 /// Preserves an object or filter this build cannot translate.
-fn placeholder_effect(filter: &ExoFilter) -> EffectDocument {
+///
+/// `script` is the parameter metadata of the ExEdit script entry the filter names, when the
+/// script catalog resolved it. Its labels, ranges, and defaults ride along as
+/// `exoScriptParams`, so the object settings panel can show what the numbers mean. The raw
+/// `track0` values stay under `exoTracks`: the script metadata describes the controls, the
+/// filter values are what this object had them set to.
+fn placeholder_effect(filter: &ExoFilter, script: Option<&ScriptEntry>) -> EffectDocument {
     let display = filter.display_name();
     let mut params = Map::new();
     params.insert("exoDisplayName".to_owned(), Value::from(display));
@@ -636,6 +684,11 @@ fn placeholder_effect(filter: &ExoFilter) -> EffectDocument {
     }
     if let Some(parameter) = filter.script_parameter() {
         params.insert("exoScriptParameter".to_owned(), Value::from(parameter));
+    }
+    if let Some(entry) = script
+        && let Some(described) = describe_script_parameters(entry)
+    {
+        params.insert("exoScriptParams".to_owned(), described);
     }
     let tracks = filter
         .entries
@@ -686,6 +739,74 @@ fn placeholder_effect(filter: &ExoFilter) -> EffectDocument {
         keyframes: None,
         extra: BTreeMap::new(),
     }
+}
+
+/// Serializes a script entry's parameter model for the placeholder's `exoScriptParams`.
+///
+/// Every control carries its Lua name (how the object file stores the value), its label,
+/// and everything the settings panel needs to present it: minimum, maximum, default, step,
+/// and for dialog items the widget kind and default expression. A scale other than 1 means
+/// ExEdit multiplies the stored value by it for display.
+fn describe_script_parameters(entry: &ScriptEntry) -> Option<Value> {
+    let mut controls = Vec::new();
+    for track in &entry.tracks {
+        let mut control = Map::new();
+        control.insert("name".to_owned(), Value::from(track.lua_name.clone()));
+        control.insert("label".to_owned(), Value::from(track.label.clone()));
+        control.insert("min".to_owned(), number(track.min));
+        control.insert("max".to_owned(), number(track.max));
+        control.insert("default".to_owned(), number(track.default));
+        control.insert("step".to_owned(), number(track.step));
+        if track.scale != 1.0 {
+            control.insert("scale".to_owned(), number(track.scale));
+        }
+        controls.push(Value::Object(control));
+    }
+    for check in &entry.checks {
+        let mut control = Map::new();
+        control.insert("name".to_owned(), Value::from(check.lua_name.clone()));
+        control.insert("label".to_owned(), Value::from(check.label.clone()));
+        control.insert("kind".to_owned(), Value::from("check"));
+        control.insert("default".to_owned(), Value::Bool(check.default));
+        controls.push(Value::Object(control));
+    }
+    for dialog in &entry.dialog {
+        let mut control = Map::new();
+        control.insert("name".to_owned(), Value::from(dialog.lua_name.clone()));
+        control.insert("label".to_owned(), Value::from(dialog.label.clone()));
+        control.insert(
+            "kind".to_owned(),
+            Value::from(match dialog.kind {
+                DialogKind::Value => "value",
+                DialogKind::Check => "check",
+                DialogKind::Color => "color",
+                DialogKind::Figure => "figure",
+            }),
+        );
+        control.insert("default".to_owned(), Value::from(dialog.default.clone()));
+        controls.push(Value::Object(control));
+    }
+    if let Some(color) = entry.color {
+        let mut control = Map::new();
+        control.insert("name".to_owned(), Value::from("color"));
+        control.insert("kind".to_owned(), Value::from("color"));
+        control.insert("default".to_owned(), Value::from(format!("#{color:06x}")));
+        controls.push(Value::Object(control));
+    }
+    if entry.file {
+        let mut control = Map::new();
+        control.insert("name".to_owned(), Value::from("file"));
+        control.insert("kind".to_owned(), Value::from("file"));
+        controls.push(Value::Object(control));
+    }
+    if let Some(param) = &entry.param {
+        let mut control = Map::new();
+        control.insert("name".to_owned(), Value::from("param"));
+        control.insert("kind".to_owned(), Value::from("param"));
+        control.insert("default".to_owned(), Value::from(param.clone()));
+        controls.push(Value::Object(control));
+    }
+    (!controls.is_empty()).then_some(Value::Array(controls))
 }
 
 /// Keeps every source key on a translated effect.
@@ -1613,6 +1734,96 @@ mod tests {
         );
         assert_eq!(placeholder.params["exoChecks"]["check0"], Value::from("1"));
         assert_eq!(outcome.report.placeholders, 1);
+    }
+
+    /// A script catalog built from a temp package whose `script/` folder holds the entry the
+    /// sample object names.
+    fn sample_script_catalog() -> (crate::script_catalog::ScriptCatalog, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let package = std::env::temp_dir().join(format!(
+            "freya-exo-script-{}",
+            SEQUENCE.fetch_add(1, Ordering::Relaxed) + std::process::id() as u64 * 1_000_000
+        ));
+        std::fs::create_dir_all(package.join("script")).unwrap();
+        // @uf_easing.anm defines the entry the sample object's name=uf_easing points at.
+        std::fs::write(
+            package.join("script").join("@uf_easing.anm"),
+            "@设定\r\n--track0:E序号,1,99999999,1,1\r\n--track1:连接点,-99,99,0,0.01\r\n--check0:结合,0\r\nobj.ox=0\r\n",
+        )
+        .unwrap();
+        let catalog = crate::script_catalog::ScriptCatalog::scan(&package);
+        (catalog, package)
+    }
+
+    #[test]
+    fn a_resolved_script_gives_placeholders_real_labels_and_ranges() {
+        let (catalog, _) = EffectCatalog::load();
+        let (scripts, package) = sample_script_catalog();
+        let file = ExoFile::parse(&sample()).expect("sample object file");
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            10,
+            ImportPlacement::default(),
+        );
+        let script = &outcome.clips[1];
+        let placeholder = &script.effects[0];
+        // The entry's parameter model rides along on the placeholder.
+        let described = placeholder
+            .params
+            .get("exoScriptParams")
+            .and_then(Value::as_array)
+            .expect("the script entry's parameters are preserved");
+        let first = described[0].as_object().unwrap();
+        assert_eq!(first["name"], Value::from("track0"));
+        assert_eq!(first["label"], Value::from("E序号"));
+        assert_eq!(first["min"], Value::from(1.0));
+        assert_eq!(first["max"], Value::from(99_999_999.0));
+        assert_eq!(first["default"], Value::from(1.0));
+        assert_eq!(first["step"], Value::from(1.0));
+        // The second track declares scale 1 and a 0.01 step; both survived.
+        let second = described[1].as_object().unwrap();
+        assert_eq!(second["name"], Value::from("track1"));
+        assert_eq!(second["step"], Value::from(0.01));
+        // The check carries its default as a boolean.
+        let check = described[2].as_object().unwrap();
+        assert_eq!(check["name"], Value::from("check0"));
+        assert_eq!(check["label"], Value::from("结合"));
+        assert_eq!(check["kind"], Value::from("check"));
+        assert_eq!(check["default"], Value::Bool(false));
+        // The raw values the object file carried are untouched.
+        assert_eq!(
+            placeholder.params["exoTracks"]["track0"],
+            Value::from("0.00")
+        );
+        std::fs::remove_dir_all(&package).unwrap();
+    }
+
+    #[test]
+    fn without_a_script_catalog_placeholders_keep_the_previous_shape() {
+        let (catalog, _) = EffectCatalog::load();
+        let file = ExoFile::parse(&sample()).expect("sample object file");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            10,
+            ImportPlacement::default(),
+        );
+        let placeholder = &outcome.clips[1].effects[0];
+        assert!(
+            !placeholder.params.contains_key("exoScriptParams"),
+            "no catalog was supplied, so no script metadata should appear"
+        );
+        assert_eq!(
+            placeholder.params["exoTracks"]["track0"],
+            Value::from("0.00")
+        );
     }
 
     #[test]

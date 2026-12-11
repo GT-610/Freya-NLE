@@ -675,6 +675,8 @@ impl LifecycleUi {
         let index = self.model.borrow_mut().create_project(defaults);
         let imported = {
             let catalog = self.effect_catalog.borrow();
+            let scripts =
+                freya_nle_app::script_catalog::catalog_from_settings(&self.settings.borrow());
             let mut model = self.model.borrow_mut();
             let Some(workspace) = model.workspace_mut(index) else {
                 return;
@@ -682,7 +684,12 @@ impl LifecycleUi {
             // The project exists now, so a failure here leaves an empty one behind rather than
             // nothing; say so instead of showing an empty timeline without a word.
             if workspace
-                .append_exo_object_file(&file, &catalog, freya_nle_app::MAX_TIMELINE_LAYERS)
+                .append_exo_object_file_with_scripts(
+                    &file,
+                    &catalog,
+                    freya_nle_app::MAX_TIMELINE_LAYERS,
+                    scripts.as_ref(),
+                )
                 .is_some()
             {
                 Ok(())
@@ -732,6 +739,8 @@ impl LifecycleUi {
         };
         let catalog = self.effect_catalog.borrow();
         let imported = {
+            let scripts =
+                freya_nle_app::script_catalog::catalog_from_settings(&self.settings.borrow());
             let mut model = self.model.borrow_mut();
             let Some(workspace) = model.current_workspace_mut() else {
                 show_error_dialog(localized(
@@ -741,7 +750,12 @@ impl LifecycleUi {
                 ));
                 return;
             };
-            workspace.append_exo_object_file(&file, &catalog, freya_nle_app::MAX_TIMELINE_LAYERS)
+            workspace.append_exo_object_file_with_scripts(
+                &file,
+                &catalog,
+                freya_nle_app::MAX_TIMELINE_LAYERS,
+                scripts.as_ref(),
+            )
         };
         drop(catalog);
         if imported.is_some() {
