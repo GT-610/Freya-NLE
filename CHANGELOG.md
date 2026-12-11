@@ -4,6 +4,15 @@ All notable changes to Freya NLE are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- ExEdit script files (`.anm`, `.obj`, `.cam`, `.tra`, `.scn` and the ExEdit2
+  `*2` variants) are read into a script catalog. Pointing the
+  `aviutlPackageRoot` setting at an AviUtl package makes every imported
+  placeholder that names a script show that script's controls: real labels,
+  ranges, defaults, and units instead of bare `track0` keys. Imports without
+  the setting behave exactly as before, and no AviUtl-side file is ever
+  written.
+
 ## [0.8.3] - 2026-12-07
 
 ### Added
