@@ -5,26 +5,19 @@ All notable changes to Freya NLE are documented in this file.
 ## [Unreleased]
 
 ### Added
-- ExEdit script files (`.anm`, `.obj`, `.cam`, `.tra`, `.scn` and the ExEdit2
-  `*2` variants) are read into a script catalog. Pointing the
-  `aviutlPackageRoot` setting at an AviUtl package makes every imported
-  placeholder that names a script show that script's controls: real labels,
-  ranges, defaults, and units instead of bare `track0` keys. Imports without
-  the setting behave exactly as before, and no AviUtl-side file is ever
-  written.
-- Trackbar motions that name the `uf_easing` script (the easing pack shipped
-  with the Chinese pack) now import their exact curve: the motion parameter
-  selects from the script's 41-entry Tweener table, which is the same curve set
-  our evaluator implements in the same order. `16@…` becomes
-  `ease_in_out_quint` instead of the previous linear stand-in.
-- Every other script-backed motion a package provides can now be imported as
-  its real curve too: the `.tra` entry named by the motion runs in the
-  sandboxed Lua 5.1 VM, with the change-method interface (`obj.getpoint`,
-  `obj.interpolation`, `obj.rand`, and `require` of the pack's `.lua`
-  modules) the stock scripts use, and the sampled curve bakes into
-  keyframes. The stock power curves, folds, and cycles from the Chinese
-  pack import as what they actually do; a motion whose script is missing or
-  fails keeps the previous labelled approximation.
+- Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
+  AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
+  declarations (including ExEdit2 variants) to label preserved trackbars and
+  checkboxes. Original values are kept; the placeholders remain read-only.
+- Ordinary `uf_easing` motions map their curve IDs to the corresponding native
+  easing names. The other `uf_easing` modes do not treat their parameters as
+  curve IDs.
+- Supported two-point `.tra` motions are imported as editable keyframes, with
+  bounded sampling for longer clips. Lua module search is limited to the motion's
+  directory and the configured package's script directory. A missing script,
+  unsupported context (such as a midpoint chain), or exhausted budget falls
+  back to native interpolation and preserves the original motion data.
+  No AviUtl files are written.
 
 ## [0.8.3] - 2026-12-07
 

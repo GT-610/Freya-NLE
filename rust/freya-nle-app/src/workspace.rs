@@ -4188,6 +4188,11 @@ impl WorkspaceModel {
         true
     }
 
+    /// The report produced by the most recent object-file import, until the UI reads it.
+    pub fn take_import_report(&mut self) -> Option<crate::exo_import::ImportReport> {
+        self.last_import_report.take()
+    }
+
     /// Imports an AviUtl ExEdit object file into the selected scene as one undoable edit.
     ///
     /// The whole file is one transaction, matching AviUtl's own "import object file" command:
@@ -4196,11 +4201,6 @@ impl WorkspaceModel {
     /// Returns where the import ends: the frame after the last imported object and the lowest
     /// layer among the imported objects, so a drop can advance its target the way media drops
     /// do.
-    /// The report produced by the most recent object-file import, until the UI reads it.
-    pub fn take_import_report(&mut self) -> Option<crate::exo_import::ImportReport> {
-        self.last_import_report.take()
-    }
-
     pub fn import_exo_object_file(
         &mut self,
         file: &freya_nle_core::exo::ExoFile,
@@ -7001,7 +7001,7 @@ mod tests {
     fn object_file_fixture() -> freya_nle_core::exo::ExoFile {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(
-            b"[exedit]\r\nwidth=1920\r\nheight=1080\r\nrate=60\r\nscale=100\r\nlength=300\r\n\
+            b"[exedit]\r\nwidth=1920\r\nheight=1080\r\nrate=60\r\nscale=1\r\nlength=300\r\n\
               audio_rate=48000\r\naudio_ch=2\r\n",
         );
         bytes.extend_from_slice(b"[0]\r\nstart=1\r\nend=16\r\nlayer=2\r\n");
@@ -7268,7 +7268,7 @@ mod tests {
         let defaults = ProjectDefaults {
             width: file.header.width,
             height: file.header.height,
-            fps: file.header.rate,
+            fps: file.header.fps(),
             sample_rate: file.header.audio_rate,
             ..ProjectDefaults::default()
         };

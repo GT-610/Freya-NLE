@@ -6,9 +6,6 @@
 //! double-byte maps are committed as generated tables; see `data/README.md` for
 //! how they are produced and what each index means.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
-
 /// GBK double-byte map: one big-endian `u16` per index, `0xFFFF` for unmapped.
 const GBK_TABLE: &[u8] = include_bytes!("../../data/gbk.bin");
 /// Shift-JIS double-byte map, same representation.
@@ -21,7 +18,7 @@ const SHIFT_JIS_TRAILS: usize = 188;
 /// The text encoding of an object file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextEncoding {
-    /// Plain UTF-8, used by hand-written files and by our own exports.
+    /// Plain UTF-8, used by hand-written files and ExEdit2 scripts.
     Utf8,
     /// GBK / CP936, the code page of the AviUtl Chinese translation packs.
     #[default]
@@ -76,25 +73,6 @@ impl TextEncoding {
             Self::ShiftJis => {
                 decode_multibyte(bytes, SHIFT_JIS_TABLE, SHIFT_JIS_TRAILS, Self::ShiftJis)
             }
-        }
-    }
-
-    /// Encodes `text`, writing `?` for characters the code page cannot represent.
-    ///
-    /// UTF-8 is lossless. GBK and Shift-JIS fall back to `?` only for characters outside
-    /// the code page, which keeps the bytes valid for AviUtl's reader instead of emitting
-    /// a file it cannot parse.
-    pub fn encode(self, text: &str) -> Vec<u8> {
-        match self {
-            Self::Utf8 => text.as_bytes().to_vec(),
-            Self::Gbk => encode_with(&REVERSE_GBK, GBK_TABLE, GBK_TRAILS, Self::Gbk, text),
-            Self::ShiftJis => encode_with(
-                &REVERSE_SHIFT_JIS,
-                SHIFT_JIS_TABLE,
-                SHIFT_JIS_TRAILS,
-                Self::ShiftJis,
-                text,
-            ),
         }
     }
 
@@ -206,61 +184,6 @@ fn decode_multibyte(bytes: &[u8], table: &[u8], trails: usize, encoding: TextEnc
     output
 }
 
-fn encode_with(
-    reverse: &OnceLock<HashMap<char, u16>>,
-    table: &[u8],
-    trails: usize,
-    encoding: TextEncoding,
-    text: &str,
-) -> Vec<u8> {
-    let reverse = reverse.get_or_init(|| build_reverse_for(table, trails, encoding));
-    let mut output = Vec::with_capacity(text.len());
-    for character in text.chars() {
-        let codepoint = u32::from(character);
-        if codepoint < 0x80 {
-            output.push(codepoint as u8);
-            continue;
-        }
-        match reverse.get(&character) {
-            Some(&pair) => {
-                output.push((pair >> 8) as u8);
-                output.push(pair as u8);
-            }
-            None => output.push(b'?'),
-        }
-    }
-    output
-}
-
-/// Maps every decodable character back to its two-byte code.
-///
-/// Each code page gets its own map, built from its own table: the GBK and Shift-JIS spaces
-/// overlap, so a shared map would encode characters as bytes the other table never produced.
-fn build_reverse_for(table: &[u8], trails: usize, encoding: TextEncoding) -> HashMap<char, u16> {
-    let mut reverse = HashMap::with_capacity(table.len() / 2);
-    for lead_index in 0..(table.len() / 2 / trails) {
-        for trail_index in 0..trails {
-            let Some(character) = table_lookup(table, lead_index * trails + trail_index) else {
-                continue;
-            };
-            let lead = match encoding {
-                TextEncoding::Gbk => 0x81 + lead_index,
-                _ if lead_index < 31 => 0x81 + lead_index,
-                _ => 0xe0 + (lead_index - 31),
-            } as u8;
-            let trail_offset = if trail_index < 0x3f { 0x40 } else { 0x41 };
-            let trail = (trail_index + trail_offset) as u8;
-            reverse
-                .entry(character)
-                .or_insert(u16::from_be_bytes([lead, trail]));
-        }
-    }
-    reverse
-}
-
-static REVERSE_GBK: OnceLock<HashMap<char, u16>> = OnceLock::new();
-static REVERSE_SHIFT_JIS: OnceLock<HashMap<char, u16>> = OnceLock::new();
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,24 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn prefers_utf8_and_round_trips_every_encoding() {
+    fn prefers_valid_utf8() {
         assert_eq!(TextEncoding::detect("動画".as_bytes()), TextEncoding::Utf8);
-        for encoding in [
-            TextEncoding::Utf8,
-            TextEncoding::Gbk,
-            TextEncoding::ShiftJis,
-        ] {
-            let text = match encoding {
-                TextEncoding::Utf8 => "AviUtl 動画 テキスト",
-                TextEncoding::Gbk => "标准属性 缩放率",
-                TextEncoding::ShiftJis => "テキスト 図形",
-            };
-            assert_eq!(
-                encoding.decode(&encoding.encode(text)),
-                text,
-                "{encoding:?}"
-            );
-        }
+        assert_eq!(
+            TextEncoding::Utf8.decode("AviUtl 動画 テキスト".as_bytes()),
+            "AviUtl 動画 テキスト"
+        );
     }
 
     #[test]
@@ -374,7 +285,6 @@ mod tests {
     fn unmappable_sequences_become_replacement_characters() {
         let decoded = TextEncoding::Gbk.decode(&[0xff, 0xff]);
         assert!(decoded.contains('\u{fffd}'));
-        assert_eq!(TextEncoding::Gbk.encode("\u{1f600}"), b"?");
     }
 
     #[test]
@@ -385,7 +295,6 @@ mod tests {
             TextEncoding::ShiftJis,
         ] {
             assert_eq!(encoding.decode(b"track0=1.00"), "track0=1.00");
-            assert_eq!(encoding.encode("track0"), b"track0");
         }
     }
 }

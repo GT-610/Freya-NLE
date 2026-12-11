@@ -5,10 +5,8 @@
 //! section per filter in that object's stack. Keys are not quoted and values may contain
 //! `=`, so a line splits on its first `=` only.
 //!
-//! The model here is deliberately lossless rather than semantic: known keys are exposed
-//! through typed accessors, and every key a file contains is kept in file order, so parsing
-//! and writing an untouched file reproduces it. Translating objects and filters into
-//! AviQtl-Plus project state is the application's job, not this module's.
+//! The reader exposes typed fields and retains unmodeled keys for import into Freya NLE.
+//! It does not serialize or export AviUtl object files.
 //!
 //! Facts taken from `exedit.auf` (see `notes/exo-format.md` outside the repository):
 //! frames and layers are 1-based on disk, `duration = end - start + 1`, and the filter
@@ -20,9 +18,10 @@ mod script;
 mod track;
 
 pub use encoding::TextEncoding;
-pub use motion::{MOTION_STEPS, MotionContext, MotionError, MotionSample, evaluate_motion};
+pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
-    DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptTrack,
+    DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,
+    ScriptTrack,
 };
 pub use track::TrackValue;
 
@@ -93,7 +92,9 @@ impl std::error::Error for ExoError {}
 pub struct ExoHeader {
     pub width: i32,
     pub height: i32,
+    /// Frame-rate numerator (or an already divided value for `rate=num/den`).
     pub rate: f64,
+    /// Frame-rate denominator for the standard `rate` / `scale` form.
     pub scale: i32,
     pub length: i32,
     pub audio_rate: i32,
@@ -104,13 +105,19 @@ pub struct ExoHeader {
     pub extra: Vec<(String, String)>,
 }
 
+impl ExoHeader {
+    pub fn fps(&self) -> f64 {
+        self.rate / f64::from(self.scale)
+    }
+}
+
 impl Default for ExoHeader {
     fn default() -> Self {
         Self {
             width: 1920,
             height: 1080,
             rate: 60.0,
-            scale: 100,
+            scale: 1,
             length: 300,
             audio_rate: 48_000,
             audio_channels: 2,
@@ -269,27 +276,12 @@ impl ExoFilter {
             .collect::<Vec<_>>();
         Some(String::from_utf16_lossy(&units))
     }
-
-    /// Sets a key, keeping the existing position when the key is already present.
-    pub fn set(&mut self, key: &str, value: impl Into<String>) {
-        let value = value.into();
-        match self.entries.iter_mut().find(|(entry, _)| entry == key) {
-            Some((_, existing)) => *existing = value,
-            None => self.entries.push((key.to_owned(), value)),
-        }
-    }
-
-    /// Removes a key, returning its value.
-    pub fn remove(&mut self, key: &str) -> Option<String> {
-        let index = self.entries.iter().position(|(entry, _)| entry == key)?;
-        Some(self.entries.remove(index).1)
-    }
 }
 
 /// A parsed object file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExoFile {
-    /// Encoding the document was read with; writing reuses it.
+    /// Source code page, also used to decode embedded paths.
     pub encoding: TextEncoding,
     pub header: ExoHeader,
     pub objects: Vec<ExoObject>,
@@ -319,92 +311,12 @@ impl ExoFile {
         parser.parse(&text)?;
         parser.finish()
     }
-
-    /// Writes the document back out, using the encoding it was read with.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut text = String::new();
-        text.push_str("[exedit]\r\n");
-        push_entry(&mut text, "width", &self.header.width.to_string());
-        push_entry(&mut text, "height", &self.header.height.to_string());
-        push_entry(&mut text, "rate", &format_rate(self.header.rate));
-        push_entry(&mut text, "scale", &self.header.scale.to_string());
-        push_entry(&mut text, "length", &self.header.length.to_string());
-        push_entry(&mut text, "audio_rate", &self.header.audio_rate.to_string());
-        push_entry(
-            &mut text,
-            "audio_ch",
-            &self.header.audio_channels.to_string(),
-        );
-        if self.header.alpha {
-            push_entry(&mut text, "alpha", "1");
-        }
-        if let Some(name) = &self.header.name {
-            push_entry(&mut text, "name", name);
-        }
-        for (key, value) in &self.header.extra {
-            push_entry(&mut text, key, value);
-        }
-
-        for (index, object) in self.objects.iter().enumerate() {
-            text.push_str(&format!("[{index}]\r\n"));
-            push_entry(&mut text, "start", &object.start.to_string());
-            push_entry(&mut text, "end", &object.end.to_string());
-            push_entry(&mut text, "layer", &object.layer.to_string());
-            if let Some(group) = object.group {
-                push_entry(&mut text, "group", &group.to_string());
-            }
-            if object.overlay {
-                push_entry(&mut text, "overlay", "1");
-            }
-            if object.clipping {
-                push_entry(&mut text, "clipping", "1");
-            }
-            if let Some(camera) = object.camera {
-                push_entry(&mut text, "camera", if camera { "1" } else { "0" });
-            }
-            if object.audio {
-                push_entry(&mut text, "audio", "1");
-            }
-            if object.chain {
-                push_entry(&mut text, "chain", "1");
-            }
-            for (key, value) in &object.extra {
-                push_entry(&mut text, key, value);
-            }
-            for (filter_index, filter) in object.filters.iter().enumerate() {
-                text.push_str(&format!("[{index}.{filter_index}]\r\n"));
-                for (key, value) in &filter.entries {
-                    push_entry(&mut text, key, value);
-                }
-            }
-        }
-        self.encoding.encode(&text)
-    }
-}
-
-fn push_entry(text: &mut String, key: &str, value: &str) {
-    text.push_str(key);
-    text.push('=');
-    text.push_str(value);
-    text.push_str("\r\n");
-}
-
-fn format_rate(value: f64) -> String {
-    let integer = value.trunc();
-    if (value - integer).abs() < 1e-9 {
-        format!("{integer:.0}")
-    } else {
-        let mut text = format!("{value:.6}");
-        while text.ends_with('0') {
-            text.pop();
-        }
-        text.trim_end_matches('.').to_owned()
-    }
 }
 
 struct Parser {
     encoding: TextEncoding,
     header: Option<ExoHeader>,
+    rate_includes_scale: bool,
     objects: Vec<ExoObject>,
     current_object: Option<usize>,
 }
@@ -414,6 +326,7 @@ impl Parser {
         Self {
             encoding,
             header: None,
+            rate_includes_scale: false,
             objects: Vec::new(),
             current_object: None,
         }
@@ -514,7 +427,10 @@ impl Parser {
             match key {
                 "width" => header.width = parse_integer(value, header.width),
                 "height" => header.height = parse_integer(value, header.height),
-                "rate" => header.rate = parse_rate(value, header.rate),
+                "rate" => {
+                    header.rate = parse_rate(value, header.rate);
+                    self.rate_includes_scale = value.contains('/');
+                }
                 "scale" => header.scale = parse_integer(value, header.scale),
                 "length" => header.length = parse_integer(value, header.length),
                 "audio_rate" => header.audio_rate = parse_integer(value, header.audio_rate),
@@ -563,15 +479,21 @@ impl Parser {
         // back to the same defaults a new project starts from.
         header.width = bounded(header.width, 32_768, ExoHeader::default().width);
         header.height = bounded(header.height, 32_768, ExoHeader::default().height);
-        header.scale = bounded(header.scale, 1000, ExoHeader::default().scale);
+        if self.rate_includes_scale {
+            header.scale = 1;
+        } else {
+            header.scale = header.scale.max(1);
+        }
         header.audio_rate = bounded(header.audio_rate, 192_000, ExoHeader::default().audio_rate);
         header.audio_channels = bounded(
             header.audio_channels,
             8,
             ExoHeader::default().audio_channels,
         );
-        if !header.rate.is_finite() || header.rate <= 0.0 || header.rate > 1000.0 {
+        let fps = header.fps();
+        if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
             header.rate = ExoHeader::default().rate;
+            header.scale = 1;
         }
         Ok(ExoFile {
             encoding: self.encoding,
@@ -678,21 +600,18 @@ mod tests {
     }
 
     #[test]
-    fn writing_reproduces_a_parsed_file() {
-        let original = sample_gbk();
-        let file = ExoFile::parse(&original).unwrap();
-        assert_eq!(file.to_bytes(), original);
-    }
-
-    #[test]
     fn keeps_unknown_keys_in_order() {
-        let input = b"[exedit]\r\nwidth=640\r\nheight=480\r\nrate=30\r\nscale=100\r\nlength=5\r\naudio_rate=44100\r\naudio_ch=2\r\nfuture_key=42\r\n[0]\r\nstart=1\r\nend=5\r\nlayer=2\r\n[0.0]\r\n_name=x\r\nodd=keeps=equals\r\n";
+        let input = b"[exedit]\r\nwidth=640\r\nheight=480\r\nrate=30\r\nscale=100\r\nlength=5\r\naudio_rate=44100\r\naudio_ch=2\r\nfirst_key=42\r\nz_key=1\r\na_key=2\r\n[0]\r\nstart=1\r\nend=5\r\nlayer=2\r\n[0.0]\r\n_name=x\r\nodd=keeps=equals\r\n";
         let file = ExoFile::parse(input).unwrap();
         assert_eq!(
             file.header.extra,
-            vec![("future_key".to_owned(), "42".to_owned())]
+            [("first_key", "42"), ("z_key", "1"), ("a_key", "2")]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
         );
-        assert_eq!(file.to_bytes(), input);
+        assert_eq!(
+            file.objects[0].filters[0].value("odd"),
+            Some("keeps=equals")
+        );
     }
 
     #[test]
@@ -720,24 +639,32 @@ mod tests {
     }
 
     #[test]
-    fn decodes_and_encodes_text_objects() {
-        let mut filter = ExoFilter::default();
-        filter.set("_name", "文本");
-        filter.set("font", "黑体");
-        filter.set("text", "137fa852");
+    fn decodes_text_objects() {
+        let filter = ExoFilter::new([
+            ("font".to_owned(), "黑体".to_owned()),
+            ("text".to_owned(), "137fa852".to_owned()),
+            ("color".to_owned(), "ffffff".to_owned()),
+        ]);
         assert_eq!(filter.utf16_text("text").as_deref(), Some("缓动"));
         assert_eq!(filter.value("font"), Some("黑体"));
-        assert_eq!(filter.color("color"), None);
-        filter.set("color", "ffffff");
+        assert_eq!(filter.color("absent"), None);
         assert_eq!(filter.color("color"), Some(0xff_ff_ff));
     }
 
     #[test]
     fn trims_nul_padded_text_buffers() {
-        let mut filter = ExoFilter::default();
-        // "A" followed by two NUL units, padded as a fixed-size buffer is.
-        filter.set("text", "4100000000000000".to_owned());
+        let filter = ExoFilter::new([("text".to_owned(), "4100000000000000".to_owned())]);
         assert_eq!(filter.utf16_text("text").as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn exedit_rate_and_scale_form_the_source_frame_rate() {
+        let file = ExoFile::parse(b"[exedit]\nrate=30000\nscale=1001\n").unwrap();
+        assert_eq!(file.header.rate, 30_000.0);
+        assert_eq!(file.header.scale, 1001);
+        assert_eq!(file.header.fps(), 30_000.0 / 1001.0);
+        let fraction = ExoFile::parse(b"[exedit]\nrate=30000/1001\nscale=1001\n").unwrap();
+        assert_eq!(fraction.header.fps(), file.header.fps());
     }
 
     #[test]

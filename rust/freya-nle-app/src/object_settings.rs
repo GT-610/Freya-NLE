@@ -330,18 +330,25 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
         &label,
         Value::from(label.clone()),
     )];
-    if let Some(script) = effect.params.get("exoScript").and_then(Value::as_str) {
-        controls.push(unsupported_control(
-            "exoScript",
-            "Script",
-            Value::from(script.to_owned()),
-        ));
+    for (key, label) in [("exoScript", "Script"), ("exoScriptParameter", "param")] {
+        if let Some(value) = effect.params.get(key) {
+            controls.push(unsupported_control(key, label, value.clone()));
+        }
     }
     for (key, value) in &effect.params {
         let Some(name) = key.strip_prefix("exo_") else {
             continue;
         };
-        if name.starts_with("exo") {
+        if name.starts_with("exo")
+            || [("name", "exoScript"), ("param", "exoScriptParameter")]
+                .into_iter()
+                .any(|(raw, stored)| name == raw && effect.params.get(stored) == Some(value))
+            || effect
+                .params
+                .get("exoChecks")
+                .and_then(|checks| checks.get(name))
+                == Some(value)
+        {
             continue;
         }
         controls.push(unsupported_control(key, name, value.clone()));
@@ -361,89 +368,54 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
             continue;
         };
         for (key, value) in entries {
-            let description = descriptions.as_ref().and_then(|map| map.get(key));
+            let description = descriptions.get(key.as_str()).copied();
             let label = description
-                .map(|(label, _)| label.clone())
-                .unwrap_or_else(|| key.clone());
-            let range = description.and_then(|(_, range)| range.clone());
-            controls.push(unsupported_script_control(
-                key,
-                &label,
-                value.clone(),
-                range,
-            ));
+                .and_then(|description| description.get("label"))
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(key);
+            let mut control = unsupported_control(key, label, value.clone());
+            if let Some(description) = description {
+                control.minimum = description.get("min").and_then(Value::as_f64);
+                control.maximum = description.get("max").and_then(Value::as_f64);
+                control.step = description.get("step").and_then(Value::as_f64);
+                control.unit = description
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        description
+                            .get("scale")
+                            .and_then(Value::as_f64)
+                            .map(|scale| format!("×{scale}"))
+                    })
+                    .unwrap_or_default();
+            }
+            controls.push(control);
         }
     }
     controls
 }
 
-/// `(label, range)` per Lua name, from the script entry's parameter descriptions.
-type ScriptParamDescriptions = std::collections::BTreeMap<String, (String, Option<Value>)>;
-
-/// Collects the control descriptions a placeholder's `exoScriptParams` carries.
-///
-/// The map is keyed by the value's Lua name — `track0`, a check slot, or a dialog variable —
-/// which is the same key `exoTracks` and `exoChecks` store the object's values under, so a
-/// row and its description find each other without any position arithmetic.
-fn script_param_descriptions(effect: &EffectDocument) -> Option<ScriptParamDescriptions> {
-    let descriptions = effect
+/// Borrow the original metadata; a malformed description must not hide valid later rows.
+fn script_param_descriptions(
+    effect: &EffectDocument,
+) -> std::collections::BTreeMap<&str, &Map<String, Value>> {
+    let mut map = std::collections::BTreeMap::new();
+    for description in effect
         .params
         .get("exoScriptParams")
-        .and_then(Value::as_array)?;
-    let mut map = ScriptParamDescriptions::new();
-    for description in descriptions {
-        let Some(object) = description.as_object() else {
-            continue;
-        };
-        let name = object.get("name").and_then(Value::as_str)?;
-        let label = object
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or(name)
-            .to_owned();
-        // A numeric control carries its range and unit; the settings row displays them the
-        // way the catalogue effects do. A dialog check or colour shows its kind instead.
-        let mut range = Map::new();
-        if let Some(min) = object.get("min") {
-            range.insert("minimum".to_owned(), min.clone());
-        }
-        if let Some(max) = object.get("max") {
-            range.insert("maximum".to_owned(), max.clone());
-        }
-        if let Some(step) = object.get("step") {
-            range.insert("step".to_owned(), step.clone());
-        }
-        if let Some(scale) = object.get("scale") {
-            range.insert("unit".to_owned(), Value::from(format!("×{scale}")));
-        }
-        map.insert(
-            name.to_owned(),
-            (label, (!range.is_empty()).then_some(Value::Object(range))),
-        );
-    }
-    Some(map)
-}
-
-/// One read-only row for a preserved value whose script control is known.
-///
-/// The range and unit come from the script entry's `--track` declaration, so the row shows
-/// the same numbers the script author wrote into AviUtl's dialog.
-fn unsupported_script_control(
-    param: &str,
-    label: &str,
-    value: Value,
-    range: Option<Value>,
-) -> ObjectControl {
-    let mut control = unsupported_control(param, label, value);
-    if let Some(range) = range.and_then(|range| range.as_object().cloned()) {
-        control.minimum = range.get("minimum").and_then(Value::as_f64);
-        control.maximum = range.get("maximum").and_then(Value::as_f64);
-        control.step = range.get("step").and_then(Value::as_f64);
-        if let Some(unit) = range.get("unit").and_then(Value::as_str) {
-            control.unit = unit.to_owned();
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(object) = description.as_object()
+            && let Some(name) = object.get("name").and_then(Value::as_str)
+        {
+            map.entry(name).or_insert(object);
         }
     }
-    control
+    map
 }
 
 /// One read-only row for a preserved value.
@@ -921,6 +893,7 @@ mod placeholder_tests {
                 (
                     "exoScriptParams".to_owned(),
                     json!([
+                        {"label": "Malformed description"},
                         {
                             "name": "track0",
                             "label": "E序号",

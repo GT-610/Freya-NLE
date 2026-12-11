@@ -1,199 +1,211 @@
-//! The AviUtl script catalog: parameter metadata for ExEdit script entries.
-//!
-//! ExEdit resolves a script-backed object or filter by two names. An object file stores the
-//! script's file stem in `name=` (`uf_easing` for `@uf_easing.anm`), and a filter or motion
-//! stores `entry@file` (`设定@uf_easing`) or `value@entry@file` (an easing label inside a
-//! trackbar motion). The file stem is the entry's *identity*; the part before `@` names the
-//! *entry* inside that file, because one script file can define many `@entry` blocks.
-//!
-//! The `.exo` importer preserves those names on every placeholder it cannot translate, but
-//! a placeholder whose parameters read `track0` tells the user nothing. This module reads
-//! the script files themselves — the same files AviUtl loads from its `script` folder — and
-//! hands the importer each entry's parameter model: labels, ranges, defaults, and units.
-//!
-//! This is a read-only compatibility path. Nothing here writes AviUtl-side formats.
+//! Read-only catalog of metadata and motion scripts in an AviUtl package.
 
-use freya_nle_core::exo::{ScriptFile, TextEncoding};
+use freya_nle_core::exo::{ExoFilter, MAX_SCRIPT_BYTES, ScriptEntry, ScriptFile, ScriptFormat};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Largest script file this catalog reads (bytes), the same cap as the core parser.
-const MAX_SCRIPT_FILE_BYTES: u64 = freya_nle_core::exo::MAX_SCRIPT_BYTES as u64;
+const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DIRECTORY_ITEMS: usize = 4096;
 
-/// Directory names AviUtl searches for scripts: the package root's `script` folder and one
-/// level below it (`exedit.txt`: "scriptフォルダ(及び一つ下のフォルダ)").
-const SCRIPT_FOLDER: &str = "script";
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Animation,
+    Object,
+    Camera,
+    Motion,
+    Transition,
+}
 
-/// Parameter metadata for the script entries one AviUtl package provides.
+impl Kind {
+    fn from_extension(extension: &str) -> Option<(Self, ScriptFormat)> {
+        let (extension, format) = extension
+            .strip_suffix('2')
+            .map_or((extension, ScriptFormat::Classic), |extension| {
+                (extension, ScriptFormat::ExEdit2)
+            });
+        let kind = match extension {
+            "anm" => Self::Animation,
+            "obj" => Self::Object,
+            "cam" => Self::Camera,
+            "tra" => Self::Motion,
+            "scn" => Self::Transition,
+            _ => return None,
+        };
+        Some((kind, format))
+    }
+}
+
+#[derive(Debug)]
+struct RegisteredScript {
+    file: ScriptFile,
+    entries: BTreeMap<String, usize>,
+    motion_source: Option<(PathBuf, String)>,
+}
+
+impl RegisteredScript {
+    fn entry(&self, name: Option<&str>, stem: &str) -> Option<&ScriptEntry> {
+        let first = self.file.entries.first()?;
+        match name {
+            None => Some(first),
+            // A file with one anonymous entry registers it under the file stem.
+            Some(name) if first.name.is_empty() && name.eq_ignore_ascii_case(stem) => Some(first),
+            Some(name) => self
+                .entries
+                .get(name)
+                .map(|&index| &self.file.entries[index]),
+        }
+    }
+}
+
+/// ExEdit registers names separately by script kind; `@example.anm` and `@example.tra`
+/// can coexist and must not supply metadata or code for one another.
 #[derive(Debug, Default)]
 pub struct ScriptCatalog {
-    /// File stem (`uf_easing`) → the file's position in `files_by_entry`, then each
-    /// entry's position within it, keyed by entry name. A file without `@` lines registers
-    /// one anonymous entry under the empty name.
-    files: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
-    /// File stem → its first entry, so a bare `name=<stem>` resolves to the entry the file
-    /// registered under, in file order rather than map order.
-    first_entries: BTreeMap<String, (usize, usize)>,
-    /// Every parsed script file, in read order.
-    entries: Vec<ScriptFile>,
-    /// Decoded source text per parsed file, in the same order as `entries`. Motion
-    /// evaluation compiles the entry out of this text; the parsed `ScriptFile` holds its
-    /// parameters but not its code.
-    sources: Vec<String>,
-    /// The AviUtl package's `script` folder, captured at scan time for `require`.
-    script_path: Option<String>,
+    files: BTreeMap<Kind, BTreeMap<String, RegisteredScript>>,
+    module_root: Option<PathBuf>,
 }
 
 impl ScriptCatalog {
-    /// Scans an AviUtl package root — the directory holding `exedit.auf` — for script files.
-    ///
-    /// The classic extensions are `.anm`, `.obj`, `.cam`, `.tra`, `.scn`; ExEdit2 uses the
-    /// same names with a `2` suffix. Both are accepted, classic first, because a package
-    /// that ships both registers the classic one under the bare stem.
+    /// Reads the package root, its `script` directory and one level of script subdirectories.
+    /// For a duplicate of the same kind and stem, prefer the classic extension and then
+    /// the first candidate in directory order. Directory symlinks are not followed.
     pub fn scan(root: &Path) -> Self {
         let mut catalog = Self::default();
-        catalog.scan_directory(&root.join(SCRIPT_FOLDER));
-        // The stock pack also ships exedit.anm/exedit.obj at the package root; those define
-        // the built-in animation effects and custom objects every install has.
-        catalog.scan_directory(root);
-        if root.join(SCRIPT_FOLDER).is_dir() {
-            catalog.script_path = root.join(SCRIPT_FOLDER).to_str().map(str::to_owned);
+        let mut candidates = Vec::new();
+        let mut visited = 0;
+        let script_dir = root.join("script");
+        if std::fs::symlink_metadata(&script_dir).is_ok_and(|metadata| metadata.is_dir()) {
+            add_candidates(&script_dir, true, &mut visited, &mut candidates);
+            catalog.module_root = script_dir.canonicalize().ok();
+        }
+        add_candidates(root, false, &mut visited, &mut candidates);
+        if catalog.module_root.is_none() {
+            catalog.module_root = root.canonicalize().ok();
+        }
+        // Stable sort gives classic files priority even across directories or extension case.
+        candidates.sort_by_key(|candidate| candidate.2 == ScriptFormat::ExEdit2);
+        let mut remaining = MAX_CATALOG_BYTES;
+        for (path, kind, format) in candidates {
+            let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let stem = stem.strip_prefix('@').unwrap_or(stem).to_ascii_lowercase();
+            let files = catalog.files.entry(kind).or_default();
+            if stem.is_empty() || files.contains_key(&stem) {
+                continue;
+            }
+            let Ok(bytes) =
+                crate::file_io::read_bounded(&path, remaining.min(MAX_SCRIPT_BYTES as u64))
+            else {
+                continue;
+            };
+            remaining -= bytes.len() as u64;
+            let (file, source) = ScriptFile::parse_with_source(&bytes, format);
+            if file.entries.is_empty() {
+                continue;
+            }
+            let mut entries = BTreeMap::new();
+            for (index, entry) in file.entries.iter().enumerate() {
+                entries.entry(entry.name.clone()).or_insert(index);
+            }
+            files.insert(
+                stem,
+                RegisteredScript {
+                    file,
+                    entries,
+                    // The .exo evaluator uses the classic motion API, not ExEdit2's.
+                    motion_source: (kind == Kind::Motion && format == ScriptFormat::Classic)
+                        .then(|| (path.parent().unwrap_or(root).to_path_buf(), source)),
+                },
+            );
         }
         catalog
     }
 
-    fn scan_directory(&mut self, directory: &Path) {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            return;
+    pub fn resolve_filter(&self, filter: &ExoFilter) -> Option<&ScriptEntry> {
+        let name = filter.script_name()?;
+        let kind = match filter.display_name() {
+            "アニメーション効果" | "动画效果" | "動畫效果" => Kind::Animation,
+            "カスタムオブジェクト" | "自定义物件" | "自訂物件" => Kind::Object,
+            "カメラ効果" | "摄像机效果" => Kind::Camera,
+            "シーンチェンジ" | "场景切换" => Kind::Transition,
+            _ => return self.resolve(name),
         };
-        // `read_dir` yields no order, and a stem is registered by whichever file comes
-        // first. Collecting and sorting puts classic extensions before their `*2`
-        // counterparts, so an AviUtl package that ships both registers the classic one —
-        // matching which one a stock install loads.
-        let mut files = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        files.sort();
-        for path in files {
-            if path.is_dir() {
-                // One level below the script folder is the documented search path.
-                if directory.ends_with(SCRIPT_FOLDER) {
-                    self.scan_directory(&path);
-                }
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            // AviUtl registers `@name.ext` files under the name after `@`; the extension
-            // picks the kind (animation, object, camera, transition, scene change).
-            let (stem, extension) = match name.rsplit_once('.') {
-                Some((stem, extension)) => (stem, extension.to_ascii_lowercase()),
-                None => continue,
-            };
-            let _kind = match extension.as_str() {
-                "anm" | "obj" | "cam" | "tra" | "scn" => ExtensionKind::Classic,
-                "anm2" | "obj2" | "cam2" | "tra2" | "scn2" => ExtensionKind::ExEdit2,
-                _ => continue,
-            };
-            let stem = stem.strip_prefix('@').unwrap_or(stem);
-            if stem.is_empty() {
-                continue;
-            }
-            // First registration wins, matching AviUtl's own behaviour (exedit.txt:
-            // same-named script files are refused); the sort above makes that the
-            // classic file when a package ships both kinds.
-            if self.files.contains_key(stem) {
-                continue;
-            }
-            let Ok(bytes) = crate::file_io::read_bounded(&path, MAX_SCRIPT_FILE_BYTES) else {
-                continue;
-            };
-            let file = ScriptFile::parse(&bytes);
-            if file.entries.is_empty() {
-                continue;
-            }
-            let source = file.encoding.decode(&bytes);
-            let file_index = self.entries.len();
-            let mut by_name = BTreeMap::new();
-            for (index, entry) in file.entries.iter().enumerate() {
-                // Later duplicates of one entry name keep the first, the way AviUtl's
-                // own registration does.
-                by_name
-                    .entry(entry.name.clone())
-                    .or_insert((file_index, index));
-            }
-            self.first_entries.insert(stem.to_owned(), (file_index, 0));
-            self.files.insert(stem.to_owned(), by_name);
-            self.entries.push(file);
-            self.sources.push(source);
-        }
+        let (entry, stem) = split_name(name);
+        self.lookup(kind, stem)?.entry(entry, stem)
     }
 
-    /// The decoded source text of the file a script name resolved into, for motion
-    /// evaluation. Returns `None` when the name does not resolve to a registered file.
-    pub fn source_of(&self, script_name: &str) -> Option<&str> {
-        let (file_index, _) = self.locate(script_name)?;
-        self.sources.get(file_index).map(String::as_str)
+    /// Resolves metadata without a known kind only when the identifier is unambiguous.
+    pub fn resolve(&self, name: &str) -> Option<&ScriptEntry> {
+        let (entry, stem) = split_name(name);
+        let mut matches = [
+            Kind::Animation,
+            Kind::Object,
+            Kind::Camera,
+            Kind::Transition,
+        ]
+        .into_iter()
+        .filter_map(|kind| self.lookup(kind, stem)?.entry(entry, stem));
+        let matched = matches.next()?;
+        matches.next().is_none().then_some(matched)
     }
 
-    /// Resolves the script names an object file carries to one entry's parameters.
-    ///
-    /// `name=uf_easing` is a file stem (the entry is the file's first, or its anonymous
-    /// one); `name=设定@uf_easing` is entry `设定` of file `uf_easing`; a trackbar motion
-    /// label `值@条目@脚本` carries the same entry and file after its value part, so the
-    /// name is split from the right: the last `@` segment is the file, the middle one the
-    /// entry, and anything before it is value data this method drops.
-    pub fn resolve(&self, script_name: &str) -> Option<&freya_nle_core::exo::ScriptEntry> {
-        let (file_index, entry_index) = self.locate(script_name)?;
-        self.entries.get(file_index)?.entries.get(entry_index)
+    pub(crate) fn motion(&self, name: &str, stem: &str) -> Option<(&ScriptEntry, &str, &Path)> {
+        let script = self.lookup(Kind::Motion, stem)?;
+        let entry = script.entry(Some(name), stem)?;
+        let (directory, source) = script.motion_source.as_ref()?;
+        Some((entry, entry.source(source)?, directory))
     }
 
-    /// The `(file, entry)` pair a script name resolves to.
-    fn locate(&self, script_name: &str) -> Option<(usize, usize)> {
-        let mut parts = script_name.rsplit('@');
-        let stem = parts.next()?.trim();
-        let entry_name = parts.next().map(str::trim).unwrap_or_default();
-        if stem.is_empty() {
-            return None;
-        }
-        // `name=<stem>` is the file's own registration: its anonymous entry when the file
-        // has no `@` lines, otherwise its first, in file order. `name=entry@stem` names
-        // the entry; a mismatch means the pack was edited after the object file was
-        // written, and the first entry is the closest thing the catalog still has.
-        if entry_name.is_empty() {
-            self.first_entries.get(stem).copied()
-        } else {
-            self.files
-                .get(stem)?
-                .get(entry_name)
-                .copied()
-                .or_else(|| self.first_entries.get(stem).copied())
-        }
+    fn lookup(&self, kind: Kind, stem: &str) -> Option<&RegisteredScript> {
+        self.files.get(&kind)?.get(&stem.to_ascii_lowercase())
     }
 
-    /// Number of distinct script files registered, for tests and status messages.
     pub fn file_count(&self) -> usize {
-        self.files.len()
+        self.files.values().map(BTreeMap::len).sum()
     }
 
-    /// The AviUtl `script` folder the catalog scanned, for `require` inside motion
-    /// evaluation. `None` when the package had no `script` folder.
-    pub fn script_path(&self) -> Option<&str> {
-        self.script_path.as_deref()
-    }
-
-    /// Encoding of one registered file, for round-trip checks in tests.
-    pub fn encoding_of(&self, stem: &str) -> Option<TextEncoding> {
-        let (file_index, _) = self.first_entries.get(stem)?;
-        self.entries.get(*file_index).map(|file| file.encoding)
+    pub(crate) fn module_root(&self) -> Option<&Path> {
+        self.module_root.as_deref()
     }
 }
 
-enum ExtensionKind {
-    Classic,
-    ExEdit2,
+fn split_name(name: &str) -> (Option<&str>, &str) {
+    name.rsplit_once('@')
+        .map_or((None, name.trim()), |(entry, stem)| {
+            (Some(entry.trim()), stem.trim())
+        })
+}
+
+fn add_candidates(
+    directory: &Path,
+    descend: bool,
+    visited: &mut usize,
+    candidates: &mut Vec<(PathBuf, Kind, ScriptFormat)>,
+) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries
+        .take(MAX_DIRECTORY_ITEMS.saturating_sub(*visited))
+        .flatten()
+        .collect();
+    *visited += entries.len();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() && descend {
+            add_candidates(&path, false, visited, candidates);
+        } else if file_type.is_file()
+            && let Some(extension) = path.extension().and_then(|ext| ext.to_str())
+            && let Some((kind, format)) = Kind::from_extension(&extension.to_ascii_lowercase())
+        {
+            candidates.push((path, kind, format));
+        }
+    }
 }
 
 /// Builds a script catalog from the settings, for an import that wants script metadata.
@@ -207,115 +219,107 @@ pub fn catalog_from_settings(settings: &crate::settings::SettingsStore) -> Optio
         .value("aviutlPackageRoot")
         .and_then(|value| value.as_str())
         .map(Path::new)?;
-    if !root.is_dir() {
+    if !root.is_absolute() || !root.is_dir() {
         return None;
     }
     let catalog = ScriptCatalog::scan(root);
     (catalog.file_count() > 0).then_some(catalog)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
 
-    fn write(dir: &Path, name: &str, body: &str) {
-        fs::write(dir.join(name), body).unwrap();
-    }
-
-    fn temp_package() -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let unique =
-            SEQUENCE.fetch_add(1, Ordering::Relaxed) + std::process::id() as u64 * 1_000_000;
-        let dir = std::env::temp_dir().join(format!("freya-script-catalog-{unique}"));
-        fs::create_dir_all(dir.join("script").join("[pack]")).unwrap();
-        dir
+    #[test]
+    fn uses_kind_and_exact_entry_to_disambiguate_a_shared_stem() {
+        let package = tempfile::tempdir().unwrap();
+        let script = package.path().join("script");
+        fs::create_dir(&script).unwrap();
+        fs::write(
+            script.join("@paired.anm"),
+            "@First\n--track0:Amplitude,0,100,20\n@Other\n--track0:Speed,0,10,3\n",
+        )
+        .unwrap();
+        fs::write(
+            script.join("@paired.obj"),
+            "@First\n--track0:Size,0,100,20\n",
+        )
+        .unwrap();
+        fs::write(script.join("@paired.tra"), "@Other\nreturn 23\n").unwrap();
+        let catalog = ScriptCatalog::scan(package.path());
+        assert_eq!(catalog.file_count(), 3);
+        assert!(catalog.resolve("First@paired").is_none());
+        assert!(catalog.resolve("missing@paired").is_none());
+        assert!(catalog.motion("First", "paired").is_none());
+        assert_eq!(catalog.motion("Other", "PAIRED").unwrap().1, "return 23\n");
+        for (display, expected) in [("动画效果", "Amplitude"), ("自定义物件", "Size")] {
+            let filter = ExoFilter::new([
+                ("_name".into(), display.into()),
+                ("name".into(), "paired".into()),
+            ]);
+            assert_eq!(
+                catalog.resolve_filter(&filter).unwrap().tracks[0].label,
+                expected
+            );
+        }
     }
 
     #[test]
-    fn resolves_stem_entry_and_motion_names() {
-        let package = temp_package();
-        write(
-            &package.join("script"),
-            "@uf_easing.anm",
-            "@设定\r\n--track0:E序号,1,99999999,1,1\r\n--check0:结合,0\r\nobj.ox=0\r\n@其他\r\n--track0:值,0,1,0\r\n",
+    fn reads_an_explicit_package_root_from_settings() {
+        use crate::settings::SettingsStore;
+        use serde_json::{Map, json};
+        let package = tempfile::tempdir().unwrap();
+        let path = package.path().join("settings.json");
+        let (settings, _) = SettingsStore::load_from(path.clone(), Map::new());
+        assert!(catalog_from_settings(&settings).is_none());
+        fs::write(package.path().join("test.obj"), "--track0:Amount,0,10,5\n").unwrap();
+        fs::write(
+            &path,
+            json!({"aviutlPackageRoot": package.path()}).to_string(),
+        )
+        .unwrap();
+        let (settings, _) = SettingsStore::load_from(path, Map::new());
+        assert_eq!(
+            catalog_from_settings(&settings)
+                .unwrap()
+                .resolve("test")
+                .unwrap()
+                .tracks[0]
+                .label,
+            "Amount"
         );
-        // The classic multi-entry file plus a standalone object script.
-        write(
-            &package.join("script").join("[pack]"),
-            "@多边形.obj",
-            "@多边形\r\n--track0:顶点,2,16,8,1\r\nobj.oy=0\r\n",
-        );
-        let catalog = ScriptCatalog::scan(&package);
-        assert_eq!(catalog.file_count(), 2);
-
-        // name=uf_easing -> the file's first entry.
-        let entry = catalog.resolve("uf_easing").unwrap();
-        assert_eq!(entry.name, "设定");
-        assert_eq!(entry.tracks[0].label, "E序号");
-
-        // name=设定@uf_easing -> entry 设定 of file uf_easing.
-        let entry = catalog.resolve("设定@uf_easing").unwrap();
-        assert_eq!(entry.tracks[0].max, 99_999_999.0);
-        assert!(!entry.checks[0].default);
-
-        // A motion label 值@条目@脚本 resolves the entry within the named file.
-        let entry = catalog.resolve("普通@其他@uf_easing").unwrap();
-        assert_eq!(entry.tracks[0].default, 0.0);
-        // The file named in the label does not exist: no resolution, which the caller
-        // reports to the user as a missing script.
-        assert!(catalog.resolve("普通@easing_普通@nosuch").is_none());
-        let entry = catalog.resolve("其他@uf_easing").unwrap();
-        assert_eq!(entry.tracks[0].default, 0.0);
-
-        // A nested folder's script registers under its stem.
-        let entry = catalog.resolve("多边形@多边形").unwrap();
-        assert_eq!(entry.tracks[0].label, "顶点");
-        fs::remove_dir_all(&package).unwrap();
     }
 
     #[test]
-    fn classic_wins_over_the_same_stem_exedit2_file() {
-        let package = temp_package();
-        write(
-            &package.join("script"),
-            "@抖动.anm",
-            "@震える\r\n--track0:振幅,0,500,5\r\n",
+    fn prefers_classic_and_loads_root_and_first_level_only() {
+        let package = tempfile::tempdir().unwrap();
+        let script = package.path().join("script");
+        let folder = script.join("addon");
+        fs::create_dir_all(folder.join("ignored").join("script")).unwrap();
+        fs::write(
+            script.join("@shake.ANM2"),
+            "@regular\n--track0:New effect,0,900,9\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("@shake.anm"),
+            "@regular\n--track0:Classic effect,0,500,5\n",
+        )
+        .unwrap();
+        fs::write(folder.join("ignored/script/hidden.tra"), "return 7\n").unwrap();
+        fs::write(package.path().join("default.tra"), "return 42\n").unwrap();
+        fs::write(package.path().join("only_new.tra2"), "return 7\n").unwrap();
+        let catalog = ScriptCatalog::scan(package.path());
+        assert_eq!(catalog.file_count(), 3);
+        assert!(catalog.motion("only_new", "only_new").is_none());
+        assert_eq!(
+            catalog.resolve("regular@shake").unwrap().tracks[0].label,
+            "Classic effect"
         );
-        write(
-            &package.join("script"),
-            "@抖动.anm2",
-            "@震える\r\n--track0:振幅2,0,900,9\r\n",
+        assert_eq!(
+            catalog.motion("default", "default").unwrap().1,
+            "return 42\n"
         );
-        let catalog = ScriptCatalog::scan(&package);
-        assert_eq!(catalog.file_count(), 1);
-        let entry = catalog.resolve("震える@抖动").unwrap();
-        assert_eq!(entry.tracks[0].label, "振幅");
-        fs::remove_dir_all(&package).unwrap();
-    }
-
-    #[test]
-    fn reads_the_package_root_files_too() {
-        // exedit.anm at the root defines the stock animation effects.
-        let package = temp_package();
-        write(
-            &package,
-            "exedit.anm",
-            "@震える\r\n--track0:振幅,0,500,5\r\n",
-        );
-        write(&package, "exedit.txt", "not a script");
-        let catalog = ScriptCatalog::scan(&package);
-        let entry = catalog.resolve("震える@exedit").unwrap();
-        assert_eq!(entry.tracks[0].default, 5.0);
-        fs::remove_dir_all(&package).unwrap();
-    }
-
-    #[test]
-    fn a_missing_script_resolves_to_none() {
-        let package = temp_package();
-        let catalog = ScriptCatalog::scan(&package);
-        assert!(catalog.resolve("nosuch").is_none());
-        assert!(catalog.resolve("nosuch@entry").is_none());
-        fs::remove_dir_all(&package).unwrap();
     }
 }

@@ -18,7 +18,7 @@ use freya_nle_app::effect_catalog::EffectCatalog;
 use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import_with_scripts};
 use freya_nle_app::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{ProjectDocument, ProjectSettings, SceneDocument};
-use freya_nle_core::exo::{ExoFile, ExoObject};
+use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -53,7 +53,7 @@ fn scene_for(file: &ExoFile) -> SceneDocument {
         label: String::new(),
         width: file.header.width,
         height: file.header.height,
-        fps: file.header.rate,
+        fps: file.header.fps(),
         start: 0,
         duration: file.header.length.max(1),
         nested_duration: 0,
@@ -78,7 +78,7 @@ fn empty_project(file: &ExoFile, scene: &SceneDocument) -> ProjectDocument {
         settings: ProjectSettings {
             width: file.header.width,
             height: file.header.height,
-            fps: file.header.rate,
+            fps: file.header.fps(),
             sample_rate: file.header.audio_rate,
             extra: Default::default(),
         },
@@ -184,21 +184,14 @@ fn check_import(
             // parameter model: importing against the package the file came from is the case
             // the script metadata exists for.
             if let Some(scripts) = scripts
-                && effect
-                    .params
-                    .get("exoScript")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
+                && let Some(name) = effect.params.get("exoScript").and_then(Value::as_str)
+                && let Some(display) = effect.params.get("exoDisplayName").and_then(Value::as_str)
+                && let Some(entry) = scripts.resolve_filter(&ExoFilter::new([
+                    ("_name".to_owned(), display.to_owned()),
+                    ("name".to_owned(), name.to_owned()),
+                ]))
+                && entry.has_parameters()
                 && !effect.params.contains_key("exoScriptParams")
-                && scripts
-                    .resolve(
-                        effect
-                            .params
-                            .get("exoScript")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                    )
-                    .is_some()
             {
                 problems.push(format!(
                     "[{index}] the script {} resolved but carried no parameters",
@@ -241,13 +234,7 @@ fn shipped_object_files_import_without_losing_objects() {
     );
 }
 
-/// Every script file in the package parses, and the catalog registers every `@` entry.
-///
-/// The corpus is what AviUtl loads: stock scripts, community packs, and the ExEdit2
-/// `*2` variants. A parser regression here would strip labels and ranges from every
-/// script-backed placeholder in an import, so this test pins the counts the parser and
-/// the corpus agree on: every file yields at least one entry, and every entry the
-/// standalone scan counts appears in the catalog's files.
+/// Smoke-check known registrations in the two local reference packages.
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
 fn script_files_parse_and_register_their_entries() {
@@ -257,28 +244,59 @@ fn script_files_parse_and_register_their_entries() {
     let catalog = ScriptCatalog::scan(&root);
     assert!(
         catalog.file_count() > 0,
-        "no script files were registered under {}",
+        "no script files under {}",
         root.display()
     );
-    // The package's own object files name scripts; resolve each one that exists and check
-    // the entries carry parameters. A file the package ships must resolve: its absence
-    // would mean the catalog missed a folder AviUtl searches.
-    for path in &object_files(&root) {
-        let bytes = std::fs::read(path).expect("object file is readable");
-        let file = ExoFile::parse(&bytes).expect("object file parses");
-        for object in &file.objects {
-            for filter in &object.filters {
-                let Some(script) = filter.script_name() else {
-                    continue;
-                };
-                if let Some(entry) = catalog.resolve(script) {
-                    assert!(
-                        !entry.name.is_empty() || entry.has_parameters(),
-                        "{}: the entry for {script} has neither a name nor parameters",
-                        path.display()
-                    );
-                }
-            }
-        }
+    if root.join("script.anm2").is_file() {
+        let entry = catalog
+            .resolve("震える@script")
+            .expect("a real ExEdit2 entry");
+        assert_eq!(entry.tracks[0].label, "振幅");
+        assert_eq!(entry.tracks[0].default, 5.0);
     }
+    if root.join("script/[Undofish]/uf_easing.obj").is_file() {
+        let object = ExoFilter::new([
+            ("_name".into(), "自定义物件".into()),
+            ("name".into(), "uf_easing".into()),
+        ]);
+        let entry = catalog
+            .resolve_filter(&object)
+            .expect("the actual custom object, not the same-stem animation");
+        assert_eq!(entry.tracks[1].label, "XYZ");
+    }
+}
+
+/// The real Lua exponential formula differs from the native interpolation with the same name.
+#[test]
+#[ignore = "needs the AviUtl_CN package with the extended uf_easing modules"]
+fn uf_easing_exponential_uses_the_package_module_formula() {
+    let root = std::env::var("AVIUTL_SAMPLES")
+        .map(PathBuf::from)
+        .expect("set AVIUTL_SAMPLES to the AviUtl_CN package root");
+    assert!(root.join("script/[Undofish]/@uf_easing.tra").is_file());
+    let scripts = ScriptCatalog::scan(&root);
+    let input = "[exedit]\nrate=20\nscale=1\n[0]\nstart=1\nend=4\nlayer=1\n[0.0]\n_name=図形\n[0.1]\n_name=標準描画\nX=0,100,15@easing_普通@uf_easing,22\n";
+    let file = ExoFile::parse(input.as_bytes()).unwrap();
+    let scene = scene_for(&file);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &empty_project(&file, &scene),
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    let effect = &outcome.clips[0].effects[0];
+    let track = &effect.keyframes.as_ref().unwrap()["x"];
+    let value =
+        freya_nle_core::api::evaluate_keyframe_track(Some(track), &effect.params["x"], 4, 2);
+    let expected = 100.0 * 2.0_f64.powi(-5) - 0.1;
+    assert!(
+        (value.as_f64().unwrap() - expected).abs() < 1e-9,
+        "{value}: {:?}",
+        outcome.report.notes
+    );
+    assert_eq!(track["points"][2]["options"]["exoMotionEvaluated"], true);
 }

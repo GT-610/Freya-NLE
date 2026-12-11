@@ -669,7 +669,7 @@ impl LifecycleUi {
         let mut defaults = crate::settings::project_defaults(&self.settings.borrow());
         defaults.width = file.header.width;
         defaults.height = file.header.height;
-        defaults.fps = file.header.rate;
+        defaults.fps = file.header.fps();
         defaults.sample_rate = file.header.audio_rate;
         defaults.duration = defaults.duration.max(file.header.length).max(1);
         let index = self.model.borrow_mut().create_project(defaults);

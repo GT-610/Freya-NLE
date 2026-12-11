@@ -1,514 +1,481 @@
-//! ExEdit trackbar motion evaluation: runs a `.tra` script entry to reproduce its curve.
+//! Bounded Lua 5.1 evaluation of two-point ExEdit track motions.
 //!
-//! A trackbar that animates names its motion as `index@entry@script` plus a parameter — for
-//! example `15@easing_普通@uf_easing,18`. The `.tra` entry named there is a small Lua program
-//! whose contract is a pure function of the interpolated position: it reads the segment's
-//! endpoints through `obj.getpoint`, applies whatever curve the author wrote, and returns the
-//! value the trackbar should show. `lua.txt` documents the interface; every `.tra` entry in
-//! the corpus sticks to `obj.getpoint`, `obj.interpolation`, `math`, and `require` of the
-//! package's `.lua` modules — the change-method script is the one script class that never
-//! touches drawing, buffers, or the timeline.
-//!
-//! This module executes that contract in the sandboxed Lua 5.1 VM the plugin runtime already
-//! uses (luna-core), with three additions:
-//!
-//! * `require`, backed by `package.path` pointed at the AviUtl script folder, because the
-//!   community easing packs factor their curves into `.lua` modules
-//!   (`easing.lua` → `easing_aviutl2020.lua`). The stock `require` is otherwise removed from
-//!   the sandbox, so this module opens the package library itself.
-//! * `obj`, a table with the change-method surface: `getpoint` (segment endpoints, `index`,
-//!   `num`, `param`, `time`, `accelerate`, `decelerate`, `default`, and linked-track
-//!   positions), `interpolation` (Catmull-Rom between p1 and p2), and `rand` (seeded per
-//!   evaluation so a "random" motion imports deterministically).
-//! * `math.modf` and friends come from the VM's own math library.
-//!
-//! The result of an evaluation is a curve: the value of the trackbar at `steps+1` positions
-//! across the segment, which the caller bakes into keyframes. Scripts are untrusted input —
-//! a malformed or hostile entry yields `Err`, never a hang: the VM's instruction and memory
-//! budgets bound the run.
+//! Scripts see the stored values in AviUtl units and are sampled at integer source
+//! frames. Timeline-, scene-, and linked-track-dependent APIs are not emulated with
+//! fabricated values: an unsupported call lets the importer fall back instead.
 
+use super::encoding::TextEncoding;
+use luna_core::runtime::Value;
 use luna_core::version::LuaVersion;
-use luna_core::vm::Vm;
-/// Instruction budget for one motion evaluation. A `.tra` entry is a few dozen lines; this
-/// is the plugin runtime's ceiling and is orders of magnitude above the real cost.
-const INSTRUCTION_BUDGET: i64 = 1_000_000;
-/// Memory the VM may allocate for one evaluation.
-const MEMORY_CAP: usize = 16 * 1024 * 1024;
-/// Upper bound on a motion script or module file this evaluator reads.
-const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
-/// Steps the import bakes a motion into. The common two-point motions are smooth curves;
-/// 48 samples reproduce their shape at keyframe-editing fidelity without a dense track.
-pub const MOTION_STEPS: usize = 48;
+use luna_core::vm::{LuaError, Vm};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
-/// The position-independent state one motion evaluation needs.
-#[derive(Debug, Clone)]
-pub struct MotionContext {
-    /// The AviUtl script folder, for `require` of the pack's `.lua` modules.
-    pub script_path: String,
-    /// The motion parameter (`--param` value the object stored after the motion name).
-    pub param: f64,
-    /// Whether the object's 加速 checkbox was on.
-    pub accelerate: bool,
-    /// Whether the object's 減速 checkbox was on.
-    pub decelerate: bool,
+const INSTRUCTIONS_PER_SAMPLE: i64 = 100_000;
+const MEMORY_CAP: usize = 16 * 1024 * 1024;
+const MAX_LUA_BYTES: usize = 256 * 1024;
+const MAX_MODULE_BYTES: u64 = 256 * 1024;
+const MAX_SAMPLES: i32 = 49;
+
+/// Shared across all motion tracks in one import, including failed evaluations.
+#[derive(Debug)]
+pub struct MotionBudget {
+    samples: Cell<usize>,
+    instructions: Cell<i64>,
 }
 
-/// Why a motion could not be evaluated.
+impl Default for MotionBudget {
+    fn default() -> Self {
+        Self {
+            samples: Cell::new(4096),
+            instructions: Cell::new(8_000_000),
+        }
+    }
+}
+
+impl MotionBudget {
+    fn start_sample(&self) -> Result<i64, MotionError> {
+        let samples = self.samples.get();
+        let instructions = self.instructions.get().min(INSTRUCTIONS_PER_SAMPLE);
+        if samples == 0 || instructions <= 0 {
+            return Err(MotionError::Budget);
+        }
+        self.samples.set(samples - 1);
+        Ok(instructions)
+    }
+
+    fn finish_sample(&self, spent: i64) {
+        self.instructions.set(self.instructions.get() - spent);
+    }
+}
+
+/// Source data for a scalar, two-point motion. Destination unit conversion belongs
+/// after Lua evaluation, as scripts may use the absolute endpoint values.
+#[derive(Debug)]
+pub struct MotionContext<'a> {
+    /// Search the selected script's directory first, then the package's script root.
+    pub module_dir: Option<&'a Path>,
+    pub module_root: Option<&'a Path>,
+    pub param: Option<f64>,
+    pub start: f64,
+    pub end: f64,
+    pub duration: i32,
+    pub fps: f64,
+    /// False for position/other tracks whose siblings cannot be supplied faithfully.
+    pub scalar: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MotionError {
-    /// The named entry is not in the script file.
-    EntryNotFound { entry: String },
-    /// The entry or a module it required failed to parse.
-    Syntax(String),
-    /// The entry ran but raised an error.
+    Budget,
+    InvalidInput,
     Runtime(String),
-    /// The entry returned no number.
     NoResult,
 }
 
 impl std::fmt::Display for MotionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EntryNotFound { entry } => {
-                write!(formatter, "the script file has no entry named {entry}")
-            }
-            Self::Syntax(message) | Self::Runtime(message) => write!(formatter, "{message}"),
-            Self::NoResult => write!(formatter, "the entry returned no value"),
+            Self::Budget => formatter.write_str("motion evaluation exceeded its work budget"),
+            Self::InvalidInput => formatter.write_str("invalid or oversized motion input"),
+            Self::Runtime(message) => formatter.write_str(message),
+            Self::NoResult => formatter.write_str("the motion did not return a finite number"),
         }
     }
 }
 
 impl std::error::Error for MotionError {}
 
-/// One evaluated sample: position in `0..=steps` divided by `steps`, and the value there.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionSample {
-    pub position: f64,
+    pub frame: i32,
     pub value: f64,
 }
 
-/// Evaluates one `.tra` entry at `steps` evenly spaced positions across the segment.
-///
-/// `start` and `end` are the trackbar's stored start and end values. The positions run over
-/// `[0, 1)` the way ExEdit renders an object — its last frame still sits one frame before the
-/// object's end, so a two-point trackbar never reports `index` reaching the final point
-/// mid-run, and entries like the stock 加速 that read `getpoint(index+1)` stay in range. The
-/// caller appends the stored end value at the last frame, which is exactly what the object
-/// file says the trackbar ends at.
+/// Samples every visible frame for short objects, and at most 49 distinct frames for
+/// longer objects. The stored end value defines the segment, but is not a sample:
+/// e.g. a repeating motion need not be anywhere near that value on its last frame.
 pub fn evaluate_motion(
-    script: &str,
-    entry_name: &str,
-    context: &MotionContext,
-    start: f64,
-    end: f64,
-    steps: usize,
-) -> Result<Vec<MotionSample>, MotionError> {
-    let steps = steps.max(1);
-    let body = isolate_entry(script, entry_name)?;
-    let mut samples = Vec::with_capacity(steps + 1);
-    for step in 0..steps {
-        let position = step as f64 / steps as f64;
-        let value = evaluate_once(&body, entry_name, context, start, end, position)?;
-        samples.push(MotionSample { position, value });
-    }
-    samples.push(MotionSample {
-        position: 1.0,
-        value: end,
-    });
-    Ok(samples)
-}
-
-/// Splits one entry's Lua body out of a whole `.tra` file.
-///
-/// `@name` starts an entry; long comments (`--[[ ]]`) can contain `@` lines that are prose,
-/// so the scan tracks comment depth the way the header parser does.
-fn isolate_entry(script: &str, entry_name: &str) -> Result<String, MotionError> {
-    let mut in_comment = 0usize;
-    // Find the entry marker; everything before it belongs to other entries.
-    let mut found = false;
-    let mut collected: Vec<&str> = Vec::new();
-    for raw in script.lines() {
-        let line = raw.trim_end_matches('\r');
-        in_comment = in_comment
-            .saturating_add(line.matches("--[[").count())
-            .saturating_sub(line.matches("]]").count());
-        if in_comment > 0 {
-            continue;
-        }
-        let trimmed = line.trim();
-        if let Some(name) = trimmed.strip_prefix('@') {
-            if found {
-                break; // The next entry begins; stop collecting.
-            }
-            if name.trim() == entry_name {
-                found = true;
-            }
-            continue;
-        }
-        if found {
-            collected.push(line);
-        }
-    }
-    if !found {
-        return Err(MotionError::EntryNotFound {
-            entry: entry_name.to_owned(),
-        });
-    }
-    Ok(collected.join("\n"))
-}
-
-/// Runs the entry body once at one position.
-fn evaluate_once(
     body: &str,
-    entry_name: &str,
-    context: &MotionContext,
-    start: f64,
-    end: f64,
-    position: f64,
+    context: &MotionContext<'_>,
+    budget: &MotionBudget,
+) -> Result<Vec<MotionSample>, MotionError> {
+    if body.len() > MAX_LUA_BYTES
+        || context.duration < 1
+        || !context.fps.is_finite()
+        || context.fps <= 0.0
+        || !context.start.is_finite()
+        || !context.end.is_finite()
+    {
+        return Err(MotionError::InvalidInput);
+    }
+    let directories = [context.module_dir, context.module_root]
+        .map(|directory| directory.and_then(|path| path.canonicalize().ok()));
+    let [local, root] = directories.each_ref().map(Option::as_deref);
+    let search = [local, root.filter(|&root| Some(root) != local)];
+    let count = context.duration.min(MAX_SAMPLES);
+    let last_frame = i64::from(context.duration - 1);
+    let intervals = i64::from((count - 1).max(1));
+    (0..count)
+        .map(|index| {
+            let frame = ((i64::from(index) * last_frame + intervals / 2) / intervals) as i32;
+            let allowance = budget.start_sample()?;
+            let mut vm = Vm::sandbox(LuaVersion::Lua51)
+                .open_base()
+                .open_math()
+                .open_string()
+                .open_table()
+                .with_instr_budget(allowance)
+                .with_memory_cap(MEMORY_CAP)
+                .build();
+            vm.set_jit_enabled(false);
+            vm.set_loader_input_budget(MAX_LUA_BYTES);
+            let result = evaluate_frame(&mut vm, body, context, search, frame);
+            let left = vm.instr_budget_remaining().unwrap_or(0);
+            budget.finish_sample(allowance - left.max(0));
+            if left <= 0 {
+                return Err(MotionError::Budget);
+            }
+            result.map(|value| MotionSample { frame, value })
+        })
+        .collect()
+}
+
+/// Do not use luna's package library: its live `package.path` allows unrestricted
+/// file reads, and its loader byte limit applies only after those reads.
+const MODULE_LOADER: &str = r#"
+    local read_module, type, error = _read_motion_module, type, error
+    _read_motion_module, load, loadstring, print, collectgarbage = nil, nil, nil, nil, nil
+    -- This VM disarms its instruction budget when exhausted. A motion must not catch that error.
+    pcall, xpcall, newproxy, getfenv, setfenv = nil, nil, nil, nil, nil
+    math.random, math.randomseed = nil, nil
+    local loaded, loading, requests = {}, {}, 0
+    function require(name)
+        if type(name) ~= 'string' then error('expected a Lua module name') end
+        if loaded[name] ~= nil then return loaded[name] end
+        if loading[name] then error('recursive Lua module load') end
+        requests = requests + 1
+        if requests > 8 then error('too many Lua module loads') end
+        loading[name] = true
+        local value = read_module(name)(name)
+        if value == nil then value = true end
+        loading[name], loaded[name] = nil, value
+        return value
+    end
+"#;
+
+fn evaluate_frame(
+    vm: &mut Vm,
+    body: &str,
+    context: &MotionContext<'_>,
+    search: [Option<&Path>; 2],
+    frame: i32,
 ) -> Result<f64, MotionError> {
-    use luna_core::runtime::Value as LuaValue;
+    let search = search.map(|directory| {
+        directory
+            .and_then(Path::to_str)
+            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
+    });
+    let loader = vm.native_with(read_module, Box::new(search));
+    vm.set_global("_read_motion_module", loader)
+        .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
+    vm.eval_chunk(MODULE_LOADER, "ExEdit motion setup")
+        .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
 
-    let Ok(mut vm) = try_vm(context) else {
-        return Err(MotionError::Runtime("the Lua VM could not start".into()));
-    };
-
-    // The change-method surface. Fields the corpus reads (`obj.framerate` appears once) get
-    // plausible values; anything the entry touches that is missing here fails the evaluation
-    // loudly rather than returning a wrong curve.
-    let getpoint = vm.native(motion_getpoint);
-    let interpolation = vm.native(motion_interpolation);
-    let rand = vm.native(motion_rand);
+    let getpoint = vm.native_with(
+        getpoint,
+        Box::new([
+            Value::Float(context.start),
+            Value::Float(context.end),
+            Value::Float(f64::from(frame) / f64::from(context.duration)),
+            Value::Float(f64::from(frame) / context.fps),
+            Value::Float(f64::from(context.duration) / context.fps),
+            context.param.map_or(Value::Nil, Value::Float),
+            Value::Bool(context.scalar),
+        ]),
+    );
+    let interpolation = vm.native(interpolation);
     let obj = vm
         .new_table()
         .with("getpoint", getpoint)
         .with("interpolation", interpolation)
-        .with("rand", rand)
+        .with("framerate", Value::Float(context.fps))
         .build();
-    vm.set_global("obj", LuaValue::Table(obj))
-        .map_err(runtime_error)?;
+    vm.set_global("obj", Value::Table(obj))
+        .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
+    charge_source(vm, body.len()).map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
+    let result = vm
+        .eval_chunk(body, "ExEdit motion entry")
+        .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
+    numeric(result.first().copied().unwrap_or(Value::Nil)).ok_or(MotionError::NoResult)
+}
 
-    // Thread the per-evaluation state to the natives. The plugin runtime uses a thread-local
-    // context; motion evaluation is on the import path and single-threaded per call, so the
-    // same pattern applies.
-    CURRENT_EVALUATION.with(|current| {
-        *current.borrow_mut() = Some(Evaluation {
-            start,
-            end,
-            position,
-            context: context.clone(),
-            seed: 0x9e37_79b9_7f4a_7c15 ^ step_seed(position, start, end),
-        });
-    });
-
-    let result = vm.eval_chunk(body, entry_name);
-    let value = match result {
-        Ok(values) => values.into_iter().next().unwrap_or(LuaValue::Nil),
-        Err(error) => {
-            return Err(MotionError::Runtime(vm.error_text(&error)));
-        }
+fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let Value::Str(name) = vm.nat_arg(function, arguments, 0) else {
+        return Err(host_error(vm, "expected a Lua module name"));
     };
-    let number = match value {
-        LuaValue::Int(value) => value as f64,
-        LuaValue::Float(value) if value.is_finite() => value,
-        LuaValue::Bool(true) => 1.0,
-        LuaValue::Bool(false) => 0.0,
-        _ => return Err(MotionError::NoResult),
-    };
-    Ok(number)
-}
-
-fn try_vm(context: &MotionContext) -> Result<Vm, ()> {
-    let mut vm = Vm::sandbox(LuaVersion::Lua51)
-        .open_base()
-        .open_math()
-        .open_string()
-        .open_table()
-        .with_instr_budget(INSTRUCTION_BUDGET)
-        .with_memory_cap(MEMORY_CAP)
-        .build();
-    // The community easing modules use LuaJIT-era `bit` arithmetic; the compatibility shim
-    // the plugin runtime installs builds it from the 5.2 `bit32` library.
-    vm.open_bit32();
-    // The stock sandbox removes `require` (see script_runtime::remove_unsafe_globals); the
-    // motion contract needs it, backed by a read-only folder. luna's `require` reads
-    // `package.path`, so pointing that at the script folder loads the pack's easing modules
-    // (`require("easing_aviutl2020")` → `<script>/easing_aviutl2020.lua`).
-    vm.open_package();
-    vm.set_loader_input_budget(MAX_SCRIPT_BYTES);
-    if !context.script_path.is_empty() {
-        // Set through a one-line chunk rather than raw table stores: the public API has no
-        // table setter, and `package.path = "…"` is exactly what a Lua script would do.
-        let path = format!(
-            "{}/?.lua;{}/?/init.lua",
-            context.script_path, context.script_path
-        );
-        let assignment = format!("package.path = [==[{path}]==]");
-        vm.eval_chunk(&assignment, "package-path").map_err(|_| ())?;
-    }
-    Ok(vm)
-}
-
-fn runtime_error(error: luna_core::vm::LuaError) -> MotionError {
-    MotionError::Runtime(error.to_string())
-}
-
-fn step_seed(position: f64, start: f64, end: f64) -> u64 {
-    let position = (position * 1000.0).round() as u64;
-    let start = start.to_bits();
-    let end = end.to_bits();
-    position.rotate_left(17) ^ start.rotate_left(33) ^ end
-}
-
-/// The state one `evaluate_once` call runs against.
-struct Evaluation {
-    start: f64,
-    end: f64,
-    position: f64,
-    context: MotionContext,
-    seed: u64,
-}
-
-thread_local! {
-    static CURRENT_EVALUATION: std::cell::RefCell<Option<Evaluation>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn evaluation<T>(read: impl FnOnce(&Evaluation) -> T) -> Option<T> {
-    CURRENT_EVALUATION.with(|current| current.borrow().as_ref().map(read))
-}
-
-/// `obj.getpoint` — the change-method interface from `lua.txt`.
-///
-/// * `"index"`: the position within the segment, fractional (`0.5` is halfway).
-/// * `"num"`: the number of points on this trackbar. An imported two-point range has 2.
-/// * `"param"`: the motion parameter stored with the motion name.
-/// * `"time"`: the position again, in time units the stock scripts use it as.
-/// * `"accelerate"` / `"decelerate"`: the object's speed checkboxes.
-/// * `"default"`: the start value.
-/// * `"link"`: the index and component count of the linked track. A scalar trackbar is
-///   component 0 of 1.
-/// * An integer `i` (with optional component and count arguments, ignored on a scalar
-///   track): the value of point `i`. Point 0 is the start, point `num-1` the end.
-fn motion_getpoint(
-    vm: &mut luna_core::vm::Vm,
-    function: u32,
-    arguments: u32,
-) -> Result<u32, luna_core::vm::LuaError> {
-    use luna_core::runtime::Value as LuaValue;
-    let Some(evaluation) = evaluation(|evaluation| {
-        (
-            evaluation.start,
-            evaluation.end,
-            evaluation.position,
-            evaluation.context.param,
-            evaluation.context.accelerate,
-            evaluation.context.decelerate,
-        )
+    let Some(name) = std::str::from_utf8(name.as_bytes()).ok().filter(|name| {
+        name.len() <= 128
+            && name.split('.').all(|component| {
+                !component.is_empty()
+                    && component
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            })
     }) else {
-        return Err(host_error(vm, "motion evaluation context is unavailable"));
+        return Err(host_error(vm, "invalid AviUtl module name"));
     };
-    let (start, end, position, param, accelerate, decelerate) = evaluation;
+    // Source I/O and compilation are native work: charge them to the same budget
+    // as Lua dispatch. This also limits repeated loads over a large object file.
+    charge_source(vm, 4096)?;
+    let limit = MAX_MODULE_BYTES.min(vm.instr_budget_remaining().unwrap_or(0).max(0) as u64 * 8);
+    let relative = name.split('.').collect::<std::path::PathBuf>();
+    for index in 0..2 {
+        let Value::Str(root) = vm.nat_upval(function, index) else {
+            continue;
+        };
+        let root = Path::new(std::str::from_utf8(root.as_bytes()).expect("UTF-8 module root"));
+        let base = root.join(&relative);
+        for candidate in [base.with_extension("lua"), base.join("init.lua")] {
+            let Ok(path) = candidate.canonicalize() else {
+                continue;
+            };
+            if !path.starts_with(root)
+                || !path
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= limit)
+            {
+                continue;
+            }
+            let Ok(file) = File::open(path) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if !file.metadata().is_ok_and(|meta| meta.is_file())
+                || file.take(limit + 1).read_to_end(&mut bytes).is_err()
+                || bytes.len() as u64 > limit
+            {
+                continue;
+            }
+            charge_source(vm, bytes.len())?;
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            // Entry bodies have already been decoded. Normalize module source too so
+            // text keys and names agree across a classic entry and its dependencies.
+            let source = match std::str::from_utf8(bytes) {
+                Ok(text) => Cow::Borrowed(text),
+                Err(_) => Cow::Owned(TextEncoding::detect(bytes).decode(bytes)),
+            };
+            let chunk = vm
+                .load(source.as_bytes(), name.as_bytes())
+                .map_err(|error| host_error(vm, &error.to_string()))?;
+            return Ok(vm.nat_return(function, &[Value::Closure(chunk)]));
+        }
+    }
+    Err(host_error(
+        vm,
+        "AviUtl Lua module not available in the module directory",
+    ))
+}
+
+fn charge_source(vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
+    let remaining = vm.instr_budget_remaining().unwrap_or(0) - bytes.div_ceil(8) as i64;
+    vm.set_instr_budget(Some(remaining.max(0)));
+    if remaining <= 0 {
+        return Err(host_error(
+            vm,
+            "motion evaluation exceeded its source budget",
+        ));
+    }
+    Ok(())
+}
+
+fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let option = vm.nat_arg(function, arguments, 1);
+    let component_count = vm.nat_arg(function, arguments, 2);
     let value = match vm.nat_arg(function, arguments, 0) {
-        LuaValue::Str(name) => match name.as_bytes() {
-            b"index" => LuaValue::Float(position),
-            b"num" => LuaValue::Int(2),
-            b"param" => LuaValue::Float(param),
-            b"time" => LuaValue::Float(position),
-            b"accelerate" => LuaValue::Bool(accelerate),
-            b"decelerate" => LuaValue::Bool(decelerate),
-            b"default" => LuaValue::Float(start),
-            b"link" => return Ok(vm.nat_return(function, &[LuaValue::Int(0), LuaValue::Int(1)])),
-            other => {
-                let name = String::from_utf8_lossy(other).into_owned();
-                return Err(host_error(vm, &format!("unknown getpoint target {name}")));
+        Value::Str(name) => match name.as_bytes() {
+            b"index" => vm.nat_upval(function, 2),
+            b"num" => Value::Int(2),
+            b"param" => match vm.nat_upval(function, 5) {
+                Value::Nil => return Err(host_error(vm, "missing motion parameter")),
+                value => value,
+            },
+            b"time" => match option {
+                Value::Nil => vm.nat_upval(function, 3),
+                _ if numeric(option) == Some(0.0) => Value::Float(0.0),
+                _ if numeric(option) == Some(1.0) => vm.nat_upval(function, 4),
+                _ => {
+                    return Err(host_error(
+                        vm,
+                        "motion point time is outside the imported range",
+                    ));
+                }
+            },
+            b"link" if matches!(vm.nat_upval(function, 6), Value::Bool(true)) => {
+                return Ok(vm.nat_return(function, &[Value::Int(0), Value::Int(1)]));
+            }
+            _ => {
+                return Err(host_error(
+                    vm,
+                    "unsupported getpoint target for an imported motion",
+                ));
             }
         },
-        // Lua 5.1 has no integers: `math.modf` and the scripts' own arithmetic hand us
-        // integral floats for point indices.
-        LuaValue::Int(0) | LuaValue::Float(0.0) => LuaValue::Float(start),
-        LuaValue::Int(1) | LuaValue::Float(1.0) => LuaValue::Float(end),
-        LuaValue::Int(index) => {
-            return Err(host_error(
-                vm,
-                &format!("point {index} is outside the imported range"),
-            ));
+        point => {
+            if !(option.is_nil() || numeric(option) == Some(0.0))
+                || !(component_count.is_nil() || numeric(component_count) == Some(1.0))
+            {
+                return Err(host_error(vm, "linked motion components are unavailable"));
+            }
+            let index = match numeric(point) {
+                Some(0.0) => 0,
+                Some(1.0) => 1,
+                _ => return Err(host_error(vm, "motion point is outside the imported range")),
+            };
+            vm.nat_upval(function, index)
         }
-        LuaValue::Float(index) if index.fract() == 0.0 => {
-            return Err(host_error(
-                vm,
-                &format!("point {} is outside the imported range", index as i64),
-            ));
-        }
-        _ => return Err(host_error(vm, "getpoint expects a name or an index")),
     };
     Ok(vm.nat_return(function, &[value]))
 }
 
-/// `obj.interpolation(t, x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3)` — Catmull-Rom between p1
-/// and p2, per `lua.txt`. Y and Z may be omitted: the 5- and 9-argument forms interpolate the
-/// X component (and the stock scripts' two-value calls read only the first return).
-fn motion_interpolation(
-    vm: &mut luna_core::vm::Vm,
-    function: u32,
-    arguments: u32,
-) -> Result<u32, luna_core::vm::LuaError> {
-    use luna_core::runtime::Value as LuaValue;
-    let mut values = [0.0f64; 13];
-    for (index, slot) in values.iter_mut().enumerate() {
-        *slot = match vm.nat_arg(function, arguments, index as u32) {
-            LuaValue::Int(value) => value as f64,
-            LuaValue::Float(value) if value.is_finite() => value,
-            _ => 0.0,
-        };
+fn numeric(value: Value) -> Option<f64> {
+    match value {
+        Value::Int(value) => Some(value as f64),
+        Value::Float(value) if value.is_finite() => Some(value),
+        _ => None,
     }
-    let t = values[0].clamp(0.0, 1.0);
-    // The two- and one-dimensional forms: callers pass (t, x0..x3) or (t, x0,y0.. x3,y3).
-    // Pad the missing components with the X values, which reproduces the stock scripts'
-    // behaviour for the component they read.
-    let (x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3) = match arguments {
-        5 => {
-            let (x0, x1, x2, x3) = (values[1], values[2], values[3], values[4]);
-            (x0, x0, x0, x1, x1, x1, x2, x2, x2, x3, x3, x3)
+}
+
+/// `obj.interpolation(t, p0, p1, p2, p3)` with one to three components per point.
+fn interpolation(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let width = match arguments {
+        5 => 1,
+        9 => 2,
+        13 => 3,
+        _ => {
+            return Err(host_error(
+                vm,
+                "obj.interpolation expects four matching points",
+            ));
         }
-        9 => {
-            let (x0, y0, x1, y1, x2, y2, x3, y3) = (
-                values[1], values[2], values[3], values[4], values[5], values[6], values[7],
-                values[8],
-            );
-            (x0, y0, x0, x1, y1, x1, x2, y2, x2, x3, y3, x3)
-        }
-        _ => (
-            values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8],
-            values[9], values[10], values[11], values[12],
-        ),
     };
-    let x = catmull_rom(t, x0, x1, x2, x3);
-    let y = catmull_rom(t, y0, y1, y2, y3);
-    let z = catmull_rom(t, z0, z1, z2, z3);
-    Ok(vm.nat_return(
-        function,
-        &[LuaValue::Float(x), LuaValue::Float(y), LuaValue::Float(z)],
-    ))
+    let read = |index| numeric(vm.nat_arg(function, arguments, index));
+    let Some(t) = read(0).filter(|t| (0.0..=1.0).contains(t)) else {
+        return Err(host_error(vm, "invalid interpolation position"));
+    };
+    let mut output = [Value::Nil; 3];
+    for component in 0..width {
+        let [Some(p0), Some(p1), Some(p2), Some(p3)] =
+            [0, 1, 2, 3].map(|point| read(1 + point * width + component))
+        else {
+            return Err(host_error(vm, "invalid interpolation point"));
+        };
+        output[component as usize] = Value::Float(
+            0.5 * (2.0 * p1
+                + (-p0 + p2) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t),
+        );
+    }
+    Ok(vm.nat_return(function, &output[..width as usize]))
 }
 
-/// Catmull-Rom interpolation between p1 and p2 with neighbours p0 and p3.
-fn catmull_rom(t: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * t
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
-}
-
-/// `obj.rand(min, max, seed)` — the change-method variant returns a deterministic value in
-/// `[min, max]` for each (seed, position), so a "random" motion still imports reproducibly.
-fn motion_rand(
-    vm: &mut luna_core::vm::Vm,
-    function: u32,
-    arguments: u32,
-) -> Result<u32, luna_core::vm::LuaError> {
-    use luna_core::runtime::Value as LuaValue;
-    let min = match vm.nat_arg(function, arguments, 0) {
-        LuaValue::Int(value) => value as f64,
-        LuaValue::Float(value) => value,
-        _ => 0.0,
-    };
-    let max = match vm.nat_arg(function, arguments, 1) {
-        LuaValue::Int(value) => value as f64,
-        LuaValue::Float(value) => value,
-        _ => 1.0,
-    };
-    let seed = match vm.nat_arg(function, arguments, 2) {
-        LuaValue::Int(value) => value,
-        LuaValue::Float(value) if value.fract() == 0.0 => value as i64,
-        _ => 0,
-    };
-    let Some(state) = evaluation(|evaluation| (evaluation.seed, evaluation.position)) else {
-        return Err(host_error(vm, "motion evaluation context is unavailable"));
-    };
-    let (base, position) = state;
-    let combined = base
-        .wrapping_mul(0x5851_f142_d294_5f37)
-        .wrapping_add(seed as u64);
-    // xorshift64
-    let mut x = combined ^ position.to_bits();
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    let fraction = (x % 1_000_003) as f64 / 1_000_002.0;
-    Ok(vm.nat_return(function, &[LuaValue::Float(min + (max - min) * fraction)]))
-}
-
-fn host_error(vm: &mut luna_core::vm::Vm, message: &str) -> luna_core::vm::LuaError {
-    luna_core::vm::LuaError(luna_core::runtime::Value::Str(vm.intern_str(message)))
+fn host_error(vm: &mut Vm, message: &str) -> LuaError {
+    LuaError(Value::Str(vm.intern_str(message)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn context() -> MotionContext {
+    fn context() -> MotionContext<'static> {
         MotionContext {
-            script_path: String::new(),
-            param: 2.0,
-            accelerate: false,
-            decelerate: false,
+            module_dir: None,
+            module_root: None,
+            param: Some(2.0),
+            start: 0.0,
+            end: 100.0,
+            duration: 10,
+            fps: 20.0,
+            scalar: true,
         }
     }
 
-    /// `@缓动TRA.tra`'s 加速 entry, verbatim: `st + (ed-st)*ratio^param`.
-    const POWER_IN: &str = "@加速\r\n--param:2\r\nlocal index,ratio = math.modf(obj.getpoint(\"index\"))\r\nlocal st = obj.getpoint(index);\r\nlocal ed = obj.getpoint(index+1);\r\nreturn st + (ed-st)*ratio^obj.getpoint(\"param\")\r\n";
-
     #[test]
-    fn evaluates_a_power_curve_entry() {
-        let samples = evaluate_motion(POWER_IN, "加速", &context(), 0.0, 100.0, 10).unwrap();
-        assert_eq!(samples.len(), 11);
-        assert_eq!(samples[0].value, 0.0);
-        // At the second of ten steps, ratio is 0.1 and ratio^2 is 0.01: 100 * 0.01.
-        assert!(
-            (samples[1].value - 1.0).abs() < 1e-9,
-            "{}",
-            samples[1].value
+    fn samples_source_positions_and_times_without_inserting_an_end_value() {
+        let body = r#"
+            local i, t = math.modf(obj.getpoint('index'))
+            assert(obj.getpoint('time', 1) == 0.5)
+            assert(obj.getpoint('time') == t * 0.5)
+            return obj.getpoint(i) + (obj.getpoint(i + 1) - obj.getpoint(i)) * t^obj.getpoint('param')
+        "#;
+        let samples = evaluate_motion(body, &context(), &MotionBudget::default()).unwrap();
+        assert_eq!(
+            samples.iter().map(|s| s.frame).collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
         );
-        // The last sample is the stored end value.
-        assert!((samples[10].value - 100.0).abs() < 1e-9);
-        // The curve is a proper power-in: the first tenth of the segment covers almost no
-        // ground (1%), while three-quarters in it has covered 49%.
-        let early = samples[1].value;
-        let late = samples[7].value;
-        assert!(early < 2.0, "early positions stay low: {early}");
-        assert!(late > 45.0, "late positions run ahead: {late}");
+        assert_eq!(samples[5].value, 25.0);
+        assert_eq!(samples[9].value, 81.0);
     }
 
     #[test]
-    fn missing_entry_is_reported_not_guessed() {
-        let error = evaluate_motion(POWER_IN, "缓动S", &context(), 0.0, 100.0, 4).unwrap_err();
-        assert!(matches!(error, MotionError::EntryNotFound { .. }));
+    fn missing_context_and_nonnumeric_results_fail_instead_of_inventing_values() {
+        for body in [
+            "return obj.getpoint(0, 1)",
+            "return obj.getpoint('accelerate')",
+            "return obj.getpoint('default')",
+            "return true",
+            "return 0/0",
+        ] {
+            assert!(
+                evaluate_motion(body, &context(), &MotionBudget::default()).is_err(),
+                "{body}"
+            );
+        }
+        let samples = evaluate_motion(
+            "return obj.interpolation(0.5, -1, 0, 1, 2)",
+            &context(),
+            &MotionBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(samples[0].value, 0.5);
     }
 
     #[test]
-    fn an_entry_that_returns_nothing_is_reported() {
-        let script = "@empty\r\nlocal x = 1\r\n";
-        let error = evaluate_motion(script, "empty", &context(), 0.0, 1.0, 2).unwrap_err();
-        assert_eq!(error, MotionError::NoResult);
+    fn the_budget_error_is_not_catchable_by_motion_scripts() {
+        let context = MotionContext {
+            duration: 1,
+            ..context()
+        };
+        let body = "assert(not pcall and not xpcall and not newproxy and not load and not loadstring)\nreturn 1";
+        let samples = evaluate_motion(body, &context, &MotionBudget::default()).unwrap();
+        assert_eq!(
+            samples,
+            [MotionSample {
+                frame: 0,
+                value: 1.0
+            }]
+        );
     }
 
     #[test]
-    fn interpolation_and_link_shapes_work() {
-        // The stock 插值运动 entry: reads "link", num-1,0,3 neighbours, then interpolates.
-        let script = "@catmull\r\nindex,ratio = obj.getpoint(\"index\")\r\ni,n = obj.getpoint(\"link\")\r\nx0,y0,z0 = obj.getpoint(0,0,3)\r\nx1,y1,z1 = obj.getpoint(1,0,3)\r\nx2,y2,z2 = obj.getpoint(2,0,3)\r\nx3,y3,z3 = obj.getpoint(3,0,3)\r\nreturn 0\r\n";
-        // Point 2 is out of the two-point range: the entry reports it, the import falls back.
-        let error = evaluate_motion(script, "catmull", &context(), 0.0, 10.0, 2).unwrap_err();
-        assert!(matches!(error, MotionError::Runtime(_)));
-    }
-
-    #[test]
-    fn long_comment_prose_does_not_start_entries() {
-        let script = "--[[\r\n@fake entry\r\n]]\r\n@real\r\nreturn obj.getpoint(\"param\")\r\n";
-        let samples = evaluate_motion(script, "real", &context(), 0.0, 1.0, 1).unwrap();
-        assert_eq!(samples[0].value, 2.0);
-        let error = evaluate_motion(script, "fake", &context(), 0.0, 1.0, 1).unwrap_err();
-        assert!(matches!(error, MotionError::EntryNotFound { .. }));
+    fn budget_is_shared_and_a_failed_sample_is_charged() {
+        let budget = MotionBudget {
+            samples: Cell::new(2),
+            instructions: Cell::new(1000),
+        };
+        assert_eq!(
+            evaluate_motion("while true do end", &context(), &budget),
+            Err(MotionError::Budget)
+        );
+        assert_eq!(budget.samples.get(), 1);
+        assert!(budget.instructions.get() <= 0);
+        assert_eq!(
+            evaluate_motion("return 1", &context(), &budget),
+            Err(MotionError::Budget)
+        );
     }
 }

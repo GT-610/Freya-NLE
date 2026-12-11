@@ -16,7 +16,7 @@
 //! | --- | --- |
 //! | `--trackN:label,min,max,default,step,scale` | numeric trackbar; `step` defaults to `0.1`, `scale` to `1` |
 //! | `--trackN:label,min,max,default` | the same with `step` omitted |
-//! | `--track@var:label,…` | ExEdit2: the group name becomes the Lua variable |
+//! | `--track@var:label,min,max,default,step,zero-label,scale` | ExEdit2: named track with a label for zero and a slider multiplier |
 //! | `--checkN:label,default` | checkbox |
 //! | `--dialog:label,expr;label,expr;…` | one value input per `;`-separated item; a label ending in `/chk`, `/col`, `/fig` selects a checkbox, colour, or figure picker, and the expression is `var=default` (often `local var=…`) |
 //! | `--color:0xRRGGBB` | colour variable `color` |
@@ -40,6 +40,13 @@
 //! and hand-edited files may be UTF-8.
 
 use super::encoding::TextEncoding;
+use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptFormat {
+    Classic,
+    ExEdit2,
+}
 
 /// Upper bound on entries, so a malformed file cannot make the parser allocate without bound.
 pub const MAX_ENTRIES: usize = 10_000;
@@ -58,8 +65,10 @@ pub struct ScriptTrack {
     pub default: f64,
     /// Value change unit; `0.1` when the directive omitted it.
     pub step: f64,
-    /// Display multiplier; `1.0` when omitted.
+    /// Slider multiplier; `1.0` when omitted.
     pub scale: f64,
+    /// Text displayed in place of the number zero in ExEdit2 named tracks.
+    pub zero_label: String,
 }
 
 /// What one `--check` directive describes.
@@ -117,12 +126,17 @@ pub struct ScriptEntry {
     /// `--twopoint` (`.tra` only).
     pub two_point: bool,
     /// ExEdit2 entry markers: `--label:…`, `--group:…`, `--filter`, `--timecontrol`,
-    /// `--value@…`, `--setanchor`, `--rotation`, `--point`, `--line`, and anything else
-    /// this build does not model, kept verbatim.
+    /// `--value@…`, `--setanchor`, `--rotation`, `--point`, `--line`, etc.
     pub markers: Vec<String>,
+    body: Range<usize>,
 }
 
 impl ScriptEntry {
+    /// The Lua body within the decoded text returned by `ScriptFile::parse_with_source`.
+    pub fn source<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.body.clone())
+    }
+
     /// Whether the entry declares anything a settings dialog could show.
     pub fn has_parameters(&self) -> bool {
         !(self.tracks.is_empty()
@@ -149,13 +163,30 @@ impl ScriptFile {
     /// that registers one effect does not need an `@` line (ExEdit registers it under the
     /// file name).
     pub fn parse(bytes: &[u8]) -> Self {
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-        let encoding = TextEncoding::detect(bytes);
-        let text = encoding.decode(bytes);
-        Self {
-            encoding,
-            entries: parse_entries(&text),
+        Self::parse_with_source(bytes, ScriptFormat::Classic).0
+    }
+
+    /// Decodes once and returns the parsed entries and their original Lua source together.
+    pub fn parse_with_source(bytes: &[u8], format: ScriptFormat) -> (Self, String) {
+        if bytes.len() > MAX_SCRIPT_BYTES {
+            return (
+                Self {
+                    encoding: TextEncoding::default(),
+                    entries: Vec::new(),
+                },
+                String::new(),
+            );
         }
+        let bom = bytes.starts_with(b"\xef\xbb\xbf");
+        let encoding = if bom || format == ScriptFormat::ExEdit2 {
+            TextEncoding::Utf8
+        } else {
+            TextEncoding::detect(bytes)
+        };
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let text = encoding.decode(bytes);
+        let entries = parse_entries(&text, format);
+        (Self { encoding, entries }, text)
     }
 
     /// The entry with the given `@` name, if the file has it.
@@ -169,22 +200,22 @@ impl ScriptFile {
 struct EntryBuilder {
     current: Option<ScriptEntry>,
     entries: Vec<ScriptEntry>,
-    /// Depth of Lua long comments (`--[[ ]]`); `@` and directives inside them are prose.
-    long_comment: usize,
 }
 
 impl EntryBuilder {
     /// Starts a new entry at an `@` line, finishing any open one.
-    fn begin(&mut self, name: &str) {
-        self.finish();
+    fn begin(&mut self, name: &str, start: usize, body_start: usize) {
+        self.finish(start);
         self.current = Some(ScriptEntry {
             name: name.to_owned(),
+            body: body_start..body_start,
             ..ScriptEntry::default()
         });
     }
 
-    fn finish(&mut self) {
-        if let Some(entry) = self.current.take() {
+    fn finish(&mut self, end: usize) {
+        if let Some(mut entry) = self.current.take() {
+            entry.body.end = end;
             self.entries.push(entry);
         }
     }
@@ -195,37 +226,108 @@ impl EntryBuilder {
     }
 }
 
-fn parse_entries(text: &str) -> Vec<ScriptEntry> {
+fn parse_entries(text: &str, format: ScriptFormat) -> Vec<ScriptEntry> {
     let mut builder = EntryBuilder::default();
-    for raw in text.lines() {
-        let line = raw.trim_end_matches('\r').trim_end();
-        // Track long comments so prose like "@フィルタリング : …" inside a --[[ ]] block
-        // does not open an entry. Counts per line handle both one-line blocks and blocks
-        // whose opening and closing delimiters sit on separate lines.
-        builder.long_comment = builder
-            .long_comment
-            .saturating_add(line.matches("--[[").count())
-            .saturating_sub(line.matches("]]").count());
-        if builder.long_comment > 0 || line.is_empty() {
-            continue;
+    let mut lex = LexState::Normal;
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end();
+        if lex == LexState::Normal {
+            if let Some(name) = line
+                .strip_prefix('@')
+                .filter(|name| !name.trim().is_empty())
+            {
+                builder.begin(name.trim(), start, offset);
+                if builder.entries.len() == MAX_ENTRIES {
+                    return builder.entries;
+                }
+                continue;
+            }
+            if let Some(directive) = line.strip_prefix("--") {
+                apply_directive(&mut builder, directive, format);
+            }
         }
-        if let Some(name) = line.strip_prefix('@').filter(|name| !name.is_empty()) {
-            // AviUtl's own parser reads the entry name to the line end; leading/trailing
-            // spaces are not meaningful, but interior text is kept as-is.
-            builder.begin(name.trim());
-            continue;
-        }
-        if let Some(directive) = line.strip_prefix("--") {
-            apply_directive(&mut builder, directive);
-        }
+        lex = lex.scan(line.as_bytes());
     }
-    builder.finish();
-    builder.entries.truncate(MAX_ENTRIES);
+    if builder.current.is_none() && builder.entries.is_empty() {
+        builder.entry_mut();
+    }
+    builder.finish(text.len());
     builder.entries
 }
 
+/// Only the Lua lexical state that can hide an `@` or a `--track` on the next line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    Normal,
+    Long(usize),
+    Quoted(u8),
+}
+
+impl LexState {
+    fn scan(mut self, mut line: &[u8]) -> Self {
+        while let Some((&byte, rest)) = line.split_first() {
+            match self {
+                Self::Long(level) => {
+                    if byte == b']'
+                        && let Some((closing, len)) = long_delimiter(line, b']')
+                        && closing == level
+                    {
+                        self = Self::Normal;
+                        line = &line[len..];
+                        continue;
+                    }
+                }
+                Self::Quoted(quote) => {
+                    if byte == b'\\' {
+                        if rest.is_empty() {
+                            return self; // Lua escaped newline.
+                        }
+                        line = &rest[1..];
+                        continue;
+                    }
+                    if byte == quote {
+                        self = Self::Normal;
+                    }
+                }
+                Self::Normal => {
+                    let (delimiter, comment) = if let Some(comment) = line.strip_prefix(b"--") {
+                        (comment, true)
+                    } else {
+                        (line, false)
+                    };
+                    if let Some((level, len)) = long_delimiter(delimiter, b'[') {
+                        self = Self::Long(level);
+                        line = &delimiter[len..];
+                        continue;
+                    }
+                    if comment {
+                        return Self::Normal;
+                    }
+                    if matches!(byte, b'\'' | b'"') {
+                        self = Self::Quoted(byte);
+                    }
+                }
+            }
+            line = rest;
+        }
+        match self {
+            Self::Quoted(_) => Self::Normal, // Unescaped newline in a short Lua string.
+            state => state,
+        }
+    }
+}
+
+fn long_delimiter(bytes: &[u8], bracket: u8) -> Option<(usize, usize)> {
+    let rest = bytes.strip_prefix(&[bracket])?;
+    let level = rest.iter().take_while(|&&byte| byte == b'=').count();
+    (rest.get(level) == Some(&bracket)).then_some((level, level + 2))
+}
+
 /// Parses one directive body (after `--`), storing what it describes on the open entry.
-fn apply_directive(builder: &mut EntryBuilder, directive: &str) {
+fn apply_directive(builder: &mut EntryBuilder, directive: &str, format: ScriptFormat) {
     // The directive name runs to `:` or `@`; `--track@group:` groups the parameter under a
     // Lua variable, `--track0:` numbers it. Classic directives carry the index in the name
     // (`--track0`, `--check3`), so the keyword is the leading alphabetic part and the rest
@@ -272,7 +374,12 @@ fn apply_directive(builder: &mut EntryBuilder, directive: &str) {
         return;
     }
     match keyword {
-        "track" => parse_track(builder, slot, body),
+        "track" => parse_track(
+            builder,
+            slot,
+            body,
+            format == ScriptFormat::ExEdit2 && !group.is_empty(),
+        ),
         "check" => parse_check(builder, slot, body),
         "dialog" => parse_dialog(builder, body),
         "color" => {
@@ -292,9 +399,6 @@ fn apply_directive(builder: &mut EntryBuilder, directive: &str) {
             let first = fields.next().unwrap_or("0");
             let second = fields.next().unwrap_or("0");
             builder.entry_mut().speed = Some((flag(first), flag(second)));
-        }
-        "twopoint" => {
-            builder.entry_mut().two_point = true;
         }
         _ => {
             // A known marker keyword that is not a parameter: `--label:category`,
@@ -350,43 +454,39 @@ fn is_known_keyword(keyword: &str) -> bool {
 /// (`Effect::EffectItemNumber` at `0x1401b3370`: minimum, maximum, default, unit). `step`
 /// defaults to `0.1` and `scale` to `1.0`, both observed as the constants the binary falls
 /// back to when the directive ends early.
-fn parse_track(builder: &mut EntryBuilder, slot: &str, body: &str) {
-    let fields = body.split(',').collect::<Vec<_>>();
-    let Some(label) = fields.first().map(|label| label.trim()) else {
+fn parse_track(builder: &mut EntryBuilder, slot: &str, body: &str, has_zero_label: bool) {
+    fn finite(field: &str) -> Option<f64> {
+        field.parse::<f64>().ok().filter(|value| value.is_finite())
+    }
+    let mut fields = body.split(',').map(str::trim);
+    let label = fields.next().unwrap_or_default();
+    let (Some(min), Some(max), Some(default)) = (
+        fields.next().and_then(finite),
+        fields.next().and_then(finite),
+        fields.next().and_then(finite),
+    ) else {
         return;
     };
-    let numbers = fields[1..]
-        .iter()
-        .map(|field| field.trim().parse::<f64>().ok())
-        .collect::<Vec<Option<f64>>>();
-    let Some(Some(min)) = numbers.first() else {
-        return;
-    };
-    let Some(Some(max)) = numbers.get(1) else {
-        return;
-    };
-    let Some(Some(default)) = numbers.get(2) else {
-        return;
-    };
-    let step = numbers
-        .get(3)
-        .and_then(|value| value.filter(|step| *step > 0.0))
+    let step = fields
+        .next()
+        .and_then(finite)
+        .filter(|step| *step > 0.0)
         .unwrap_or(0.1);
-    let scale = numbers.get(4).copied().flatten().unwrap_or(1.0);
+    let zero_label = if has_zero_label {
+        fields.next().unwrap_or_default()
+    } else {
+        ""
+    };
+    let scale = fields.next().and_then(finite).unwrap_or(1.0);
     builder.entry_mut().tracks.push(ScriptTrack {
-        // Classic scripts number tracks (`track0`); ExEdit2 groups name them. An unslotted
-        // `--track:` is recorded with an empty name rather than dropped.
-        lua_name: if slot.is_empty() {
-            String::new()
-        } else {
-            slot.to_owned()
-        },
+        lua_name: slot.to_owned(),
         label: label.to_owned(),
-        min: *min,
-        max: *max,
-        default: *default,
+        min,
+        max,
+        default,
         step,
         scale,
+        zero_label: zero_label.to_owned(),
     });
 }
 
@@ -428,8 +528,8 @@ fn parse_dialog(builder: &mut EntryBuilder, body: &str) {
         // file later stores under `param=` repeats this text, so it is kept verbatim.
         let (lua_name, default) = match expr.split_once('=') {
             Some((variable, default)) => {
-                let variable = variable.trim().strip_prefix("local").unwrap_or(variable);
                 let variable = variable.trim();
+                let variable = variable.strip_prefix("local ").unwrap_or(variable).trim();
                 (variable.to_owned(), default.trim().to_owned())
             }
             None => (String::new(), expr.to_owned()),
@@ -538,6 +638,29 @@ mod tests {
         assert_eq!(file.entries.len(), 1);
         assert_eq!(file.entries[0].name, "RealEntry");
         assert_eq!(file.entries[0].tracks.len(), 1);
+    }
+
+    #[test]
+    fn lua_strings_and_comments_do_not_split_or_rewrite_entry_source() {
+        let body = "local a = [=[\n@fake\n--track0:Fake,0,1,0\n]=]\n--[==[\n]]\n@still a comment\n]==]\n-- text mentioning --[[\nreturn 5 -- ]]\n";
+        let input = format!("\u{feff}@Actual\r\n{body}@Next\nreturn 6\n");
+        let (file, source) = ScriptFile::parse_with_source(input.as_bytes(), ScriptFormat::Classic);
+        assert_eq!(file.entries.len(), 2);
+        assert_eq!(file.entries[0].source(&source), Some(body));
+        assert!(file.entries[0].tracks.is_empty());
+        assert_eq!(file.entries[1].source(&source), Some("return 6\n"));
+    }
+
+    #[test]
+    fn exedit2_named_tracks_read_the_zero_label_before_the_slider_multiplier() {
+        let input = b"--track@angle:Angle,-180,180,0,0.1,Off,0.5\n--track0:Invalid,NaN,10,0\n--dialog:Scale,localScale=1;Rate,local rate=2\n";
+        let (file, _) = ScriptFile::parse_with_source(input, ScriptFormat::ExEdit2);
+        let entry = &file.entries[0];
+        assert_eq!(entry.tracks.len(), 1);
+        assert_eq!(entry.tracks[0].zero_label, "Off");
+        assert_eq!(entry.tracks[0].scale, 0.5);
+        assert_eq!(entry.dialog[0].lua_name, "localScale");
+        assert_eq!(entry.dialog[1].lua_name, "rate");
     }
 
     #[test]
