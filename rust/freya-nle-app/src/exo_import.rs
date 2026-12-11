@@ -274,7 +274,14 @@ fn translate_object(
         }
         None => match object_mapping(display) {
             Some(mapping) => {
-                match build_object_effect(object_filter, mapping, catalog, duration, encoding) {
+                match build_object_effect(
+                    object_filter,
+                    mapping,
+                    catalog,
+                    duration,
+                    encoding,
+                    scripts,
+                ) {
                     Some(effect) => {
                         report.translated += 1;
                         (mapping.object_id.to_owned(), effect)
@@ -319,7 +326,7 @@ fn translate_object(
             let script = scripts
                 .and_then(|scripts| scripts.resolve(filter.script_name().unwrap_or_default()));
             effects.push(translate_filter_with_script(
-                filter, catalog, report, duration, script,
+                filter, catalog, report, duration, script, scripts,
             ));
         }
     }
@@ -328,7 +335,7 @@ fn translate_object(
     // An object without a drawing filter has no transform in AviUtl either; adding one here
     // would change the picture and add a filter the source file never had.
     let mut transform =
-        transform_source.and_then(|filter| build_transform(filter, catalog, duration));
+        transform_source.and_then(|filter| build_transform(filter, catalog, duration, scripts));
     if let Some(filter) = transform_source
         && filter.is_disabled()
         && let Some(effect) = transform.as_mut()
@@ -516,9 +523,11 @@ fn build_object_effect(
     catalog: &EffectCatalog,
     duration: i32,
     encoding: TextEncoding,
+    scripts: Option<&ScriptCatalog>,
 ) -> Option<EffectDocument> {
     let metadata = catalog.find(mapping.object_id)?;
     let mut effect = catalog_effect(catalog, mapping.object_id)?;
+    let filter_context = FilterContext { duration, scripts };
     apply_mappings(
         &mut effect,
         filter,
@@ -526,7 +535,7 @@ fn build_object_effect(
         mapping.colors,
         mapping.integers,
         mapping.flags,
-        duration,
+        &filter_context,
     );
     capture_source_entries(&mut effect, filter);
     effect.enabled = !filter.is_disabled();
@@ -588,11 +597,13 @@ fn build_transform(
     filter: &ExoFilter,
     catalog: &EffectCatalog,
     duration: i32,
+    scripts: Option<&ScriptCatalog>,
 ) -> Option<EffectDocument> {
     let metadata = catalog.find("transform")?;
     let mut effect = catalog_effect(catalog, "transform")?;
+    let context = FilterContext { duration, scripts };
     for mapping in DRAWING_TRACKS {
-        apply_track(&mut effect, filter, mapping, duration);
+        apply_track(&mut effect, filter, mapping, &context);
     }
     capture_source_entries(&mut effect, filter);
     if let Some(blend) = filter
@@ -614,6 +625,7 @@ fn translate_filter_with_script(
     report: &mut ImportReport,
     duration: i32,
     script: Option<&ScriptEntry>,
+    scripts: Option<&ScriptCatalog>,
 ) -> EffectDocument {
     let display = filter.display_name();
     let Some(mapping): Option<&FilterMapping> = filter_mapping(display) else {
@@ -635,6 +647,7 @@ fn translate_filter_with_script(
         report.placeholders += 1;
         return placeholder_effect(filter, script);
     };
+    let filter_context = FilterContext { duration, scripts };
     apply_mappings(
         &mut effect,
         filter,
@@ -642,7 +655,7 @@ fn translate_filter_with_script(
         mapping.colors,
         mapping.integers,
         mapping.flags,
-        duration,
+        &filter_context,
     );
     capture_source_entries(&mut effect, filter);
     effect.enabled = !filter.is_disabled();
@@ -831,6 +844,13 @@ fn capture_source_entries(effect: &mut EffectDocument, filter: &ExoFilter) {
     }
 }
 
+/// The per-filter context an import runs against: how long the object is, and the script
+/// catalog its motions can be evaluated against.
+struct FilterContext<'a> {
+    duration: i32,
+    scripts: Option<&'a ScriptCatalog>,
+}
+
 fn apply_mappings(
     effect: &mut EffectDocument,
     filter: &ExoFilter,
@@ -838,10 +858,10 @@ fn apply_mappings(
     colors: &[crate::exo_mapping::ColorMapping],
     integers: &[crate::exo_mapping::IntegerMapping],
     flags: &[(&[&str], &str)],
-    duration: i32,
+    context: &FilterContext<'_>,
 ) {
     for mapping in tracks {
-        apply_track(effect, filter, mapping, duration);
+        apply_track(effect, filter, mapping, context);
     }
     for mapping in colors {
         if let Some(color) = mapping.keys.iter().find_map(|key| filter.color(key)) {
@@ -877,8 +897,10 @@ fn apply_track(
     effect: &mut EffectDocument,
     filter: &ExoFilter,
     mapping: &TrackMapping,
-    duration: i32,
+    context: &FilterContext<'_>,
 ) {
+    let duration = context.duration;
+    let scripts = context.scripts;
     let Some(track) = mapping
         .keys
         .iter()
@@ -901,11 +923,27 @@ fn apply_track(
     if (end - start).abs() <= f64::EPSILON {
         return;
     }
-    let interpolation = track
-        .motion
-        .as_deref()
+    let motion = track.motion.as_deref();
+    let interpolation = motion
         .map(|motion| interpolation_for(motion, track.motion_parameter))
         .unwrap_or("linear");
+    // A motion the table cannot name exactly may still be the entry of a `.tra` script the
+    // catalog resolved. Evaluating that entry reproduces the curve the script author wrote —
+    // power curves, folds, cycles — which a linear fallback would flatten.
+    if let Some(samples) = motion.and_then(|motion| {
+        evaluate_motion_curve(motion, track.motion_parameter, scripts, start, end)
+    }) {
+        bake_motion_curve(
+            effect,
+            mapping.param,
+            &samples,
+            duration,
+            last_frame,
+            motion.unwrap_or_default(),
+            track.motion_parameter,
+        );
+        return;
+    }
     let mut options = json!({"interp": interpolation});
     if let Some(motion) = &track.motion
         && let Some(options) = options.as_object_mut()
@@ -923,6 +961,99 @@ fn apply_track(
             "points": [{"frame": last_frame, "value": number(end), "interp": interpolation, "options": options}],
         }),
     );
+}
+
+/// Evaluates a motion's `.tra` entry when the script catalog knows it.
+///
+/// Only called for motions the exact table cannot resolve: `uf_easing`'s parameter-selected
+/// curves never reach here, and neither does a motion without a script name. The evaluation
+/// samples the entry's curve; failure of any kind returns `None` and the import falls back
+/// to the labelled approximation, which is what happened before the evaluator existed.
+fn evaluate_motion_curve(
+    motion: &str,
+    parameter: Option<i32>,
+    scripts: Option<&ScriptCatalog>,
+    start: f64,
+    end: f64,
+) -> Option<Vec<f64>> {
+    let scripts = scripts?;
+    let mut parts = motion.rsplit('@');
+    let stem = parts.next()?.trim();
+    if stem.is_empty() || stem.eq_ignore_ascii_case("uf_easing") {
+        // The exact table already handled every resolvable uf_easing motion; reaching here
+        // means the parameter was out of range, and running the entry would not help.
+        return None;
+    }
+    let entry_name = parts.next().map(str::trim).unwrap_or_default();
+    if entry_name.is_empty() {
+        return None;
+    }
+    let source = scripts.source_of(motion)?;
+    let context = freya_nle_core::exo::MotionContext {
+        script_path: scripts.script_path().unwrap_or_default().to_owned(),
+        param: f64::from(parameter.unwrap_or(0)),
+        accelerate: false,
+        decelerate: false,
+    };
+    let samples = freya_nle_core::exo::evaluate_motion(
+        source,
+        entry_name,
+        &context,
+        start,
+        end,
+        freya_nle_core::exo::MOTION_STEPS,
+    )
+    .ok()?;
+    Some(samples.into_iter().map(|sample| sample.value).collect())
+}
+
+/// Bakes a sampled motion curve into a keyframe track.
+///
+/// The samples are positions over `[0, 1]` plus the stored end value; they become keyframe
+/// points spaced across the object's frames, each linear to the next. Forty-nine points is
+/// dense, but it is what the script's curve actually does — the alternative was a straight
+/// line.
+fn bake_motion_curve(
+    effect: &mut EffectDocument,
+    param: &str,
+    samples: &[f64],
+    duration: i32,
+    last_frame: i32,
+    motion: &str,
+    motion_parameter: Option<i32>,
+) {
+    let mut options = json!({"interp": "linear"});
+    if let Some(options) = options.as_object_mut() {
+        options.insert("exoMotion".to_owned(), Value::from(motion));
+        options.insert("exoMotionEvaluated".to_owned(), Value::Bool(true));
+        if let Some(parameter) = motion_parameter {
+            options.insert("exoMotionParameter".to_owned(), Value::from(parameter));
+        }
+    }
+    let steps = samples.len().saturating_sub(1).max(1);
+    let points = samples
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(index, value)| {
+            let frame = ((index as f64 / steps as f64) * f64::from(last_frame)).round() as i32;
+            json!({
+                "frame": frame.clamp(1, last_frame),
+                "value": number(*value),
+                "interp": "linear",
+                "options": options,
+            })
+        })
+        .collect::<Vec<_>>();
+    let keyframes = effect.keyframes.get_or_insert_with(Map::new);
+    keyframes.insert(
+        param.to_owned(),
+        json!({
+            "start": {"frame": 0, "value": number(samples[0]), "interp": "linear"},
+            "points": points,
+        }),
+    );
+    let _ = duration;
 }
 
 /// Reads a positional `trackN` key, which is how script-backed filters store parameters.
@@ -1849,6 +1980,12 @@ mod tests {
             "@设定\r\n--track0:E序号,1,99999999,1,1\r\n--track1:连接点,-99,99,0,0.01\r\n--check0:结合,0\r\nobj.ox=0\r\n",
         )
         .unwrap();
+        // @缓动TRA.tra defines power-curve motions the exact table cannot name.
+        std::fs::write(
+            package.join("script").join("@缓动TRA.tra"),
+            "@缓动S\r\n--param:2\r\nlocal index,ratio = math.modf(obj.getpoint(\"index\"))\r\nlocal st = obj.getpoint(index)\r\nlocal ed = obj.getpoint(index+1)\r\nif(ratio<=0.5) then\r\n  return st + (ed-st)*(2*ratio)^obj.getpoint(\"param\")/2\r\nelse\r\n  return st + (ed-st)*((1-(1-(ratio-0.5)*2)^obj.getpoint(\"param\"))/2+0.5)\r\nend\r\n",
+        )
+        .unwrap();
         let catalog = crate::script_catalog::ScriptCatalog::scan(&package);
         (catalog, package)
     }
@@ -1921,6 +2058,71 @@ mod tests {
             placeholder.params["exoTracks"]["track0"],
             Value::from("0.00")
         );
+    }
+
+    /// The sample's X track uses a uf_easing motion with parameter 16, which the exact table
+    /// resolves; a 缓动S motion from the catalog's `.tra` file goes through the evaluator.
+    #[test]
+    fn an_unmappable_motion_bakes_the_scripts_curve_into_keyframes() {
+        let (catalog, _) = EffectCatalog::load();
+        let (scripts, package) = sample_script_catalog();
+        // One transform whose X runs 0→100 under 缓动S.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            b"[exedit]\r\nwidth=1280\r\nheight=720\r\nrate=30\r\nscale=100\r\nlength=120\r\n\
+              audio_rate=48000\r\naudio_ch=2\r\n[0]\r\nstart=1\r\nend=31\r\nlayer=1\r\n",
+        );
+        bytes.extend_from_slice(b"[0.0]\r\n_name=");
+        bytes.extend_from_slice(&[0xb1, 0xea, 0xd7, 0xbc, 0xca, 0xf4, 0xd0, 0xd4]); // 标准属性
+        bytes.extend_from_slice(b"\r\nX=0.0,100.0,5@");
+        bytes.extend_from_slice(&[0xbb, 0xba, 0xb6, 0xaf, 0x53]); // 缓动S
+        bytes.extend_from_slice(b"@");
+        bytes.extend_from_slice(&[0xbb, 0xba, 0xb6, 0xaf, 0x54, 0x52, 0x41]); // 缓动TRA
+        bytes.extend_from_slice(b",2\r\nY=0.0\r\nZ=0.0\r\nblend=0\r\n");
+        let file = ExoFile::parse(&bytes).expect("object file parses");
+
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        let transform = &outcome.clips[0].effects[0];
+        assert_eq!(transform.id, "transform");
+        let track = &transform.keyframes.as_ref().expect("keyframes")["x"];
+        // The evaluator samples the entry; the bake writes one point per sample position.
+        let points = track["points"].as_array().expect("baked points");
+        assert!(
+            points.len() > 10,
+            "the curve was baked, not reduced to two points: {} points",
+            points.len()
+        );
+        assert_eq!(track["start"]["value"], Value::from(0.0));
+        // The last baked point is the stored end value at the clip's last frame.
+        let last = points.last().unwrap();
+        assert_eq!(last["frame"], Value::from(30));
+        assert_eq!(last["value"], Value::from(100.0));
+        // 缓动S with param 2 is symmetric around the midpoint: at the half-way frame the
+        // value sits at 50 (within the sampling step).
+        let midpoint = points
+            .iter()
+            .find(|point| point["frame"].as_i64() == Some(15))
+            .expect("a point at the half-way frame");
+        let value = midpoint["value"].as_f64().expect("numeric");
+        assert!(
+            (value - 50.0).abs() < 2.0,
+            "the S-curve passes through the midpoint: {value}"
+        );
+        // The motion is marked as evaluated so the report and the UI can say so.
+        assert_eq!(
+            last["options"]["exoMotionEvaluated"],
+            Value::Bool(true),
+            "options: {last}"
+        );
+        std::fs::remove_dir_all(&package).unwrap();
     }
 
     #[test]

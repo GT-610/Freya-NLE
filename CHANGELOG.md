@@ -17,6 +17,14 @@ All notable changes to Freya NLE are documented in this file.
   selects from the script's 41-entry Tweener table, which is the same curve set
   our evaluator implements in the same order. `16@…` becomes
   `ease_in_out_quint` instead of the previous linear stand-in.
+- Every other script-backed motion a package provides can now be imported as
+  its real curve too: the `.tra` entry named by the motion runs in the
+  sandboxed Lua 5.1 VM, with the change-method interface (`obj.getpoint`,
+  `obj.interpolation`, `obj.rand`, and `require` of the pack's `.lua`
+  modules) the stock scripts use, and the sampled curve bakes into
+  keyframes. The stock power curves, folds, and cycles from the Chinese
+  pack import as what they actually do; a motion whose script is missing or
+  fails keeps the previous labelled approximation.
 
 ## [0.8.3] - 2026-12-07
 

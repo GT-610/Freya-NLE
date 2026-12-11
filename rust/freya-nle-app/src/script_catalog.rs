@@ -36,6 +36,12 @@ pub struct ScriptCatalog {
     first_entries: BTreeMap<String, (usize, usize)>,
     /// Every parsed script file, in read order.
     entries: Vec<ScriptFile>,
+    /// Decoded source text per parsed file, in the same order as `entries`. Motion
+    /// evaluation compiles the entry out of this text; the parsed `ScriptFile` holds its
+    /// parameters but not its code.
+    sources: Vec<String>,
+    /// The AviUtl package's `script` folder, captured at scan time for `require`.
+    script_path: Option<String>,
 }
 
 impl ScriptCatalog {
@@ -50,6 +56,9 @@ impl ScriptCatalog {
         // The stock pack also ships exedit.anm/exedit.obj at the package root; those define
         // the built-in animation effects and custom objects every install has.
         catalog.scan_directory(root);
+        if root.join(SCRIPT_FOLDER).is_dir() {
+            catalog.script_path = root.join(SCRIPT_FOLDER).to_str().map(str::to_owned);
+        }
         catalog
     }
 
@@ -105,6 +114,7 @@ impl ScriptCatalog {
             if file.entries.is_empty() {
                 continue;
             }
+            let source = file.encoding.decode(&bytes);
             let file_index = self.entries.len();
             let mut by_name = BTreeMap::new();
             for (index, entry) in file.entries.iter().enumerate() {
@@ -117,14 +127,17 @@ impl ScriptCatalog {
             self.first_entries.insert(stem.to_owned(), (file_index, 0));
             self.files.insert(stem.to_owned(), by_name);
             self.entries.push(file);
+            self.sources.push(source);
         }
     }
 
-    /// Resolves the script names an object file carries to one entry's parameters.
-    ///
-    /// `name=uf_easing` is a file stem (the entry is the file's only one, or its anonymous
-    /// one); `name=设定@uf_easing` is entry `设定` of file `uf_easing`; a motion label
-    /// `值@条目@脚本` resolves the same way after dropping the value part.
+    /// The decoded source text of the file a script name resolved into, for motion
+    /// evaluation. Returns `None` when the name does not resolve to a registered file.
+    pub fn source_of(&self, script_name: &str) -> Option<&str> {
+        let (file_index, _) = self.locate(script_name)?;
+        self.sources.get(file_index).map(String::as_str)
+    }
+
     /// Resolves the script names an object file carries to one entry's parameters.
     ///
     /// `name=uf_easing` is a file stem (the entry is the file's first, or its anonymous
@@ -133,6 +146,12 @@ impl ScriptCatalog {
     /// name is split from the right: the last `@` segment is the file, the middle one the
     /// entry, and anything before it is value data this method drops.
     pub fn resolve(&self, script_name: &str) -> Option<&freya_nle_core::exo::ScriptEntry> {
+        let (file_index, entry_index) = self.locate(script_name)?;
+        self.entries.get(file_index)?.entries.get(entry_index)
+    }
+
+    /// The `(file, entry)` pair a script name resolves to.
+    fn locate(&self, script_name: &str) -> Option<(usize, usize)> {
         let mut parts = script_name.rsplit('@');
         let stem = parts.next()?.trim();
         let entry_name = parts.next().map(str::trim).unwrap_or_default();
@@ -143,21 +162,26 @@ impl ScriptCatalog {
         // has no `@` lines, otherwise its first, in file order. `name=entry@stem` names
         // the entry; a mismatch means the pack was edited after the object file was
         // written, and the first entry is the closest thing the catalog still has.
-        let (file_index, entry_index) = if entry_name.is_empty() {
-            *self.first_entries.get(stem)?
+        if entry_name.is_empty() {
+            self.first_entries.get(stem).copied()
         } else {
             self.files
                 .get(stem)?
                 .get(entry_name)
                 .copied()
-                .or_else(|| self.first_entries.get(stem).copied())?
-        };
-        self.entries.get(file_index)?.entries.get(entry_index)
+                .or_else(|| self.first_entries.get(stem).copied())
+        }
     }
 
     /// Number of distinct script files registered, for tests and status messages.
     pub fn file_count(&self) -> usize {
         self.files.len()
+    }
+
+    /// The AviUtl `script` folder the catalog scanned, for `require` inside motion
+    /// evaluation. `None` when the package had no `script` folder.
+    pub fn script_path(&self) -> Option<&str> {
+        self.script_path.as_deref()
     }
 
     /// Encoding of one registered file, for round-trip checks in tests.

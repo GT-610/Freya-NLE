@@ -15,10 +15,12 @@
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
 mod encoding;
+mod motion;
 mod script;
 mod track;
 
 pub use encoding::TextEncoding;
+pub use motion::{MOTION_STEPS, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptTrack,
 };
