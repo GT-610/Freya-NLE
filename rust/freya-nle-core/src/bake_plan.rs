@@ -201,6 +201,68 @@ pub struct RenderLayerPlan {
     pub text: Option<TextRenderPlan>,
     pub procedural: Option<ProceduralObjectRenderPlan>,
     pub nested_scene: Option<NestedSceneRenderPlan>,
+    pub script: Option<ScriptRenderPlan>,
+}
+
+/// One ExEdit custom-object script bound to a clip, ready to evaluate for a frame.
+///
+/// The importer keeps the script's body, its parameter values, and the module roots
+/// ExEdit's `package.path` searches on the clip's own effect; the bake copies them here
+/// with the frame's timing so the preview worker can run the script and rasterize its
+/// draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptRenderPlan {
+    /// Display name of the script entry, for error reports.
+    pub script_name: String,
+    /// The Lua body, decoded.
+    pub body: String,
+    /// Trackbar values by Lua name, evaluated at this frame.
+    pub tracks: Vec<(String, f64)>,
+    /// Checkbox values by Lua name.
+    pub checks: Vec<(String, bool)>,
+    /// The `--param` block, verbatim.
+    pub param: Option<String>,
+    /// The script file's directory, for `require`.
+    pub module_dir: Option<String>,
+    /// The package's script root, for `require`.
+    pub module_root: Option<String>,
+    /// The code page of classic modules in this package.
+    pub module_code_page: Option<i64>,
+    pub screen: (i32, i32),
+    pub fps: f64,
+    pub layer: i32,
+    pub object_id: i64,
+    pub frame: i32,
+    pub totalframe: i32,
+}
+
+impl ScriptRenderPlan {
+    /// Runs the script for this frame in the shared sandbox.
+    pub fn evaluate(
+        &self,
+        budget: &crate::exo::ScriptDrawBudget,
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        crate::exo::evaluate_script_draw(
+            &self.body,
+            &crate::exo::ScriptDrawContext {
+                module_dir: self.module_dir.as_deref().map(std::path::Path::new),
+                module_root: self.module_root.as_deref().map(std::path::Path::new),
+                module_encoding: self
+                    .module_code_page
+                    .and_then(crate::exo::TextEncoding::from_legacy_code_page),
+                tracks: &self.tracks,
+                checks: &self.checks,
+                param: self.param.as_deref(),
+                frame: self.frame,
+                totalframe: self.totalframe,
+                fps: self.fps,
+                screen: self.screen,
+                layer: self.layer,
+                object_id: self.object_id,
+            },
+            budget,
+        )
+    }
 }
 
 /// Evaluated playback state for a scene object embedded in another scene.
@@ -1578,6 +1640,18 @@ impl BakePlan {
                     self.fps,
                     &self.scene_timing,
                 );
+                let script = script_render_plan(
+                    &clip.clip_type,
+                    &ScriptPlanInputs {
+                        layer: clip.layer,
+                        clip_id: clip.clip_id,
+                        frame: relative_frame,
+                        duration_frames: clip.duration_frames,
+                        fps: self.fps,
+                        screen: (self.scene_width, self.scene_height),
+                    },
+                    &evaluated_effects,
+                );
                 frame_layers.push(RenderLayerPlan {
                     clip_id: clip.clip_id,
                     clip_type: clip.clip_type.clone(),
@@ -1593,6 +1667,7 @@ impl BakePlan {
                     text,
                     procedural,
                     nested_scene,
+                    script,
                 });
             }
         }
@@ -1980,6 +2055,89 @@ fn counter_text(
         number,
         value_as_string(value("suffix"), "")
     )
+}
+
+/// Timing and scene facts a script plan needs, bundled to keep the extractor's
+/// signature small.
+#[derive(Debug, Clone, Copy)]
+struct ScriptPlanInputs {
+    layer: i32,
+    clip_id: i32,
+    frame: i32,
+    duration_frames: i32,
+    fps: f64,
+    screen: (i32, i32),
+}
+
+/// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
+/// from the clip's own effect at the current frame, so a trackbar the importer animated
+/// through keyframes feeds the script its interpolated value.
+fn script_render_plan(
+    clip_type: &str,
+    inputs: &ScriptPlanInputs,
+    effects: &[EvaluatedEffect],
+) -> Option<ScriptRenderPlan> {
+    if clip_type != "aviutl_script" {
+        return None;
+    }
+    let effect = effects.iter().find(|effect| effect.id == clip_type)?;
+    let value = |name| effect.params.get(name);
+    let tracks = match value("exoTracks") {
+        Some(Value::Object(map)) => map
+            .iter()
+            .filter_map(|(name, value)| {
+                value.as_f64().map(|number| (name.clone(), number))
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let checks = match value("exoChecks") {
+        Some(Value::Object(map)) => map
+            .iter()
+            .filter_map(|(name, value)| {
+                value.as_bool().map(|flag| (name.clone(), flag))
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    let script_name = match value("exoScript") {
+        Some(Value::String(name)) => name.clone(),
+        _ => String::new(),
+    };
+    let body = match value("scriptBody") {
+        Some(Value::String(body)) => body.clone(),
+        // Without a body there is nothing to run; the clip renders nothing, like a
+        // placeholder whose script was never installed.
+        _ => return None,
+    };
+    let mut string_params: BTreeMap<&str, String> = [
+        "exoScriptParameter",
+        "scriptModuleDir",
+        "scriptModuleRoot",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        value(name)
+            .and_then(Value::as_str)
+            .map(|text| (name, text.to_owned()))
+    })
+    .collect();
+    Some(ScriptRenderPlan {
+        script_name,
+        body,
+        tracks,
+        checks,
+        param: string_params.remove("exoScriptParameter"),
+        module_dir: string_params.remove("scriptModuleDir"),
+        module_root: string_params.remove("scriptModuleRoot"),
+        module_code_page: value("scriptModuleCodePage").and_then(Value::as_i64),
+        screen: inputs.screen,
+        fps: inputs.fps,
+        layer: inputs.layer,
+        object_id: i64::from(inputs.clip_id),
+        frame: inputs.frame,
+        totalframe: inputs.duration_frames.max(1),
+    })
 }
 
 fn procedural_object_render_plan(
@@ -3690,6 +3848,60 @@ mod tests {
             panic!("lens flare plan kind");
         };
         assert_eq!((lens_flare.radius, lens_flare.ghosts), (180.0, 4));
+    }
+
+    #[test]
+    fn script_clips_carry_their_body_params_and_frame_timing() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 7,
+                "layer": 3,
+                "startFrame": 0,
+                "durationFrames": 60,
+                "type": "aviutl_script",
+                "effects": [{
+                    "id": "aviutl_script",
+                    "known": true,
+                    "params": {
+                        "scriptBody": "obj.load(\"figure\",\"円\",0xffffff,50)",
+                        "exoScript": "设定@uf_circle",
+                        "exoTracks": {"track0": 8.0, "track1": 2.5},
+                        "exoChecks": {"check0": true},
+                        "exoScriptParameter": "mode=fast",
+                        "scriptModuleDir": "/tmp/scripts",
+                        "scriptModuleRoot": "/tmp",
+                        "scriptModuleCodePage": 932
+                    }
+                }]
+            }]
+        }))
+        .expect("serialize script-object fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid script-object plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 10 });
+        let layer = frame.layers.first().expect("clip is active");
+        let script = layer.script.as_ref().expect("script plan present");
+        assert_eq!(script.body, "obj.load(\"figure\",\"円\",0xffffff,50)");
+        assert_eq!(script.script_name, "设定@uf_circle");
+        assert_eq!(
+            script.tracks,
+            [("track0".to_owned(), 8.0), ("track1".to_owned(), 2.5)]
+        );
+        assert_eq!(script.checks, [("check0".to_owned(), true)]);
+        assert_eq!(script.param.as_deref(), Some("mode=fast"));
+        assert_eq!(script.module_dir.as_deref(), Some("/tmp/scripts"));
+        assert_eq!(script.module_root.as_deref(), Some("/tmp"));
+        assert_eq!(script.module_code_page, Some(932));
+        assert_eq!((script.frame, script.totalframe), (10, 60));
+        assert_eq!((script.screen, script.layer, script.object_id), ((640, 360), 3, 7));
+        // The plan is evaluatable end to end: the body loads a figure, which the
+        // end-of-script draw picks up.
+        let output = script
+            .evaluate(&crate::exo::ScriptDrawBudget::default())
+            .expect("script evaluates");
+        assert_eq!(output.draws.len(), 1);
     }
 
     #[test]

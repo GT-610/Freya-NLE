@@ -1,11 +1,12 @@
 use freya_nle_core::api::{
-    CameraRenderPlan, MediaPlaybackPlan, ProceduralObjectRenderPlan, ShapeRenderPlan,
-    TextRenderPlan,
+    CameraRenderPlan, MediaPlaybackPlan, ProceduralObjectRenderPlan, ScriptRenderPlan,
+    ShapeRenderPlan, TextRenderPlan,
 };
+use freya_nle_core::exo::ScriptDrawBudget;
 use freya_nle_media::{VideoDecoder, VideoFrame, decode_image};
 use freya_nle_render::{
     BlendMode, LayerCrop, LayerTransform, TextRasterizer, VisualEffect,
-    rasterize_procedural_object, rasterize_shape,
+    rasterize_procedural_object, rasterize_script_object, rasterize_shape,
 };
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -38,6 +39,10 @@ pub enum PreviewContent {
     Procedural {
         plan: ProceduralObjectRenderPlan,
         timestamp_seconds: f64,
+    },
+    /// An ExEdit custom-object script: evaluated and rasterized in one step.
+    Script {
+        plan: ScriptRenderPlan,
     },
     NativeCanvas {
         width: u32,
@@ -135,6 +140,10 @@ impl PreviewSource {
                 "procedural".hash(&mut hasher);
                 hash_procedural_plan(plan, &mut hasher);
             }
+            PreviewContent::Script { plan } => {
+                "script".hash(&mut hasher);
+                hash_script_plan(plan, &mut hasher);
+            }
             PreviewContent::NativeCanvas { width, height } => {
                 "native-canvas".hash(&mut hasher);
                 width.hash(&mut hasher);
@@ -160,6 +169,9 @@ impl PreviewSource {
                 ProceduralObjectRenderPlan::RadialLines(_) => "radial lines object".to_owned(),
                 ProceduralObjectRenderPlan::LensFlare(_) => "lens flare object".to_owned(),
             },
+            PreviewContent::Script { plan } => {
+                format!("ExEdit script {}", plan.script_name)
+            }
             PreviewContent::NativeCanvas { .. } => "native package object".to_owned(),
             PreviewContent::Scene { scene } => format!("nested scene {}", scene.instance_key),
         }
@@ -207,6 +219,29 @@ fn hash_color(color: freya_nle_core::api::RgbaColor, hasher: &mut DefaultHasher)
     color.green.hash(hasher);
     color.blue.hash(hasher);
     color.alpha.hash(hasher);
+}
+
+fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
+    plan.script_name.hash(hasher);
+    plan.body.hash(hasher);
+    for (name, value) in &plan.tracks {
+        name.hash(hasher);
+        value.to_bits().hash(hasher);
+    }
+    for (name, value) in &plan.checks {
+        name.hash(hasher);
+        value.hash(hasher);
+    }
+    plan.param.hash(hasher);
+    plan.module_dir.hash(hasher);
+    plan.module_root.hash(hasher);
+    plan.module_code_page.hash(hasher);
+    plan.screen.hash(hasher);
+    plan.fps.to_bits().hash(hasher);
+    plan.layer.hash(hasher);
+    plan.object_id.hash(hasher);
+    plan.frame.hash(hasher);
+    plan.totalframe.hash(hasher);
 }
 
 fn hash_procedural_plan(plan: &ProceduralObjectRenderPlan, hasher: &mut DefaultHasher) {
@@ -796,6 +831,20 @@ fn decode_source(
             rasterize_procedural_object(plan, *timestamp_seconds)
                 .map_err(|error| error.to_string())?,
         )),
+        PreviewContent::Script { plan } => {
+            // Each script layer gets its own allowance: a runaway script fails alone
+            // instead of silencing every other script object in the scene.
+            let output = plan
+                .evaluate(&ScriptDrawBudget::default())
+                .map_err(|error| error.to_string())?;
+            let screen = (
+                plan.screen.0.clamp(1, 8192) as u32,
+                plan.screen.1.clamp(1, 8192) as u32,
+            );
+            let frame = rasterize_script_object(&output, screen, text, 0.0)
+                .map_err(|error| error.to_string())?;
+            Ok(Arc::new(frame))
+        }
         PreviewContent::NativeCanvas { width, height } => {
             let key = (*width, *height);
             if let Some(frame) = native_canvases.get(&key) {
@@ -851,6 +900,154 @@ mod tests {
             opaque_background: false,
             layers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_script_layer_decodes_to_its_draws_and_reports_its_script_by_name() {
+        let scene = PreviewScene {
+            instance_key: 1,
+            width: 100,
+            height: 100,
+            camera: None,
+            opaque_background: false,
+            layers: vec![PreviewSource {
+                clip_id: 3,
+                content: PreviewContent::Script {
+                    plan: ScriptRenderPlan {
+                        script_name: "uf_test".to_owned(),
+                        body: "obj.load(\"figure\",\"円\",0xff0000,30)\nobj.ox = 10.0"
+                            .to_owned(),
+                        tracks: Vec::new(),
+                        checks: Vec::new(),
+                        param: None,
+                        module_dir: None,
+                        module_root: None,
+                        module_code_page: None,
+                        screen: (100, 100),
+                        fps: 30.0,
+                        layer: 1,
+                        object_id: 3,
+                        frame: 0,
+                        totalframe: 30,
+                    },
+                },
+                timeline_layer: 1,
+                transform: LayerTransform::default(),
+                blend_mode: BlendMode::default(),
+                crop: LayerCrop::default(),
+                mask: None,
+                effects: Vec::new(),
+            }],
+        };
+        let mut videos = HashMap::new();
+        let mut images = ImageCache::default();
+        let mut native_canvases = HashMap::new();
+        let text = TextRasterizer::new();
+        let mut errors = Vec::new();
+        let decoded = decode_scene(
+            scene,
+            &mut videos,
+            &mut images,
+            &mut native_canvases,
+            &text,
+            &mut errors,
+        );
+        assert!(errors.is_empty());
+        let layer = decoded.layers.first().expect("the script layer decoded");
+        let DecodedContent::Frame(frame) = &layer.content else {
+            panic!("script layer produced pixels");
+        };
+        assert_eq!((frame.width, frame.height), (100, 100));
+        // The centre is red: the figure sits at the centre offset by the script's ox.
+        let offset = (50 * 100 + 60) * 4;
+        assert_eq!((frame.rgba[offset], frame.rgba[offset + 3]), (255, 255));
+        // The label names the script, which is what a decode error will quote.
+        let label = {
+            let source = PreviewSource {
+                clip_id: 3,
+                content: PreviewContent::Script {
+                    plan: ScriptRenderPlan {
+                        script_name: "uf_test".to_owned(),
+                        body: String::new(),
+                        tracks: Vec::new(),
+                        checks: Vec::new(),
+                        param: None,
+                        module_dir: None,
+                        module_root: None,
+                        module_code_page: None,
+                        screen: (100, 100),
+                        fps: 30.0,
+                        layer: 1,
+                        object_id: 3,
+                        frame: 0,
+                        totalframe: 30,
+                    },
+                },
+                timeline_layer: 1,
+                transform: LayerTransform::default(),
+                blend_mode: BlendMode::default(),
+                crop: LayerCrop::default(),
+                mask: None,
+                effects: Vec::new(),
+            };
+            source.label()
+        };
+        assert_eq!(label, "ExEdit script uf_test");
+    }
+
+    #[test]
+    fn a_failing_script_reports_the_clip_and_keeps_the_frame_empty() {
+        let scene = PreviewScene {
+            instance_key: 1,
+            width: 64,
+            height: 64,
+            camera: None,
+            opaque_background: false,
+            layers: vec![PreviewSource {
+                clip_id: 4,
+                content: PreviewContent::Script {
+                    plan: ScriptRenderPlan {
+                        script_name: "uf_missing".to_owned(),
+                        body: "obj.getvalue(\"X\")".to_owned(),
+                        tracks: Vec::new(),
+                        checks: Vec::new(),
+                        param: None,
+                        module_dir: None,
+                        module_root: None,
+                        module_code_page: None,
+                        screen: (64, 64),
+                        fps: 30.0,
+                        layer: 1,
+                        object_id: 4,
+                        frame: 0,
+                        totalframe: 30,
+                    },
+                },
+                timeline_layer: 1,
+                transform: LayerTransform::default(),
+                blend_mode: BlendMode::default(),
+                crop: LayerCrop::default(),
+                mask: None,
+                effects: Vec::new(),
+            }],
+        };
+        let mut videos = HashMap::new();
+        let mut images = ImageCache::default();
+        let mut native_canvases = HashMap::new();
+        let text = TextRasterizer::new();
+        let mut errors = Vec::new();
+        let decoded = decode_scene(
+            scene,
+            &mut videos,
+            &mut images,
+            &mut native_canvases,
+            &text,
+            &mut errors,
+        );
+        assert!(decoded.layers.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("clip #4"), "{:?}", errors[0]);
+        assert!(errors[0].contains("uf_missing"), "{:?}", errors[0]);
     }
 
     #[test]

@@ -156,7 +156,7 @@ impl ScriptDrawContext<'_> {
 
 /// Transform state a script reads and writes, mirroring the `obj` fields of the same
 /// names. `obj.draw` snapshots it; the output reports the final state.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScriptTransform {
     pub ox: f64,
     pub oy: f64,
@@ -173,6 +173,26 @@ pub struct ScriptTransform {
     pub aspect: f64,
     /// 0.0..=1.0.
     pub alpha: f64,
+}
+
+impl Default for ScriptTransform {
+    /// ExEdit's documented defaults: unscaled and fully opaque, everything else zero.
+    fn default() -> Self {
+        Self {
+            ox: 0.0,
+            oy: 0.0,
+            oz: 0.0,
+            cx: 0.0,
+            cy: 0.0,
+            cz: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            rz: 0.0,
+            zoom: 1.0,
+            aspect: 0.0,
+            alpha: 1.0,
+        }
+    }
 }
 
 impl ScriptTransform {
