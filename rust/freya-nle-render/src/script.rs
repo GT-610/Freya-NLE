@@ -15,7 +15,7 @@
 
 use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
-    ScriptBlend, ScriptDraw, ScriptDrawOutput, ScriptDrawTarget, ScriptResource,
+    ScriptBlend, ScriptDraw, ScriptDrawOutput, ScriptDrawTarget, ScriptQuad, ScriptResource,
 };
 use freya_nle_media::VideoFrame;
 use std::error::Error;
@@ -95,6 +95,10 @@ pub fn rasterize_script_object(
     for draw in &output.draws {
         if draw.target != ScriptDrawTarget::Frame {
             // Virtual-buffer draws are recorded but have no buffer to land in yet.
+            continue;
+        }
+        if draw.quad.is_some() {
+            draw_quad(&mut canvas, draw, center, text, timestamp_seconds)?;
             continue;
         }
         match &draw.resource {
@@ -345,6 +349,44 @@ fn draw_text(
     text: &TextRasterizer,
     timestamp_seconds: f64,
 ) -> Result<(), ScriptRasterError> {
+    let frame = text_frame(draw, text, timestamp_seconds)?;
+    let source = text_pixmap(&frame);
+    stamp_pixmap(canvas, draw, center, &source, None);
+    Ok(())
+}
+
+/// A drawpoly: the current resource, rasterized once, mapped onto the quad through the
+/// affine its three corners define. A parallelogram is exact; a general quad takes the
+/// affine approximation and edge pixels pad the difference.
+fn draw_quad(
+    canvas: &mut Pixmap,
+    draw: &ScriptDraw,
+    center: Point,
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+) -> Result<(), ScriptRasterError> {
+    let quad = draw.quad.expect("draw_quad requires a quad");
+    let source = match &draw.resource {
+        Some(ScriptResource::Figure { .. }) => figure_pixmap(draw),
+        Some(ScriptResource::Text { .. }) => {
+            let frame = text_frame(draw, text, timestamp_seconds)?;
+            text_pixmap(&frame)
+        }
+        // A quad with no resource draws nothing, exactly as ExEdit shows for a
+        // drawpoly with no image loaded.
+        None => return Ok(()),
+    };
+    stamp_pixmap(canvas, draw, center, &source, Some(quad));
+    Ok(())
+}
+
+/// Rasterizes one text draw to its frame, shared by the whole-resource stamp and the
+/// quad mapping.
+fn text_frame(
+    draw: &ScriptDraw,
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+) -> Result<VideoFrame, ScriptRasterError> {
     let Some(ScriptResource::Text {
         text: content,
         speed,
@@ -352,13 +394,11 @@ fn draw_text(
         align,
     }) = &draw.resource
     else {
-        return Ok(());
+        return Err(ScriptRasterError::TextRaster("no text resource".to_owned()));
     };
     if *align >= 9 {
         return Err(ScriptRasterError::UnsupportedText);
     }
-    // speed/time select how much of the string is shown: characters per second
-    // times the elapsed time, the whole string when speed is unset.
     let content = if *speed > 0.0 {
         let characters = (*speed * time.max(0.0)).floor().max(0.0) as usize;
         content.chars().take(characters).collect::<String>()
@@ -366,46 +406,165 @@ fn draw_text(
         content.clone()
     };
     let plan = text_plan(draw, &content);
-    let frame = text
-        .rasterize(&plan, timestamp_seconds)
-        .map_err(|error| ScriptRasterError::TextRaster(error.to_string()))?;
-    let (text_width, text_height) = (frame.width, frame.height);
-    if text_width == 0 || text_height == 0 {
-        return Ok(());
-    }
-    let Some(source) = Pixmap::from_vec(premultiplied_rgba(&frame.rgba), tiny_skia::IntSize::from_wh(text_width, text_height).expect("frame dimensions are positive")) else {
-        return Err(ScriptRasterError::AllocationFailed);
+    text.rasterize(&plan, timestamp_seconds)
+        .map_err(|error| ScriptRasterError::TextRaster(error.to_string()))
+}
+
+/// Converts a rasterized frame into a premultiplied source pixmap.
+fn text_pixmap(frame: &VideoFrame) -> Pixmap {
+    Pixmap::from_vec(
+        premultiplied_rgba(&frame.rgba),
+        tiny_skia::IntSize::from_wh(frame.width, frame.height)
+            .expect("frame dimensions are positive"),
+    )
+    .expect("frame dimensions are positive")
+}
+
+/// A figure resource rasterized whole, the texture a quad maps.
+fn figure_pixmap(draw: &ScriptDraw) -> Pixmap {
+    let Some(ScriptResource::Figure {
+        name,
+        color,
+        size,
+        line: _,
+        round,
+        aspect,
+    }) = &draw.resource
+    else {
+        return Pixmap::new(1, 1).expect("positive dimensions");
     };
-    // The pattern places the rasterized text in local coordinates centred on the
-    // origin; the draw transform then positions, rotates, and scales it.
+    let Some(kind) = figure_kind(name) else {
+        return Pixmap::new(1, 1).expect("positive dimensions");
+    };
+    let aspect = aspect.clamp(-1.0, 1.0);
+    let radius = (*size).max(0.0);
+    let scale_x = (1.0 - aspect.max(0.0)) as f32;
+    let scale_y = (1.0 + aspect.min(0.0)) as f32;
+    let width = (radius * 2.0 * scale_x as f64).round().max(1.0) as u32;
+    let height = (radius * 2.0 * scale_y as f64).round().max(1.0) as u32;
+    let mut pixmap = Pixmap::new(width, height).unwrap_or_else(|| {
+        Pixmap::new(1, 1).expect("positive dimensions")
+    });
+    let vertices = figure_vertices(kind, radius as f32, *round);
+    let mut builder = PathBuilder::new();
+    let center = Point::from_xy(width as f32 / 2.0, height as f32 / 2.0);
+    let mut first = true;
+    for vertex in &vertices {
+        let point = Point::from_xy(
+            center.x + vertex.x * scale_x,
+            center.y + vertex.y * scale_y,
+        );
+        if first {
+            builder.move_to(point.x, point.y);
+            first = false;
+        } else {
+            builder.line_to(point.x, point.y);
+        }
+    }
+    builder.close();
+    if let Some(path) = builder.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color(figure_color(*color, 1.0));
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    pixmap
+}
+
+/// Places a source pixmap either whole under the draw transform (no quad) or mapped
+/// onto the quad through the affine its corners define.
+fn stamp_pixmap(
+    canvas: &mut Pixmap,
+    draw: &ScriptDraw,
+    center: Point,
+    source: &Pixmap,
+    quad: Option<ScriptQuad>,
+) {
+    let (source_width, source_height) = (source.width() as f32, source.height() as f32);
+    if source_width <= 0.0 || source_height <= 0.0 {
+        return;
+    }
+    let (pattern_transform, coverage) = match quad {
+        None => (
+            Transform::from_translate(-source_width / 2.0, -source_height / 2.0),
+            None,
+        ),
+        Some(quad) => {
+            let points: [Point; 4] = quad.points.each_ref().map(|point| {
+                Point::from_xy(point[0] as f32, point[1] as f32)
+            });
+            // The texture rectangle the corners select: the whole resource, or the
+            // sub-rectangle the uv coordinates name.
+            let (s0, s1, s3) = match quad.uv {
+                Some(uv) => (
+                    Point::from_xy(uv[0] as f32, uv[1] as f32),
+                    Point::from_xy(uv[2] as f32, uv[3] as f32),
+                    Point::from_xy(uv[6] as f32, uv[7] as f32),
+                ),
+                None => (
+                    Point::from_xy(0.0, 0.0),
+                    Point::from_xy(source_width, 0.0),
+                    Point::from_xy(0.0, source_height),
+                ),
+            };
+            let du = s1 - s0;
+            let dv = s3 - s0;
+            let determinant = du.x * dv.y - dv.x * du.y;
+            if determinant.abs() < f32::EPSILON {
+                return;
+            }
+            // Solving M·du = p1-p0 and M·dv = p3-p0 for the 2x2 M.
+            let b1 = points[1] - points[0];
+            let b3 = points[3] - points[0];
+            let a = (b1.x * dv.y - b3.x * du.y) / determinant;
+            let c = (b3.x * du.x - b1.x * dv.x) / determinant;
+            let b = (b1.y * dv.y - b3.y * du.y) / determinant;
+            let d = (b3.y * du.x - b1.y * dv.x) / determinant;
+            let e = points[0].x - a * s0.x - c * s0.y;
+            let f = points[0].y - b * s0.x - d * s0.y;
+            let mut builder = PathBuilder::new();
+            builder.move_to(points[0].x, points[0].y);
+            for point in &points[1..] {
+                builder.line_to(point.x, point.y);
+            }
+            builder.close();
+            (
+                Transform::from_row(a, b, c, d, e, f),
+                builder.finish(),
+            )
+        }
+    };
     let pattern = Pattern::new(
         source.as_ref(),
         SpreadMode::Pad,
         FilterQuality::Bilinear,
         draw.transform.alpha.clamp(0.0, 1.0) as f32,
-        Transform::from_translate(
-            -(text_width as f32) / 2.0,
-            -(text_height as f32) / 2.0,
-        ),
+        pattern_transform,
     );
-    let mut paint = Paint {
+    let paint = Paint {
         shader: pattern,
         blend_mode: blend_mode(draw.blend),
         anti_alias: true,
         ..Paint::default()
     };
-    paint.blend_mode = blend_mode(draw.blend);
-    let Some(rect) = Rect::from_xywh(
-        -(text_width as f32) / 2.0,
-        -(text_height as f32) / 2.0,
-        text_width as f32,
-        text_height as f32,
-    ) else {
-        return Ok(());
-    };
     let transform = draw_transform(draw, center);
-    canvas.fill_rect(rect, &paint, transform, None);
-    Ok(())
+    match coverage {
+        None => {
+            if let Some(rect) = Rect::from_xywh(
+                -source_width / 2.0,
+                -source_height / 2.0,
+                source_width,
+                source_height,
+            ) {
+                canvas.fill_rect(rect, &paint, transform, None);
+            }
+        }
+        Some(path) => {
+            canvas.fill_path(&path, &paint, FillRule::Winding, transform, None);
+        }
+    }
 }
 
 /// The shared text rasterizer's plan for one script text draw. The font fields map
@@ -516,13 +675,14 @@ fn straight_alpha_rgba(premultiplied: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freya_nle_core::exo::{ScriptDraw, ScriptFont, ScriptResource, ScriptTransform};
+    use freya_nle_core::exo::{ScriptDraw, ScriptFont, ScriptQuad, ScriptResource, ScriptTransform};
 
     fn draw(resource: Option<ScriptResource>, transform: ScriptTransform) -> ScriptDraw {
         ScriptDraw {
             transform,
             font: ScriptFont::default(),
             resource,
+            quad: None,
             blend: ScriptBlend::Normal,
             target: ScriptDrawTarget::Frame,
         }
@@ -663,6 +823,109 @@ mod tests {
         // Horizontal squeeze: 40 px right of centre is outside, 40 px below is inside.
         assert_eq!(pixel(&frame, 100 + 40, 100)[3], 0);
         assert!(pixel(&frame, 100, 100 + 40)[3] > 0);
+    }
+
+    #[test]
+    fn drawpoly_maps_the_whole_resource_onto_the_quad() {
+        let mut quad_draw = draw(
+            Some(figure("円", 50.0, Some(0xff0000))),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        quad_draw.quad = Some(ScriptQuad {
+            points: [
+                [-40.0, -40.0, 0.0],
+                [40.0, -40.0, 0.0],
+                [40.0, 40.0, 0.0],
+                [-40.0, 40.0, 0.0],
+            ],
+            uv: None,
+        });
+        let output = output(vec![quad_draw]);
+        let frame =
+            rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
+        // The 80x80 quad centred on screen: ink inside, none past its edge.
+        assert!(pixel(&frame, 100, 100)[3] > 0);
+        assert!(pixel(&frame, 100 + 30, 100)[3] > 0);
+        assert_eq!(pixel(&frame, 100 + 45, 100)[3], 0);
+        assert_eq!(pixel(&frame, 100, 100 - 45)[3], 0);
+    }
+
+    #[test]
+    fn drawpoly_uv_selects_the_sub_rectangle() {
+        let mut quad_draw = draw(
+            Some(figure("四角形", 50.0, Some(0x00ff00))),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        // The resource is 100x100; the uv rect keeps only its left half (u 0..50).
+        quad_draw.quad = Some(ScriptQuad {
+            points: [
+                [-40.0, -40.0, 0.0],
+                [40.0, -40.0, 0.0],
+                [40.0, 40.0, 0.0],
+                [-40.0, 40.0, 0.0],
+            ],
+            uv: Some([0.0, 0.0, 50.0, 0.0, 50.0, 100.0, 0.0, 100.0]),
+        });
+        let output = output(vec![quad_draw]);
+        let frame =
+            rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
+        // Half of a full square maps onto the whole quad: every interior point is
+        // covered, because the sub-rect stretches.
+        assert!(pixel(&frame, 100, 100)[3] > 0);
+        assert!(pixel(&frame, 100 + 30, 100 + 30)[3] > 0);
+        assert_eq!(pixel(&frame, 100 + 45, 100 + 45)[3], 0);
+    }
+
+    #[test]
+    fn drawpoly_follows_the_draw_transform() {
+        let mut quad_draw = draw(
+            Some(figure("四角形", 50.0, Some(0xffffff))),
+            ScriptTransform {
+                ox: 30.0,
+                zoom: 0.5,
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        quad_draw.quad = Some(ScriptQuad {
+            points: [
+                [-50.0, -50.0, 0.0],
+                [50.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [-50.0, 50.0, 0.0],
+            ],
+            uv: None,
+        });
+        let output = output(vec![quad_draw]);
+        let frame =
+            rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
+        // Half scale around the position 30 px right of centre: ink at +30, none at +80.
+        assert!(pixel(&frame, 130, 100)[3] > 0);
+        assert_eq!(pixel(&frame, 180, 100)[3], 0);
+    }
+
+    #[test]
+    fn a_quad_without_a_resource_draws_nothing() {
+        let mut quad_draw = draw(None, ScriptTransform::default());
+        quad_draw.quad = Some(ScriptQuad {
+            points: [
+                [-50.0, -50.0, 0.0],
+                [50.0, -50.0, 0.0],
+                [50.0, 50.0, 0.0],
+                [-50.0, 50.0, 0.0],
+            ],
+            uv: None,
+        });
+        let output = output(vec![quad_draw]);
+        let frame =
+            rasterize_script_object(&output, (100, 100), &text_rasterizer(), 0.0).unwrap();
+        assert_eq!(pixel(&frame, 50, 50)[3], 0);
     }
 
     #[test]

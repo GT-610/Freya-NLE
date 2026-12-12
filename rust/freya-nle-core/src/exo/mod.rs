@@ -21,7 +21,7 @@ mod track;
 pub use draw::{
     ScriptBlend, ScriptDraw, ScriptDrawBudget, ScriptDrawContext, ScriptDrawError,
     ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall, ScriptEffectValue, ScriptFont,
-    ScriptResource, ScriptTransform, evaluate_script_draw,
+    ScriptQuad, ScriptResource, ScriptTransform, evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};

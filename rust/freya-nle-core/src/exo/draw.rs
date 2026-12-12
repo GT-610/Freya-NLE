@@ -315,8 +315,26 @@ pub struct ScriptDraw {
     pub transform: ScriptTransform,
     pub font: ScriptFont,
     pub resource: Option<ScriptResource>,
+    /// The quad `obj.drawpoly` mapped the resource onto; `obj.draw` leaves it None and
+    /// the resource draws whole under the transform.
+    pub quad: Option<ScriptQuad>,
     pub blend: ScriptBlend,
     pub target: ScriptDrawTarget,
+}
+
+/// One `obj.drawpoly` call: a quad in object coordinates with optional texture
+/// coordinates into the current resource.
+///
+/// The z coordinates are recorded but a 2D raster maps the quad by its x and y; the
+/// corners are clockwise from vertex 0, the winding ExEdit documents as the front
+/// face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptQuad {
+    /// x, y, z for each of the four corners.
+    pub points: [[f64; 3]; 4],
+    /// u0, v0, u1, v1, u2, v2, u3, v3 in resource pixels; None maps the whole
+    /// resource.
+    pub uv: Option<[f64; 8]>,
 }
 
 /// One `obj.effect` call, recorded for the caller to map onto its filter stack.
@@ -488,6 +506,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let effect = vm.native_with(effect, Box::new([state_arg]));
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
+    let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let rand = vm.native_with(rand, Box::new([state_arg, Value::Int(context.object_id)]));
 
     // Collect every non-constant entry before the builder borrows the VM.
@@ -509,7 +528,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     // evaluation when called, so a script that needs it falls back instead of
     // silently drawing with invented values.
     let stubs = [
-        "drawpoly", "copybuffer", "setanchor", "getvalue", "getoption", "getpixel",
+        "copybuffer", "setanchor", "getvalue", "getoption", "getpixel",
         "putpixel", "getpixeldata", "putpixeldata", "copypixel", "pixeloption", "getaudio",
         "getinfo", "mes", "getfont", "multiobject", "setregion", "setcolor",
     ]
@@ -553,6 +572,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("effect", effect)
         .with("setoption", setoption)
         .with("setfont", setfont)
+        .with("drawpoly", drawpoly)
         .with("rand", rand);
     if let Some(param) = param {
         builder = builder.with("param", param);
@@ -590,6 +610,7 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
                 transform: ScriptTransform::read(vm, record),
                 font,
                 resource,
+                quad: read_quad(vm, record),
                 blend,
                 target,
             });
@@ -611,6 +632,7 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
                 transform: ScriptTransform::read(vm, obj),
                 font,
                 resource: Some(resource),
+                quad: None,
                 blend: read_blend(vm, state),
                 target: read_target(vm, state),
             });
@@ -770,10 +792,115 @@ fn draw(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         .with("drawtarget", drawtarget)
         .with("resource", resource)
         .with("font", font)
+        .with("poly", Value::Nil)
         .build();
     let index = draws.len() + 1;
     table_set(vm, draws, Value::Int(index), Value::Table(record))?;
     Ok(vm.nat_return(function, &[]))
+}
+
+/// `obj.drawpoly(x0,y0,z0, …, x3,y3,z3[, u0,v0, …, u3,v3, alpha])`: maps the current
+/// resource onto a quadrilateral in object coordinates. The table forms record vertex
+/// lists the rasterizer does not carry yet and fail the evaluation instead of
+/// approximating them.
+fn drawpoly(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let draws = match field(vm, state, "draws") {
+        Value::Table(draws) => draws,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    if draws.len() >= MAX_DRAWS {
+        return Err(host_error(vm, "script draw limit exceeded"));
+    }
+    if matches!(vm.nat_arg(function, arguments, 0), Value::Table(_)) {
+        return Err(unsupported_error(vm, "obj.drawpoly(table) vertex lists"));
+    }
+    let mut points = [[0.0; 3]; 4];
+    for (index, slot) in points.iter_mut().flatten().enumerate() {
+        let argument = u32::try_from(index).expect("bounded by 12");
+        *slot = number_arg(vm, function, arguments, argument).unwrap_or(0.0);
+    }
+    // Twelve corners, then optionally eight texture coordinates, then an alpha.
+    let (uv, alpha) = match arguments {
+        0..=12 => (None, None),
+        13 => (None, number_arg(vm, function, arguments, 12)),
+        14..=19 => {
+            return Err(unsupported_error(
+                vm,
+                "obj.drawpoly with partial coordinates",
+            ))
+        }
+        20 => (Some(read_uv(vm, function, arguments, 12)), None),
+        _ => (
+            Some(read_uv(vm, function, arguments, 12)),
+            number_arg(vm, function, arguments, 20),
+        ),
+    };
+    let obj = obj_table(vm, state)?;
+    let ox = field(vm, obj, "ox");
+    let oy = field(vm, obj, "oy");
+    let oz = field(vm, obj, "oz");
+    let zoom = field(vm, obj, "zoom");
+    let obj_alpha = field(vm, obj, "alpha");
+    let rx = field(vm, obj, "rx");
+    let ry = field(vm, obj, "ry");
+    let rz = field(vm, obj, "rz");
+    let cx = field(vm, obj, "cx");
+    let cy = field(vm, obj, "cy");
+    let cz = field(vm, obj, "cz");
+    let aspect = field(vm, obj, "aspect");
+    let blend = field(vm, state, "blend");
+    let drawtarget = field(vm, state, "drawtarget");
+    let resource = field(vm, state, "resource");
+    let font = field(vm, state, "font");
+    let record = vm
+        .new_table()
+        .with("ox", ox)
+        .with("oy", oy)
+        .with("oz", oz)
+        .with("zoom", zoom)
+        .with("alpha", alpha.map_or(obj_alpha, Value::Float))
+        .with("rx", rx)
+        .with("ry", ry)
+        .with("rz", rz)
+        .with("cx", cx)
+        .with("cy", cy)
+        .with("cz", cz)
+        .with("aspect", aspect)
+        .with("blend", blend)
+        .with("drawtarget", drawtarget)
+        .with("resource", resource)
+        .with("font", font)
+        .build();
+    let poly = vm.new_table().build();
+    for (corner, point) in points.iter().enumerate() {
+        for (coordinate, value) in point.iter().enumerate() {
+            let index = i64::try_from(corner * 3 + coordinate).expect("bounded by 12");
+            table_set(vm, poly, Value::Int(index + 1), Value::Float(*value))?;
+        }
+    }
+    set_table_field(vm, poly, "count", Value::Int(12))?;
+    if let Some(uv) = uv {
+        for (coordinate, value) in uv.iter().enumerate() {
+            let index = i64::try_from(coordinate).expect("bounded by 8") + 12;
+            table_set(vm, poly, Value::Int(index + 1), Value::Float(*value))?;
+        }
+        set_table_field(vm, poly, "uv", Value::Int(8))?;
+    }
+    set_table_field(vm, record, "poly", Value::Table(poly))?;
+    let index = draws.len() + 1;
+    table_set(vm, draws, Value::Int(index), Value::Table(record))?;
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// Reads eight texture coordinates starting at `base`.
+fn read_uv(vm: &mut Vm, function: u32, arguments: u32, base: u32) -> [f64; 8] {
+    let mut uv = [0.0; 8];
+    for (index, slot) in uv.iter_mut().enumerate() {
+        let argument = base + u32::try_from(index).expect("bounded by 8");
+        *slot = number_arg(vm, function, arguments, argument).unwrap_or(0.0);
+    }
+    uv
 }
 
 /// `obj.effect([name, param, value, …])`.
@@ -1117,6 +1244,40 @@ fn read_resource(vm: &mut Vm, resource: Gc<Table>) -> Option<ScriptResource> {
     }
 }
 
+/// Reads one draw's `poly` record into a quad. The runtime writes twelve corner
+/// coordinates and, when the call carried them, eight texture coordinates.
+fn read_quad(vm: &mut Vm, record: Gc<Table>) -> Option<ScriptQuad> {
+    let Value::Table(poly) = field(vm, record, "poly") else {
+        return None;
+    };
+    let count = match field(vm, poly, "count") {
+        Value::Int(count) if count == 12 => count,
+        _ => return None,
+    };
+    let _ = count;
+    let mut points = [[0.0; 3]; 4];
+    for (index, slot) in points.iter_mut().flatten().enumerate() {
+        let key = i64::try_from(index).expect("bounded by 12") + 1;
+        if let Value::Float(value) = poly.get_int(key) {
+            *slot = value;
+        }
+    }
+    let uv = match field(vm, poly, "uv") {
+        Value::Int(8) => {
+            let mut uv = [0.0; 8];
+            for (index, slot) in uv.iter_mut().enumerate() {
+                let key = i64::try_from(index).expect("bounded by 8") + 13;
+                if let Value::Float(value) = poly.get_int(key) {
+                    *slot = value;
+                }
+            }
+            Some(uv)
+        }
+        _ => None,
+    };
+    Some(ScriptQuad { points, uv })
+}
+
 fn effect_value(value: Value) -> ScriptEffectValue {
     match value {
         Value::Int(value) => ScriptEffectValue::Number(value as f64),
@@ -1198,6 +1359,10 @@ fn unsupported_error(vm: &mut Vm, api: &str) -> LuaError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw_points_x(quad: &super::ScriptQuad) -> [f64; 4] {
+        quad.points.each_ref().map(|point| point[0])
+    }
 
     fn context() -> ScriptDrawContext<'static> {
         ScriptDrawContext {
@@ -1519,10 +1684,61 @@ mod tests {
     }
 
     #[test]
+    fn drawpoly_records_the_quad_and_the_texture_coordinates() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","円",0xffffff,50)
+            obj.rz = 45.0
+            obj.drawpoly(-50,-50,0, 50,-50,0, 50,50,0, -50,50,0, 0,0, 50,0, 50,50, 0,50, 0.5)
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 1);
+        let draw = &output.draws[0];
+        assert_eq!(draw.transform.rz, 45.0);
+        let quad = draw.quad.expect("quad recorded");
+        assert_eq!(quad.points[0], [-50.0, -50.0, 0.0]);
+        assert_eq!(quad.points[3], [-50.0, 50.0, 0.0]);
+        assert_eq!(
+            quad.uv,
+            Some([0.0, 0.0, 50.0, 0.0, 50.0, 50.0, 0.0, 50.0])
+        );
+        // The explicit alpha replaced obj.alpha for this draw.
+        assert_eq!(draw.transform.alpha, 0.5);
+    }
+
+    #[test]
+    fn drawpoly_without_coordinates_maps_the_whole_resource() {
+        let output = evaluate(
+            r#"
+            obj.load("text","MM")
+            obj.drawpoly(-40,-10,0, 40,-10,0, 40,10,0, -40,10,0)
+            "#,
+        )
+        .unwrap();
+        let quad = output.draws[0].quad.expect("quad recorded");
+        assert!(quad.uv.is_none());
+        assert_eq!(draw_points_x(&quad), [-40.0, 40.0, 40.0, -40.0]);
+    }
+
+    #[test]
+    fn drawpoly_table_forms_and_partial_coordinates_fail_instead_of_approximating() {
+        for body in [
+            "obj.drawpoly({0,0,0, 1,0,0, 1,1,0, 0,1,0})",
+            "obj.drawpoly(0,0,0, 1,0,0, 1,1,0, 0,1,0, 0,0)",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
         for body in [
             "obj.getvalue(\"X\")",
-            "obj.drawpoly(0,0,0, 1,0,0, 1,1,0, 0,1,0)",
             "obj.copybuffer(\"obj\")",
             "obj.getpixel(0, 0)",
             "obj.load(\"image\",\"test.png\")",
