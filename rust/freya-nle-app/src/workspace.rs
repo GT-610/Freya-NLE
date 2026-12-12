@@ -4188,6 +4188,11 @@ impl WorkspaceModel {
         true
     }
 
+    /// The report produced by the most recent object-file import, until the UI reads it.
+    pub fn take_import_report(&mut self) -> Option<crate::exo_import::ImportReport> {
+        self.last_import_report.take()
+    }
+
     /// Imports an AviUtl ExEdit object file into the selected scene as one undoable edit.
     ///
     /// The whole file is one transaction, matching AviUtl's own "import object file" command:
@@ -4196,16 +4201,28 @@ impl WorkspaceModel {
     /// Returns where the import ends: the frame after the last imported object and the lowest
     /// layer among the imported objects, so a drop can advance its target the way media drops
     /// do.
-    /// The report produced by the most recent object-file import, until the UI reads it.
-    pub fn take_import_report(&mut self) -> Option<crate::exo_import::ImportReport> {
-        self.last_import_report.take()
-    }
-
     pub fn import_exo_object_file(
         &mut self,
         file: &freya_nle_core::exo::ExoFile,
         placement: crate::exo_import::ImportPlacement,
         catalog: &EffectCatalog,
+    ) -> Option<(i32, i32)> {
+        self.import_exo_object_file_with_scripts(file, placement, catalog, None)
+    }
+
+    /// Imports an object file, resolving script-backed placeholders against an AviUtl
+    /// package's script catalog.
+    ///
+    /// The catalog is built by the caller from the package path in the settings
+    /// (`aviutlPackageRoot`); `None` imports without script metadata, which keeps every
+    /// promise the plain import makes — placeholders keep their raw values, and the report
+    /// names the script each needs.
+    pub fn import_exo_object_file_with_scripts(
+        &mut self,
+        file: &freya_nle_core::exo::ExoFile,
+        placement: crate::exo_import::ImportPlacement,
+        catalog: &EffectCatalog,
+        scripts: Option<&crate::script_catalog::ScriptCatalog>,
     ) -> Option<(i32, i32)> {
         self.last_import_report = None;
         let Some(scene) = self.selected_scene_document().cloned() else {
@@ -4227,11 +4244,12 @@ impl WorkspaceModel {
                 return None;
             }
         };
-        let outcome = crate::exo_import::plan_import(
+        let outcome = crate::exo_import::plan_import_with_scripts(
             file,
             &scene,
             &self.project.document,
             catalog,
+            scripts,
             ids[0],
             placement,
         );
@@ -4343,6 +4361,18 @@ impl WorkspaceModel {
         catalog: &EffectCatalog,
         maximum_layers: i32,
     ) -> Option<(i32, i32)> {
+        self.append_exo_object_file_with_scripts(file, catalog, maximum_layers, None)
+    }
+
+    /// Appends an object file, resolving script-backed placeholders against an AviUtl
+    /// package's script catalog.
+    pub fn append_exo_object_file_with_scripts(
+        &mut self,
+        file: &freya_nle_core::exo::ExoFile,
+        catalog: &EffectCatalog,
+        maximum_layers: i32,
+        scripts: Option<&crate::script_catalog::ScriptCatalog>,
+    ) -> Option<(i32, i32)> {
         let (file_frame, file_layer) = crate::exo_import::file_anchor(file);
         let placement = crate::exo_import::ImportPlacement {
             // Same rule as a fragment: content that already starts past this scene's end
@@ -4351,7 +4381,7 @@ impl WorkspaceModel {
             layer_offset: -file_layer,
             maximum_layers,
         };
-        self.import_exo_object_file(file, placement, catalog)
+        self.import_exo_object_file_with_scripts(file, placement, catalog, scripts)
     }
 
     /// Imports an object file at a drop position.
@@ -4366,13 +4396,27 @@ impl WorkspaceModel {
         catalog: &EffectCatalog,
         maximum_layers: i32,
     ) -> Option<(i32, i32)> {
+        self.drop_exo_object_file_with_scripts(file, frame, layer, catalog, maximum_layers, None)
+    }
+
+    /// Drops an object file at a position, resolving script-backed placeholders against an
+    /// AviUtl package's script catalog.
+    pub fn drop_exo_object_file_with_scripts(
+        &mut self,
+        file: &freya_nle_core::exo::ExoFile,
+        frame: i32,
+        layer: i32,
+        catalog: &EffectCatalog,
+        maximum_layers: i32,
+        scripts: Option<&crate::script_catalog::ScriptCatalog>,
+    ) -> Option<(i32, i32)> {
         let (file_frame, file_layer) = crate::exo_import::file_anchor(file);
         let placement = crate::exo_import::ImportPlacement {
             frame_offset: frame.max(0).saturating_sub(file_frame),
             layer_offset: layer.max(0).saturating_sub(file_layer),
             maximum_layers,
         };
-        self.import_exo_object_file(file, placement, catalog)
+        self.import_exo_object_file_with_scripts(file, placement, catalog, scripts)
     }
 
     /// The report produced by the most recent fragment import, until the UI reads it.
@@ -6957,7 +7001,7 @@ mod tests {
     fn object_file_fixture() -> freya_nle_core::exo::ExoFile {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(
-            b"[exedit]\r\nwidth=1920\r\nheight=1080\r\nrate=60\r\nscale=100\r\nlength=300\r\n\
+            b"[exedit]\r\nwidth=1920\r\nheight=1080\r\nrate=60\r\nscale=1\r\nlength=300\r\n\
               audio_rate=48000\r\naudio_ch=2\r\n",
         );
         bytes.extend_from_slice(b"[0]\r\nstart=1\r\nend=16\r\nlayer=2\r\n");
@@ -7224,7 +7268,7 @@ mod tests {
         let defaults = ProjectDefaults {
             width: file.header.width,
             height: file.header.height,
-            fps: file.header.rate,
+            fps: file.header.fps(),
             sample_rate: file.header.audio_rate,
             ..ProjectDefaults::default()
         };

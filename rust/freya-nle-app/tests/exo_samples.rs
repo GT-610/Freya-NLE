@@ -10,14 +10,18 @@
 //! `exedit.auf`) and run:
 //!
 //! ```sh
-//! AVIUTL_SAMPLES=/path/to/AviUtl_CN \
-//!     cargo test -p freya-nle-app --test exo_samples -- --ignored --nocapture
+//! AVIUTL_SAMPLES=/path/to/AviUtl cargo test -p freya-nle-app --test exo_samples \
+//!     shipped_object_files_import_without_losing_objects -- --ignored --exact
 //! ```
+//!
+//! Run the script registration check separately against a package with scripts. The
+//! formula check requires the extended `uf_easing` scripts from the AviUtl CN pack.
 
 use freya_nle_app::effect_catalog::EffectCatalog;
-use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import};
+use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import_with_scripts};
+use freya_nle_app::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{ProjectDocument, ProjectSettings, SceneDocument};
-use freya_nle_core::exo::{ExoFile, ExoObject};
+use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +56,7 @@ fn scene_for(file: &ExoFile) -> SceneDocument {
         label: String::new(),
         width: file.header.width,
         height: file.header.height,
-        fps: file.header.rate,
+        fps: file.header.fps(),
         start: 0,
         duration: file.header.length.max(1),
         nested_duration: 0,
@@ -77,7 +81,7 @@ fn empty_project(file: &ExoFile, scene: &SceneDocument) -> ProjectDocument {
         settings: ProjectSettings {
             width: file.header.width,
             height: file.header.height,
-            fps: file.header.rate,
+            fps: file.header.fps(),
             sample_rate: file.header.audio_rate,
             extra: Default::default(),
         },
@@ -88,16 +92,21 @@ fn empty_project(file: &ExoFile, scene: &SceneDocument) -> ProjectDocument {
 }
 
 /// What went wrong for one file, or nothing when the import held up.
-fn check_import(file: &ExoFile, catalog: &EffectCatalog) -> Vec<String> {
+fn check_import(
+    file: &ExoFile,
+    catalog: &EffectCatalog,
+    scripts: Option<&ScriptCatalog>,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let scene = scene_for(file);
     // An empty scene means the import has nothing to collide with, so every object keeps the
     // placement the file gave it and the two lists line up one to one.
-    let outcome = plan_import(
+    let outcome = plan_import_with_scripts(
         file,
         &scene,
         &empty_project(file, &scene),
         catalog,
+        scripts,
         1,
         ImportPlacement::default(),
     );
@@ -125,6 +134,7 @@ fn check_import(file: &ExoFile, catalog: &EffectCatalog) -> Vec<String> {
         problems.push("the import reported nothing about what it did".to_owned());
     }
 
+    let mut missing_descriptions = 0;
     for (index, (object, clip)) in expected.iter().zip(&outcome.clips).enumerate() {
         // ExEdit frames and layers are 1-based on disk.
         let expected_start = object.start.saturating_sub(1);
@@ -174,7 +184,27 @@ fn check_import(file: &ExoFile, catalog: &EffectCatalog) -> Vec<String> {
             if effect.enabled {
                 problems.push(format!("[{index}] a placeholder is enabled"));
             }
+            // A resolved entry with parameters should carry its description unless the
+            // importer explicitly reported omitting it to stay within the budget.
+            if let Some(scripts) = scripts
+                && let Some(name) = effect.params.get("exoScript").and_then(Value::as_str)
+                && let Some(display) = effect.params.get("exoDisplayName").and_then(Value::as_str)
+                && let Some(entry) = scripts.resolve_filter(&ExoFilter::new([
+                    ("_name".to_owned(), display.to_owned()),
+                    ("name".to_owned(), name.to_owned()),
+                ]))
+                && entry.has_parameters()
+                && !effect.params.contains_key("exoScriptParams")
+            {
+                missing_descriptions += 1;
+            }
         }
+    }
+    if missing_descriptions != outcome.report.script_descriptions_omitted {
+        problems.push(format!(
+            "{missing_descriptions} resolved placeholder(s) lacked descriptions; the import reported omitting {}",
+            outcome.report.script_descriptions_omitted
+        ));
     }
     problems
 }
@@ -189,13 +219,14 @@ fn shipped_object_files_import_without_losing_objects() {
     assert!(!files.is_empty(), "no .exo files under {}", root.display());
 
     let (catalog, _) = EffectCatalog::load();
+    let scripts = ScriptCatalog::scan(&root);
     let mut failures = Vec::new();
     let mut total = 0;
     for path in &files {
         let bytes = std::fs::read(path).expect("object file is readable");
         let file = ExoFile::parse(&bytes).expect("object file parses");
         total += file.objects.len();
-        for problem in check_import(&file, &catalog) {
+        for problem in check_import(&file, &catalog, Some(&scripts)) {
             failures.push(format!("{}: {problem}", path.display()));
         }
     }
@@ -207,4 +238,71 @@ fn shipped_object_files_import_without_losing_objects() {
         total,
         failures.join("\n")
     );
+}
+
+/// Smoke-check known registrations in the two local reference packages.
+#[test]
+#[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
+fn script_files_parse_and_register_their_entries() {
+    let root = std::env::var("AVIUTL_SAMPLES")
+        .map(PathBuf::from)
+        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
+    let catalog = ScriptCatalog::scan(&root);
+    assert!(
+        catalog.file_count() > 0,
+        "no script files under {}",
+        root.display()
+    );
+    if root.join("script.anm2").is_file() {
+        let entry = catalog
+            .resolve("震える@script")
+            .expect("a real ExEdit2 entry");
+        assert_eq!(entry.tracks[0].label, "振幅");
+        assert_eq!(entry.tracks[0].default, 5.0);
+    }
+    if root.join("script/[Undofish]/uf_easing.obj").is_file() {
+        let object = ExoFilter::new([
+            ("_name".into(), "自定义物件".into()),
+            ("name".into(), "uf_easing".into()),
+        ]);
+        let entry = catalog
+            .resolve_filter(&object)
+            .expect("the actual custom object, not the same-stem animation");
+        assert_eq!(entry.tracks[1].label, "XYZ");
+    }
+}
+
+/// The real Lua exponential formula differs from the native interpolation with the same name.
+#[test]
+#[ignore = "needs the AviUtl_CN package with the extended uf_easing modules"]
+fn uf_easing_exponential_uses_the_package_module_formula() {
+    let root = std::env::var("AVIUTL_SAMPLES")
+        .map(PathBuf::from)
+        .expect("set AVIUTL_SAMPLES to the AviUtl_CN package root");
+    assert!(root.join("script/[Undofish]/@uf_easing.tra").is_file());
+    let scripts = ScriptCatalog::scan(&root);
+    let input = "[exedit]\nrate=20\nscale=1\n[0]\nstart=1\nend=4\nlayer=1\n[0.0]\n_name=図形\n[0.1]\n_name=標準描画\nX=0,100,15@easing_普通@uf_easing,22\n";
+    let file = ExoFile::parse(input.as_bytes()).unwrap();
+    let scene = scene_for(&file);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &empty_project(&file, &scene),
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    let effect = &outcome.clips[0].effects[0];
+    let track = &effect.keyframes.as_ref().unwrap()["x"];
+    let value =
+        freya_nle_core::api::evaluate_keyframe_track(Some(track), &effect.params["x"], 4, 2);
+    let expected = 100.0 * 2.0_f64.powi(-5) - 0.1;
+    assert!(
+        (value.as_f64().unwrap() - expected).abs() < 1e-9,
+        "{value}: {:?}",
+        outcome.report.notes
+    );
+    assert_eq!(track["points"][2]["options"]["exoMotionEvaluated"], true);
 }

@@ -4,6 +4,25 @@ All notable changes to Freya NLE are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
+  AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
+  declarations (including ExEdit2 variants) to label preserved trackbars and
+  checkboxes. For a classic package with a known code page, set the optional
+  `aviutlPackageCodePage` to `932` (Japanese) or `936` (Simplified Chinese).
+  Otherwise Freya detects the script encoding. The import reports directory
+  access errors and warns when the scan or description limit leaves metadata
+  out. Original values are kept, and placeholders remain read-only.
+- Ordinary `uf_easing` motions map their curve IDs to the corresponding native
+  easing names. The other `uf_easing` modes do not treat their parameters as
+  curve IDs.
+- Supported two-point `.tra` motions are imported as editable keyframes, with
+  bounded sampling for longer clips. Lua module search is limited to the motion's
+  directory and the configured package's script directory. A missing script,
+  unsupported context (such as a midpoint chain), or exhausted budget falls
+  back to native interpolation and preserves the original motion data.
+  No AviUtl files are written.
+
 ## [0.8.3] - 2026-12-07
 
 ### Added

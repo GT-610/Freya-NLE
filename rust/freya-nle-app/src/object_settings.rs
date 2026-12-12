@@ -5,7 +5,7 @@ use freya_nle_core::api::{
     evaluate_keyframe_track, inspect_keyframe_track,
 };
 pub use freya_nle_core::api::{KeyframePoint, keyframe_interpolation_names};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,18 +330,25 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
         &label,
         Value::from(label.clone()),
     )];
-    if let Some(script) = effect.params.get("exoScript").and_then(Value::as_str) {
-        controls.push(unsupported_control(
-            "exoScript",
-            "Script",
-            Value::from(script.to_owned()),
-        ));
+    for (key, label) in [("exoScript", "Script"), ("exoScriptParameter", "param")] {
+        if let Some(value) = effect.params.get(key) {
+            controls.push(unsupported_control(key, label, value.clone()));
+        }
     }
     for (key, value) in &effect.params {
         let Some(name) = key.strip_prefix("exo_") else {
             continue;
         };
-        if name.starts_with("exo") {
+        if name.starts_with("exo")
+            || [("name", "exoScript"), ("param", "exoScriptParameter")]
+                .into_iter()
+                .any(|(raw, stored)| name == raw && effect.params.get(stored) == Some(value))
+            || effect
+                .params
+                .get("exoChecks")
+                .and_then(|checks| checks.get(name))
+                == Some(value)
+        {
             continue;
         }
         controls.push(unsupported_control(key, name, value.clone()));
@@ -350,15 +357,65 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
     // `check0` are lists rather than parameters of their own. Reading only the top-level
     // `exo_` keys meant a preserved script object showed none of its numbers, which are the
     // settings it actually has.
+    //
+    // When the script catalog resolved the entry, each trackbar row shows the label the
+    // script gave it with its range and unit instead of the bare key: `E序号` rather than
+    // `track0`. The value comes from `exoTracks`, which is what this object had the
+    // control set to.
+    let descriptions = script_param_descriptions(effect);
     for group in ["exoTracks", "exoChecks"] {
         let Some(entries) = effect.params.get(group).and_then(Value::as_object) else {
             continue;
         };
         for (key, value) in entries {
-            controls.push(unsupported_control(key, key, value.clone()));
+            let description = descriptions.get(key.as_str()).copied();
+            let label = description
+                .and_then(|description| description.get("label"))
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(key);
+            let mut control = unsupported_control(key, label, value.clone());
+            if let Some(description) = description {
+                control.minimum = description.get("min").and_then(Value::as_f64);
+                control.maximum = description.get("max").and_then(Value::as_f64);
+                control.step = description.get("step").and_then(Value::as_f64);
+                control.unit = description
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        description
+                            .get("scale")
+                            .and_then(Value::as_f64)
+                            .map(|scale| format!("×{scale}"))
+                    })
+                    .unwrap_or_default();
+            }
+            controls.push(control);
         }
     }
     controls
+}
+
+/// Borrow the original metadata; a malformed description must not hide valid later rows.
+fn script_param_descriptions(
+    effect: &EffectDocument,
+) -> std::collections::BTreeMap<&str, &Map<String, Value>> {
+    let mut map = std::collections::BTreeMap::new();
+    for description in effect
+        .params
+        .get("exoScriptParams")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(object) = description.as_object()
+            && let Some(name) = object.get("name").and_then(Value::as_str)
+        {
+            map.entry(name).or_insert(object);
+        }
+    }
+    map
 }
 
 /// One read-only row for a preserved value.
@@ -817,6 +874,91 @@ mod placeholder_tests {
                 .all(|row| row.kind == ObjectControlKind::Unsupported),
             "a placeholder must not look editable"
         );
+    }
+
+    #[test]
+    fn resolved_script_parameters_label_their_rows() {
+        // What `placeholder_effect` writes when the script catalog resolved the entry: the
+        // entry's parameter model under `exoScriptParams`, alongside the raw values.
+        let effect = EffectDocument {
+            id: "aviutl.exo.placeholder".to_owned(),
+            name: "自定义物件".to_owned(),
+            enabled: false,
+            params: serde_json::Map::from_iter([
+                ("exoDisplayName".to_owned(), json!("自定义物件")),
+                (
+                    "exoTracks".to_owned(),
+                    json!({"track0": "25.00", "track1": "3.00"}),
+                ),
+                (
+                    "exoScriptParams".to_owned(),
+                    json!([
+                        {"label": "Malformed description"},
+                        {
+                            "name": "track0",
+                            "label": "E序号",
+                            "min": 1.0,
+                            "max": 99999999.0,
+                            "default": 1.0,
+                            "step": 1.0,
+                        },
+                        {
+                            "name": "track1",
+                            "label": "连接点",
+                            "min": -99.0,
+                            "max": 99.0,
+                            "default": 0.0,
+                            "step": 0.01,
+                        },
+                        {
+                            "name": "check0",
+                            "label": "结合",
+                            "kind": "check",
+                            "default": false,
+                        },
+                    ]),
+                ),
+            ]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        };
+        let controls = placeholder_controls(&effect);
+        let track0 = controls
+            .iter()
+            .find(|row| row.param.as_deref() == Some("track0"))
+            .expect("the trackbar row is present");
+        // The row carries the script's label and range rather than the bare key.
+        assert_eq!(track0.label, "E序号");
+        assert_eq!(track0.minimum, Some(1.0));
+        assert_eq!(track0.maximum, Some(99_999_999.0));
+        assert_eq!(track0.step, Some(1.0));
+        assert_eq!(track0.value, json!("25.00"));
+        let track1 = controls
+            .iter()
+            .find(|row| row.param.as_deref() == Some("track1"))
+            .unwrap();
+        assert_eq!(track1.label, "连接点");
+        assert_eq!(track1.step, Some(0.01));
+        // A row the descriptions do not cover keeps the bare key as its label.
+        let other = placeholder_controls(&EffectDocument {
+            id: "aviutl.exo.placeholder".to_owned(),
+            name: String::new(),
+            enabled: false,
+            params: serde_json::Map::from_iter([(
+                "exoTracks".to_owned(),
+                json!({"track9": "1.00"}),
+            )]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        });
+        // The first row is always the display name; the trackbar rows follow.
+        assert_eq!(other[0].label, "");
+        let track9 = other
+            .iter()
+            .find(|row| row.param.as_deref() == Some("track9"))
+            .expect("the trackbar row is present");
+        assert_eq!(track9.label, "track9");
+        assert_eq!(track9.minimum, None);
     }
 }
 
