@@ -447,3 +447,82 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
         "only {animation_mutations} of {animation_entries} animation entries mutate"
     );
 }
+
+#[test]
+#[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
+fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
+    let root = std::env::var("AVIUTL_SAMPLES")
+        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
+    let root = Path::new(&root);
+    let (catalog, _) = EffectCatalog::load();
+    let scripts = ScriptCatalog::scan(root);
+
+    let mut files_with_scripts = 0;
+    let mut total_script_clips = 0;
+    let mut evaluated_draws = 0;
+    let mut evaluated_mutations = 0;
+    let mut failures = Vec::new();
+    for path in object_files(root) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(file) = ExoFile::parse(&bytes) else {
+            continue;
+        };
+        let scene = scene_for(&file);
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene,
+            &empty_project(&file, &scene),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        if outcome.report.scripts == 0 {
+            continue;
+        }
+        files_with_scripts += 1;
+        total_script_clips += outcome.report.scripts;
+        // Bake a mid frame and evaluate every script plan the real file produced.
+        let mut document = empty_project(&file, &scene);
+        document.clips = outcome.clips.clone();
+        let Ok(mut plan) = freya_nle_core::api::SceneRenderPlan::from_document(
+            &document,
+            scene.id,
+        ) else {
+            failures.push(format!("{}: scene missing", path.display()));
+            continue;
+        };
+        let frame = plan.evaluate(file.header.length.max(1) / 2);
+        for layer in &frame.layers {
+            if let Some(script) = &layer.script {
+                match script.evaluate(&freya_nle_core::exo::ScriptDrawBudget::default()) {
+                    Ok(output) => {
+                        if output.draws.is_empty() {
+                            evaluated_mutations += 1;
+                        } else {
+                            evaluated_draws += 1;
+                        }
+                    }
+                    Err(error) => failures.push(format!(
+                        "{}: clip #{}: {error}",
+                        path.display(),
+                        layer.clip_id
+                    )),
+                }
+            }
+        }
+    }
+    eprintln!(
+        "files with scripts: {files_with_scripts}, script clips: {total_script_clips}, \
+         evaluated with draws: {evaluated_draws}, mutation-only: {evaluated_mutations}, \
+         failures: {failures:?}"
+    );
+    // The Undofish easing demos ship custom objects and animation effects that the
+    // package resolves; at least one must produce actual draws.
+    assert!(
+        evaluated_draws > 0,
+        "no shipped script produced draws (failures: {failures:?})"
+    );
+}
