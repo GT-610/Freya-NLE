@@ -222,6 +222,8 @@ pub struct ScriptRenderPlan {
     pub checks: Vec<(String, bool)>,
     /// The `--param` block, verbatim.
     pub param: Option<String>,
+    /// The `--dialog` values with defaults folded in, as ExEdit stores them.
+    pub dialog: Option<String>,
     /// The script file's directory, for `require`.
     pub module_dir: Option<String>,
     /// The package's script root, for `require`.
@@ -253,6 +255,7 @@ impl ScriptRenderPlan {
                 tracks: &self.tracks,
                 checks: &self.checks,
                 param: self.param.as_deref(),
+                dialog: self.dialog.as_deref(),
                 frame: self.frame,
                 totalframe: self.totalframe,
                 fps: self.fps,
@@ -2130,6 +2133,7 @@ fn script_render_plan(
     };
     let mut string_params: BTreeMap<&str, String> = [
         "exoScriptParameter",
+        "scriptDialog",
         "scriptModuleDir",
         "scriptModuleRoot",
     ]
@@ -2146,6 +2150,7 @@ fn script_render_plan(
         tracks,
         checks,
         param: string_params.remove("exoScriptParameter"),
+        dialog: string_params.remove("scriptDialog"),
         module_dir: string_params.remove("scriptModuleDir"),
         module_root: string_params.remove("scriptModuleRoot"),
         module_code_page: value("scriptModuleCodePage").and_then(Value::as_i64),

@@ -130,6 +130,10 @@ pub struct ScriptDrawContext<'a> {
     pub checks: &'a [(String, bool)],
     /// The `--param` block, verbatim.
     pub param: Option<&'a str>,
+    /// The `--dialog` values as ExEdit stores them: `name=value;name=value`, with the
+    /// entry's defaults already folded in by the importer. ExEdit sets each name as a
+    /// global before the script runs, so the runtime does the same.
+    pub dialog: Option<&'a str>,
     /// Object-relative frame of the frame being rendered.
     pub frame: i32,
     /// Total frames the object covers.
@@ -432,6 +436,11 @@ fn run_frame(
     vm.set_global("rand", global_rand)
         .map_err(|error| runtime_error(vm, &error))?;
 
+    // ExEdit sets the dialog values as globals before the script runs; a script that
+    // reads one directly (`spacex`) sees it without any declaration of its own.
+    if let Some(dialog) = context.dialog {
+        set_dialog_globals(vm, dialog).map_err(|error| runtime_error(vm, &error))?;
+    }
     charge_source(vm, body.len()).map_err(|error| runtime_error(vm, &error))?;
     vm.eval_chunk(body, "ExEdit custom object")
         .map_err(|error| runtime_error(vm, &error))?;
@@ -1120,6 +1129,55 @@ fn effect_value(value: Value) -> ScriptEffectValue {
     }
 }
 
+
+/// Parses the dialog block (`name=value;name=value`) and sets each name as a global.
+///
+/// Values keep the type they carry: `true`/`false` as booleans, decimal and `0x…`
+/// numbers as numbers, and everything else as the literal string. A name with no
+/// value (`name=`) or a value the grammar cannot express stays out rather than being
+/// invented.
+fn set_dialog_globals(vm: &mut Vm, dialog: &str) -> Result<(), LuaError> {
+    for item in dialog.split(';') {
+        let Some((name, value)) = item.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        let parsed = if value.eq_ignore_ascii_case("true") {
+            Value::Bool(true)
+        } else if value.eq_ignore_ascii_case("false") {
+            Value::Bool(false)
+        } else if let Some(hex) = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .and_then(|hex| i64::from_str_radix(hex, 16).ok())
+        {
+            Value::Int(hex)
+        } else if let Ok(number) = value.parse::<f64>() {
+            if number.is_finite() {
+                Value::Float(number)
+            } else {
+                continue;
+            }
+        } else if value.len() >= 2
+            && value.starts_with('"')
+            && value.ends_with('"')
+            && !value[1..value.len() - 1].contains('"')
+        {
+            Value::Str(vm.intern_str(&value[1..value.len() - 1]))
+        } else if !value.is_empty() {
+            Value::Str(vm.intern_str(value))
+        } else {
+            continue;
+        };
+        vm.set_global(name, parsed)?;
+    }
+    Ok(())
+}
+
 fn runtime_error(vm: &mut Vm, error: &LuaError) -> ScriptDrawError {
     let message = vm.error_text(error);
     if let Some(api) = message.strip_prefix(UNSUPPORTED_MARKER) {
@@ -1149,6 +1207,7 @@ mod tests {
             tracks: &[],
             checks: &[],
             param: None,
+            dialog: None,
             frame: 0,
             totalframe: 30,
             fps: 30.0,
@@ -1434,6 +1493,29 @@ mod tests {
         assert_ne!(value_for(1, 0, None), value_for(1, 1, None));
         // A negative seed shares the sequence across objects, as ExEdit documents.
         assert_eq!(value_for(1, 0, Some(-5.0)), value_for(2, 0, Some(-5.0)));
+    }
+
+    #[test]
+    fn dialog_values_arrive_as_globals_with_their_types() {
+        let context = ScriptDrawContext {
+            dialog: Some("spacex=8;color=0xffffff;name=\"四边形\";flag=true;raw=word"),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(spacex == 8)
+            assert(color == 0xffffff)
+            assert(name == "四边形")
+            assert(flag == true)
+            assert(raw == "word")
+            assert(pos == nil)
+            obj.load("figure", "円", 0xffffff, 10)
+            obj.ox = spacex
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
     }
 
     #[test]

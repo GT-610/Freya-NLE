@@ -18,11 +18,12 @@
 //! formula check requires the extended `uf_easing` scripts from the AviUtl CN pack.
 
 use freya_nle_app::effect_catalog::EffectCatalog;
-use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import_with_scripts};
+use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, compose_dialog, plan_import_with_scripts};
 use freya_nle_app::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{ProjectDocument, ProjectSettings, SceneDocument};
-use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject};
+use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject, ScriptFile, ScriptFormat};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Collects every `.exo` file below `root`.
@@ -242,6 +243,16 @@ fn shipped_object_files_import_without_losing_objects() {
     );
 }
 
+/// The corpus check evaluates with the entry's declared defaults, exactly what the
+/// import folds in when an object file stored no dialog values.
+fn compose_dialog_defaults(entry: &freya_nle_core::exo::ScriptEntry) -> Option<String> {
+    let filter = ExoFilter::new([(
+        "_name".to_owned(),
+        "カスタムオブジェクト".to_owned(),
+    )]);
+    compose_dialog(entry, &filter)
+}
+
 /// Smoke-check known registrations in the two local reference packages.
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
@@ -307,4 +318,118 @@ fn uf_easing_exponential_uses_the_package_module_formula() {
         outcome.report.notes
     );
     assert_eq!(track["points"][2]["options"]["exoMotionEvaluated"], true);
+}
+
+#[test]
+#[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
+fn custom_object_scripts_evaluate_with_neutral_parameters() {
+    let root = std::env::var("AVIUTL_SAMPLES")
+        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
+    let root = Path::new(&root);
+    let catalog = ScriptCatalog::scan(root);
+
+    let mut entries = 0usize;
+    let mut evaluated = 0usize;
+    let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
+    let mut runtime_errors = 0usize;
+    let mut runtime_samples: Vec<(String, String)> = Vec::new();
+    let mut no_draws = 0usize;
+    let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
+    // Classic custom-object scripts only: the package's script folders also hold
+    // binaries, helper modules, and sample exports that are not entries to run.
+    let mut scripts = Vec::new();
+    let script_dir = root.join("script");
+    if let Ok(entries) = std::fs::read_dir(&script_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if is_dir {
+                if let Ok(inner) = std::fs::read_dir(&path) {
+                    scripts.extend(
+                        inner
+                            .flatten()
+                            .map(|file| file.path())
+                            .filter(|path| path.extension().is_some_and(|ext| ext == "obj")),
+                    );
+                }
+            } else if path.extension().is_some_and(|ext| ext == "obj") {
+                scripts.push(path);
+            }
+        }
+    }
+    for path in scripts {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let (file, source) = ScriptFile::parse_with_source(&bytes, ScriptFormat::Classic);
+        let directory = path.parent().map(Path::to_path_buf);
+        for entry in &file.entries {
+            let Some(body) = entry.source(&source) else {
+                continue;
+            };
+            entries += 1;
+            let tracks = entry
+                .tracks
+                .iter()
+                .map(|track| (track.lua_name.clone(), track.default))
+                .collect::<Vec<_>>();
+            let checks = entry
+                .checks
+                .iter()
+                .map(|check| (check.lua_name.clone(), check.default))
+                .collect::<Vec<_>>();
+            let dialog = compose_dialog_defaults(entry);
+            let context = freya_nle_core::exo::ScriptDrawContext {
+                module_dir: directory.as_deref(),
+                module_root: catalog.module_root(),
+                module_encoding: catalog.classic_encoding(),
+                tracks: &tracks,
+                checks: &checks,
+                param: entry.param.as_deref(),
+                dialog: dialog.as_deref(),
+                frame: 0,
+                totalframe: 30,
+                fps: 30.0,
+                screen: (1920, 1080),
+                layer: 1,
+                object_id: entries as i64,
+            };
+            match freya_nle_core::exo::evaluate_script_draw(body, &context, &budget) {
+                Ok(output) => {
+                    evaluated += 1;
+                    if output.draws.is_empty() {
+                        no_draws += 1;
+                    }
+                }
+                Err(freya_nle_core::exo::ScriptDrawError::Unsupported(api)) => {
+                    *unsupported.entry(api).or_default() += 1;
+                }
+                Err(freya_nle_core::exo::ScriptDrawError::Runtime(message)) => {
+                    runtime_errors += 1;
+                    if runtime_samples.len() < 12
+                        && !runtime_samples.iter().any(|(seen, _): &(String, String)| *seen == message)
+                    {
+                        runtime_samples.push((message, path.display().to_string()));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    eprintln!(
+        "entries: {entries}, evaluated: {evaluated} (no draws: {no_draws}), \
+         runtime errors: {runtime_errors}, unsupported: {unsupported:?}"
+    );
+    for (message, path) in &runtime_samples {
+        eprintln!("  runtime error: {message} ({path})");
+    }
+    // Today's honest floor: the corpus runs with neutral parameters, and the entries
+    // that fail name a real gap (`obj.drawpoly`, cross-entry state sharing, the pixel
+    // APIs). The assertion guards against a regression that silently drops what
+    // already runs; raising it is the job of the follow-up API work, not of the test.
+    assert!(entries > 100, "the corpus scan found too few entries");
+    assert!(
+        evaluated * 100 >= entries * 7,
+        "only {evaluated} of {entries} entries evaluate"
+    );
 }

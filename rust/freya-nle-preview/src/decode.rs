@@ -915,11 +915,12 @@ mod tests {
                 content: PreviewContent::Script {
                     plan: ScriptRenderPlan {
                         script_name: "uf_test".to_owned(),
-                        body: "obj.load(\"figure\",\"円\",0xff0000,30)\nobj.ox = 10.0"
+                        body: "obj.load(\"figure\",\"円\",0xff0000,30)\nobj.ox = offset"
                             .to_owned(),
                         tracks: Vec::new(),
                         checks: Vec::new(),
                         param: None,
+                        dialog: Some("offset=10".to_owned()),
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -972,6 +973,7 @@ mod tests {
                         tracks: Vec::new(),
                         checks: Vec::new(),
                         param: None,
+                        dialog: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -1012,6 +1014,7 @@ mod tests {
                         tracks: Vec::new(),
                         checks: Vec::new(),
                         param: None,
+                        dialog: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,

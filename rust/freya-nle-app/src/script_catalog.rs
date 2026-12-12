@@ -206,11 +206,11 @@ impl ScriptCatalog {
         self.files.values().map(BTreeMap::len).sum()
     }
 
-    pub(crate) fn module_root(&self) -> Option<&Path> {
+    pub fn module_root(&self) -> Option<&Path> {
         self.module_root.as_deref()
     }
 
-    pub(crate) fn classic_encoding(&self) -> Option<TextEncoding> {
+    pub fn classic_encoding(&self) -> Option<TextEncoding> {
         self.classic_encoding
     }
 

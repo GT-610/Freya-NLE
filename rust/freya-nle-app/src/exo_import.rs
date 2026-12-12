@@ -816,6 +816,88 @@ impl ScriptMetadataBudget {
     }
 }
 
+/// Composes the `--dialog` value block an ExEdit object carries: every dialog
+/// variable with the value the object file stored, or the entry's declared default
+/// when it stored none. ExEdit sets these as globals before the script runs.
+///
+/// Only literal defaults apply — a number, a `0x` colour, a boolean, or a quoted or
+/// bare string. A default that is an expression (`{}`, a constructor) stays out; the
+/// script sees nil there, which is what ExEdit shows before the dialog is touched.
+pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
+    if entry.dialog.is_empty() {
+        return None;
+    }
+    let stored = filter
+        .script_parameter()
+        .map(parse_dialog_values)
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for dialog in &entry.dialog {
+        if dialog.lua_name.is_empty() || !seen.insert(dialog.lua_name.clone()) {
+            continue;
+        }
+        let value = stored
+            .get(&dialog.lua_name)
+            .cloned()
+            .or_else(|| literal_default(&dialog.default));
+        if let Some(value) = value {
+            items.push(format!("{}={}", dialog.lua_name, value));
+        }
+    }
+    // Values the file stored for names the entry does not declare still reach the
+    // script; ExEdit sets the whole stored block, not just the declared part.
+    for (name, value) in &stored {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        items.push(format!("{name}={value}"));
+    }
+    (!items.is_empty()).then(|| items.join(";"))
+}
+
+/// Splits a stored dialog block into its name/value pairs.
+fn parse_dialog_values(block: &str) -> BTreeMap<String, String> {
+    block
+        .split(';')
+        .filter_map(|item| item.split_once('='))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .collect()
+}
+
+/// The literal form of a dialog default, kept as ExEdit would store it.
+fn literal_default(default: &str) -> Option<String> {
+    let trimmed = default.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Numbers and colours keep their written form; booleans normalize.
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.strip_prefix("0x").is_some_and(|hex| {
+        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+    }) {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.parse::<f64>().is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    // Quoted strings keep their quotes; a bare word is a string too. Anything with
+    // structure (braces, calls, operators) is an expression, not a literal.
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !trimmed.chars().all(|c| c == '.')
+    {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
 /// Serializes a script entry's parameter model for the placeholder's `exoScriptParams`.
 ///
 /// Every control carries its Lua name (how the object file stores the value), its label,
@@ -983,6 +1065,9 @@ impl FilterContext<'_> {
             params.insert("exoExdata".to_owned(), Value::from(hex_encode(&exdata)));
         }
         params.insert("scriptBody".to_owned(), Value::from(body));
+        if let Some(dialog) = compose_dialog(entry, filter) {
+            params.insert("scriptDialog".to_owned(), Value::from(dialog));
+        }
         params.insert(
             "scriptModuleDir".to_owned(),
             Value::from(directory.to_string_lossy().into_owned()),
