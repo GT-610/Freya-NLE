@@ -434,7 +434,7 @@ impl PreviewPlanner {
                     opacity,
                 )
             } else if let Some(script) = layer.script {
-                (PreviewContent::Script { plan: script }, 1.0)
+                (PreviewContent::Script { plan: Box::new(script) }, 1.0)
             } else if let Some(nested) = layer.nested_scene {
                 if stack.contains(&nested.target_scene_id) {
                     self.warn_once(

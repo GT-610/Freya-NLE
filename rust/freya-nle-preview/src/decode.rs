@@ -40,9 +40,10 @@ pub enum PreviewContent {
         plan: ProceduralObjectRenderPlan,
         timestamp_seconds: f64,
     },
-    /// An ExEdit custom-object script: evaluated and rasterized in one step.
+    /// An ExEdit custom-object script: evaluated and rasterized in one step. The
+    /// plan is boxed to keep the enum's variants near each other in size.
     Script {
-        plan: ScriptRenderPlan,
+        plan: Box<ScriptRenderPlan>,
     },
     NativeCanvas {
         width: u32,
@@ -834,7 +835,7 @@ fn decode_source(
         PreviewContent::Script { plan } => {
             // Each script layer gets its own allowance: a runaway script fails alone
             // instead of silencing every other script object in the scene.
-            let output = plan
+            let output = plan.as_ref()
                 .evaluate(&ScriptDrawBudget::default())
                 .map_err(|error| error.to_string())?;
             let screen = (
@@ -913,7 +914,7 @@ mod tests {
             layers: vec![PreviewSource {
                 clip_id: 3,
                 content: PreviewContent::Script {
-                    plan: ScriptRenderPlan {
+                    plan: Box::new(ScriptRenderPlan {
                         script_name: "uf_test".to_owned(),
                         body: "obj.load(\"figure\",\"円\",0xff0000,30)\nobj.ox = offset"
                             .to_owned(),
@@ -921,6 +922,10 @@ mod tests {
                         checks: Vec::new(),
                         param: None,
                         dialog: Some("offset=10".to_owned()),
+                        base: Some(freya_nle_core::api::ScriptBaseValues {
+                            zoom: 100.0,
+                            ..freya_nle_core::api::ScriptBaseValues::default()
+                        }),
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -930,7 +935,7 @@ mod tests {
                         object_id: 3,
                         frame: 0,
                         totalframe: 30,
-                    },
+                    }),
                 },
                 timeline_layer: 1,
                 transform: LayerTransform::default(),
@@ -967,13 +972,14 @@ mod tests {
             let source = PreviewSource {
                 clip_id: 3,
                 content: PreviewContent::Script {
-                    plan: ScriptRenderPlan {
+                    plan: Box::new(ScriptRenderPlan {
                         script_name: "uf_test".to_owned(),
                         body: String::new(),
                         tracks: Vec::new(),
                         checks: Vec::new(),
                         param: None,
                         dialog: None,
+                        base: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -983,7 +989,7 @@ mod tests {
                         object_id: 3,
                         frame: 0,
                         totalframe: 30,
-                    },
+                    }),
                 },
                 timeline_layer: 1,
                 transform: LayerTransform::default(),
@@ -1008,13 +1014,15 @@ mod tests {
             layers: vec![PreviewSource {
                 clip_id: 4,
                 content: PreviewContent::Script {
-                    plan: ScriptRenderPlan {
+                    plan: Box::new(ScriptRenderPlan {
                         script_name: "uf_missing".to_owned(),
-                        body: "obj.getvalue(\"X\")".to_owned(),
+                        body: "return obj.getvalue(\"zoom\") + 100"
+                            .to_owned(),
                         tracks: Vec::new(),
                         checks: Vec::new(),
                         param: None,
                         dialog: None,
+                        base: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -1024,7 +1032,7 @@ mod tests {
                         object_id: 4,
                         frame: 0,
                         totalframe: 30,
-                    },
+                    }),
                 },
                 timeline_layer: 1,
                 transform: LayerTransform::default(),

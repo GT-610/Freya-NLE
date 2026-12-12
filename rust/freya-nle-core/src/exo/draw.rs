@@ -116,9 +116,33 @@ impl std::fmt::Display for ScriptDrawError {
 
 impl std::error::Error for ScriptDrawError {}
 
+/// The object's own standard-drawing outputs, the values `obj.getvalue` reads. The
+/// zoom keeps `obj.getvalue`'s documented unit (100 is unscaled), which differs from
+/// `obj.zoom`'s 1.0.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScriptBaseValues {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub rz: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub cz: f64,
+    /// 100 is unscaled.
+    pub zoom: f64,
+    /// -1.0..=1.0.
+    pub aspect: f64,
+    /// 0.0..=1.0.
+    pub alpha: f64,
+}
+
 /// Inputs for one frame of one custom object.
 #[derive(Debug)]
 pub struct ScriptDrawContext<'a> {
+    /// The evaluated standard-drawing outputs, for `obj.getvalue`'s current-value form.
+    pub base: Option<&'a ScriptBaseValues>,
     /// Search the selected script's directory first, then the package's script root.
     pub module_dir: Option<&'a Path>,
     pub module_root: Option<&'a Path>,
@@ -542,6 +566,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
+    let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
     let rand = vm.native_with(rand, Box::new([state_arg, Value::Int(context.object_id)]));
 
     // Collect every non-constant entry before the builder borrows the VM.
@@ -563,7 +588,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     // evaluation when called, so a script that needs it falls back instead of
     // silently drawing with invented values.
     let stubs = [
-        "setanchor", "getvalue", "getoption", "getpixel",
+        "getoption", "getpixel",
         "putpixel", "getpixeldata", "putpixeldata", "copypixel", "pixeloption", "getaudio",
         "getinfo", "mes", "getfont", "multiobject", "setregion", "setcolor",
     ]
@@ -572,6 +597,27 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         (name, vm.native_with(unsupported, Box::new([stub_name])))
     })
     .to_vec();
+
+    let base_values = context
+        .base
+        .map(|base| {
+            vm.new_table()
+                .with("x", Value::Float(base.x))
+                .with("y", Value::Float(base.y))
+                .with("z", Value::Float(base.z))
+                .with("rx", Value::Float(base.rx))
+                .with("ry", Value::Float(base.ry))
+                .with("rz", Value::Float(base.rz))
+                .with("cx", Value::Float(base.cx))
+                .with("cy", Value::Float(base.cy))
+                .with("cz", Value::Float(base.cz))
+                .with("zoom", Value::Float(base.zoom))
+                .with("aspect", Value::Float(base.aspect))
+                .with("alpha", Value::Float(base.alpha))
+                .build()
+        })
+        .map_or(Value::Nil, Value::Table);
+    let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values]));
 
     let mut builder = vm
         .new_table()
@@ -609,6 +655,8 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("setfont", setfont)
         .with("drawpoly", drawpoly)
         .with("copybuffer", copybuffer)
+        .with("setanchor", setanchor)
+        .with("getvalue", getvalue)
         .with("rand", rand);
     if let Some(param) = param {
         builder = builder.with("param", param);
@@ -1093,6 +1141,88 @@ fn buffer_resource(vm: &mut Vm, name: &str) -> Result<Value, LuaError> {
     Ok(Value::Table(resource))
 }
 
+/// `obj.getvalue(target)`: the object's own standard-drawing outputs, at their current
+/// values. Trackbar reads (a number 0–3 or `track.xxx`) come off the obj table. Every
+/// other form — a time argument, an (effect, item) pair, another layer's values — needs
+/// state this runtime does not carry and fails as unsupported.
+fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    // A time or section argument means the script wants interpolation this runtime
+    // cannot supply.
+    if !vm.nat_arg(function, arguments, 1).is_nil() {
+        return Err(unsupported_error(vm, "obj.getvalue(target, time)"));
+    }
+    let state = host_state(vm, function)?;
+    let base = vm.nat_upval(function, 1);
+    let obj = obj_table(vm, state)?;
+    let read_base = |vm: &mut Vm, name: &str| -> Option<f64> {
+        let Value::Table(base) = &base else {
+            return None;
+        };
+        match base.get(Value::Str(vm.intern_str(name))) {
+            Value::Int(value) => Some(value as f64),
+            Value::Float(value) => Some(value),
+            _ => None,
+        }
+    };
+    let value = match vm.nat_arg(function, arguments, 0) {
+        Value::Str(name) => {
+            let name = String::from_utf8_lossy(name.as_bytes()).into_owned();
+            // A named trackbar: track.xxx or the plain variable name.
+            if let Some(track) = name.strip_prefix("track.") {
+                match field_named_read(vm, obj, track) {
+                    Value::Int(value) => Value::Float(value as f64),
+                    Value::Float(value) => Value::Float(value),
+                    _ => Value::Nil,
+                }
+            } else if matches!(
+                name.as_bytes(),
+                b"x" | b"y" | b"z" | b"rx" | b"ry" | b"rz" | b"cx" | b"cy" | b"cz" | b"zoom"
+                    | b"aspect" | b"alpha"
+            ) {
+                match read_base(vm, &name) {
+                    Some(value) => Value::Float(value),
+                    // No standard drawing on this object: ExEdit returns nothing.
+                    None => Value::Nil,
+                }
+            } else {
+                // The multi-value targets and the (effect, item) form.
+                let api = format!("obj.getvalue(\"{name}\")");
+                return Err(unsupported_error(vm, &api));
+            }
+        }
+        Value::Int(index) if (0..=3).contains(&index) => {
+            track_by_index(vm, obj, index)
+        }
+        Value::Float(index) if (0.0..=3.0).contains(&index) && index.fract() == 0.0 => {
+            track_by_index(vm, obj, index as i64)
+        }
+        _ => return Err(unsupported_error(vm, "obj.getvalue")),
+    };
+    Ok(vm.nat_return(function, &[value]))
+}
+
+/// Reads the Nth trackbar off the obj table.
+fn track_by_index(vm: &mut Vm, obj: Gc<Table>, index: i64) -> Value {
+    let key = format!("track{index}");
+    match field_named_read(vm, obj, &key) {
+        Value::Int(value) => Value::Float(value as f64),
+        Value::Float(value) => Value::Float(value),
+        _ => Value::Nil,
+    }
+}
+
+/// Reads an obj field with the interned key made before the call.
+fn field_named_read(vm: &mut Vm, obj: Gc<Table>, name: &str) -> Value {
+    obj.get(Value::Str(vm.intern_str(name)))
+}
+
+/// `obj.setanchor(name, num, …)`: the editor's draggable anchor points. They are an
+/// editing affordance — the values a user dragged are stored with the object and
+/// arrive through the parameter injection, so rendering has nothing to do here.
+fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaError> {
+    Ok(0)
+}
+
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
@@ -1562,6 +1692,7 @@ mod tests {
             module_dir: None,
             module_root: None,
             module_encoding: None,
+            base: None,
             tracks: &[],
             checks: &[],
             param: None,
@@ -1996,6 +2127,75 @@ mod tests {
     }
 
     #[test]
+    fn getvalue_reads_the_base_transform_in_its_own_units() {
+        let base = super::ScriptBaseValues {
+            x: 120.0,
+            y: -40.0,
+            rz: 45.0,
+            zoom: 250.0,
+            alpha: 0.5,
+            ..super::ScriptBaseValues::default()
+        };
+        let context = ScriptDrawContext {
+            base: Some(&base),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue("x") == 120)
+            assert(obj.getvalue("y") == -40)
+            assert(obj.getvalue("rz") == 45)
+            -- getvalue's zoom is 100-based, unlike obj.zoom's 1.0.
+            assert(obj.getvalue("zoom") == 250)
+            assert(obj.getvalue("alpha") == 0.5)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getvalue_reads_trackbars_by_index_and_name() {
+        let context = ScriptDrawContext {
+            tracks: &[("track0".to_owned(), 3.5), ("speed".to_owned(), 12.0)],
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue(0) == 3.5)
+            assert(obj.getvalue("track.speed") == 12)
+            -- A value the object does not carry reads as nil.
+            assert(obj.getvalue(3) == nil)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getvalue_times_effect_pairs_and_multi_targets_fail_by_name() {
+        for body in [
+            "obj.getvalue(\"x\", 0.5)",
+            "obj.getvalue(\"ぼかし\", \"範囲\")",
+            "obj.getvalue(\"pos\")",
+            "obj.getvalue(\"layer7.x\")",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setanchor_succeeds_as_an_editor_affordance() {
+        evaluate("obj.setanchor(\"track\", 2)").unwrap();
+    }
+
+    #[test]
     fn frame_and_region_buffer_access_fail_instead_of_inventing_content() {
         for body in [
             "obj.copybuffer(\"obj\",\"frm\")",
@@ -2015,11 +2215,9 @@ mod tests {
     #[test]
     fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
         for body in [
-            "obj.getvalue(\"X\")",
             "obj.getpixel(0, 0)",
             "obj.load(\"image\",\"test.png\")",
             "obj.load(\"text.layout\",\"x\")",
-            "obj.setanchor(\"track\", 1)",
             "obj.mes(\"hello\")",
         ] {
             let error = evaluate(body).unwrap_err();

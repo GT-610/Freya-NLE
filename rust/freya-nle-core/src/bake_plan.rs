@@ -236,6 +236,8 @@ pub struct ScriptRenderPlan {
     pub object_id: i64,
     pub frame: i32,
     pub totalframe: i32,
+    /// The object's evaluated standard-drawing outputs, for `obj.getvalue`.
+    pub base: Option<crate::exo::ScriptBaseValues>,
 }
 
 impl ScriptRenderPlan {
@@ -247,6 +249,7 @@ impl ScriptRenderPlan {
         crate::exo::evaluate_script_draw(
             &self.body,
             &crate::exo::ScriptDrawContext {
+                base: self.base.as_ref(),
                 module_dir: self.module_dir.as_deref().map(std::path::Path::new),
                 module_root: self.module_root.as_deref().map(std::path::Path::new),
                 module_encoding: self
@@ -1652,6 +1655,7 @@ impl BakePlan {
                         duration_frames: clip.duration_frames,
                         fps: self.fps,
                         screen: (self.scene_width, self.scene_height),
+                        transform,
                     },
                     &evaluated_effects,
                 );
@@ -2070,6 +2074,7 @@ struct ScriptPlanInputs {
     duration_frames: i32,
     fps: f64,
     screen: (i32, i32),
+    transform: EvaluatedTransform,
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -2160,6 +2165,21 @@ fn script_render_plan(
         object_id: i64::from(inputs.clip_id),
         frame: inputs.frame,
         totalframe: inputs.duration_frames.max(1),
+        base: Some(crate::exo::ScriptBaseValues {
+            x: f64::from(inputs.transform.x),
+            y: f64::from(inputs.transform.y),
+            z: f64::from(inputs.transform.z),
+            rx: f64::from(inputs.transform.rotation_x),
+            ry: f64::from(inputs.transform.rotation_y),
+            rz: f64::from(inputs.transform.rotation_z),
+            cx: f64::from(inputs.transform.pivot_x),
+            cy: f64::from(inputs.transform.pivot_y),
+            cz: f64::from(inputs.transform.pivot_z),
+            // `obj.getvalue("zoom")` is 100-based, unlike `obj.zoom`'s 1.0.
+            zoom: f64::from(inputs.transform.scale_percent),
+            aspect: f64::from(inputs.transform.aspect),
+            alpha: f64::from(inputs.transform.opacity),
+        }),
     })
 }
 

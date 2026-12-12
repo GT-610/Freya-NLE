@@ -380,6 +380,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 .collect::<Vec<_>>();
             let dialog = compose_dialog_defaults(entry);
             let context = freya_nle_core::exo::ScriptDrawContext {
+                base: None,
                 module_dir: directory.as_deref(),
                 module_root: catalog.module_root(),
                 module_encoding: catalog.classic_encoding(),
@@ -429,7 +430,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     // already runs; raising it is the job of the follow-up API work, not of the test.
     assert!(entries > 100, "the corpus scan found too few entries");
     assert!(
-        evaluated * 100 >= entries * 30,
+        evaluated * 100 >= entries * 33,
         "only {evaluated} of {entries} entries evaluate"
     );
 }
