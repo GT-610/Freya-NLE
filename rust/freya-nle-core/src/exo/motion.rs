@@ -59,6 +59,8 @@ pub struct MotionContext<'a> {
     /// Search the selected script's directory first, then the package's script root.
     pub module_dir: Option<&'a Path>,
     pub module_root: Option<&'a Path>,
+    /// Breaks ties between legacy code pages for non-UTF-8 modules.
+    pub module_encoding: Option<TextEncoding>,
     pub param: Option<f64>,
     pub start: f64,
     pub end: f64,
@@ -179,7 +181,12 @@ fn evaluate_frame(
             .and_then(Path::to_str)
             .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
     });
-    let loader = vm.native_with(read_module, Box::new(search));
+    let [local, root] = search;
+    let code_page = context
+        .module_encoding
+        .and_then(TextEncoding::legacy_code_page)
+        .map_or(Value::Nil, Value::Int);
+    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
     vm.set_global("_read_motion_module", loader)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
     vm.eval_chunk(MODULE_LOADER, "ExEdit motion setup")
@@ -232,6 +239,10 @@ fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErr
     // as Lua dispatch. This also limits repeated loads over a large object file.
     charge_source(vm, 4096)?;
     let limit = MAX_MODULE_BYTES.min(vm.instr_budget_remaining().unwrap_or(0).max(0) as u64 * 8);
+    let preferred_encoding = match vm.nat_upval(function, 2) {
+        Value::Int(code_page) => TextEncoding::from_legacy_code_page(code_page),
+        _ => None,
+    };
     let relative = name.split('.').collect::<std::path::PathBuf>();
     for index in 0..2 {
         let Value::Str(root) = vm.nat_upval(function, index) else {
@@ -266,7 +277,9 @@ fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErr
             // text keys and names agree across a classic entry and its dependencies.
             let source = match std::str::from_utf8(bytes) {
                 Ok(text) => Cow::Borrowed(text),
-                Err(_) => Cow::Owned(TextEncoding::detect(bytes).decode(bytes)),
+                Err(_) => {
+                    Cow::Owned(TextEncoding::detect_legacy(bytes, preferred_encoding).decode(bytes))
+                }
             };
             let chunk = vm
                 .load(source.as_bytes(), name.as_bytes())
@@ -395,6 +408,7 @@ mod tests {
         MotionContext {
             module_dir: None,
             module_root: None,
+            module_encoding: None,
             param: Some(2.0),
             start: 0.0,
             end: 100.0,

@@ -10,9 +10,12 @@
 //! `exedit.auf`) and run:
 //!
 //! ```sh
-//! AVIUTL_SAMPLES=/path/to/AviUtl_CN \
-//!     cargo test -p freya-nle-app --test exo_samples -- --ignored --nocapture
+//! AVIUTL_SAMPLES=/path/to/AviUtl cargo test -p freya-nle-app --test exo_samples \
+//!     shipped_object_files_import_without_losing_objects -- --ignored --exact
 //! ```
+//!
+//! Run the script registration check separately against a package with scripts. The
+//! formula check requires the extended `uf_easing` scripts from the AviUtl CN pack.
 
 use freya_nle_app::effect_catalog::EffectCatalog;
 use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, plan_import_with_scripts};
@@ -131,6 +134,7 @@ fn check_import(
         problems.push("the import reported nothing about what it did".to_owned());
     }
 
+    let mut missing_descriptions = 0;
     for (index, (object, clip)) in expected.iter().zip(&outcome.clips).enumerate() {
         // ExEdit frames and layers are 1-based on disk.
         let expected_start = object.start.saturating_sub(1);
@@ -180,9 +184,8 @@ fn check_import(
             if effect.enabled {
                 problems.push(format!("[{index}] a placeholder is enabled"));
             }
-            // A placeholder whose script the catalog resolved must carry the entry's
-            // parameter model: importing against the package the file came from is the case
-            // the script metadata exists for.
+            // A resolved entry with parameters should carry its description unless the
+            // importer explicitly reported omitting it to stay within the budget.
             if let Some(scripts) = scripts
                 && let Some(name) = effect.params.get("exoScript").and_then(Value::as_str)
                 && let Some(display) = effect.params.get("exoDisplayName").and_then(Value::as_str)
@@ -193,12 +196,15 @@ fn check_import(
                 && entry.has_parameters()
                 && !effect.params.contains_key("exoScriptParams")
             {
-                problems.push(format!(
-                    "[{index}] the script {} resolved but carried no parameters",
-                    effect.params["exoScript"]
-                ));
+                missing_descriptions += 1;
             }
         }
+    }
+    if missing_descriptions != outcome.report.script_descriptions_omitted {
+        problems.push(format!(
+            "{missing_descriptions} resolved placeholder(s) lacked descriptions; the import reported omitting {}",
+            outcome.report.script_descriptions_omitted
+        ));
     }
     problems
 }

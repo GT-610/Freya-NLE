@@ -148,7 +148,7 @@ fn passes(level: Level, filter: i32) -> bool {
 }
 
 fn persist_file_enabled(settings: &Settings, enabled: bool) {
-    let mut replacement = serde_json::Map::new();
+    let mut replacement = settings.borrow().snapshot();
     replacement.insert("logFile".to_owned(), serde_json::Value::Bool(enabled));
     if let Err(error) = settings.borrow_mut().apply(replacement) {
         log::warn!(target: "settings", "Could not save the log setting: {error}");
@@ -289,6 +289,32 @@ fn reveal_directory(directory: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggling_log_file_keeps_the_aviutl_package_settings() {
+        use serde_json::{Map, json};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            json!({
+                "aviutlPackageRoot": directory.path(),
+                "aviutlPackageCodePage": 932,
+                "logFile": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (settings, _) = SettingsStore::load_from(path.clone(), Map::new());
+        persist_file_enabled(&Rc::new(RefCell::new(settings)), true);
+        let (reloaded, _) = SettingsStore::load_from(path, Map::new());
+        assert_eq!(reloaded.value("logFile"), Some(&json!(true)));
+        assert_eq!(
+            reloaded.value("aviutlPackageRoot"),
+            Some(&json!(directory.path()))
+        );
+        assert_eq!(reloaded.value("aviutlPackageCodePage"), Some(&json!(932)));
+    }
 
     #[test]
     fn the_filter_names_match_the_level_order() {

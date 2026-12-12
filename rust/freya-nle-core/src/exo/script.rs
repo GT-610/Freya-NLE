@@ -168,6 +168,16 @@ impl ScriptFile {
 
     /// Decodes once and returns the parsed entries and their original Lua source together.
     pub fn parse_with_source(bytes: &[u8], format: ScriptFormat) -> (Self, String) {
+        Self::parse_with_classic_encoding(bytes, format, None)
+    }
+
+    /// Uses the configured classic package encoding when available. ExEdit2 files
+    /// and UTF-8 files with a BOM always use UTF-8.
+    pub fn parse_with_classic_encoding(
+        bytes: &[u8],
+        format: ScriptFormat,
+        classic_encoding: Option<TextEncoding>,
+    ) -> (Self, String) {
         if bytes.len() > MAX_SCRIPT_BYTES {
             return (
                 Self {
@@ -181,7 +191,7 @@ impl ScriptFile {
         let encoding = if bom || format == ScriptFormat::ExEdit2 {
             TextEncoding::Utf8
         } else {
-            TextEncoding::detect(bytes)
+            classic_encoding.unwrap_or_else(|| TextEncoding::detect(bytes))
         };
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
         let text = encoding.decode(bytes);
@@ -229,6 +239,7 @@ impl EntryBuilder {
 fn parse_entries(text: &str, format: ScriptFormat) -> Vec<ScriptEntry> {
     let mut builder = EntryBuilder::default();
     let mut lex = LexState::Normal;
+    let mut in_header = true;
     let mut offset = 0;
     for raw in text.split_inclusive('\n') {
         let start = offset;
@@ -243,13 +254,16 @@ fn parse_entries(text: &str, format: ScriptFormat) -> Vec<ScriptEntry> {
                 if builder.entries.len() == MAX_ENTRIES {
                     return builder.entries;
                 }
+                in_header = true;
                 continue;
             }
-            if let Some(directive) = line.strip_prefix("--") {
+            if in_header && let Some(directive) = line.strip_prefix("--") {
                 apply_directive(&mut builder, directive, format);
             }
         }
-        lex = lex.scan(line.as_bytes());
+        let (next, has_code) = lex.scan(line.as_bytes());
+        lex = next;
+        in_header &= !has_code;
     }
     if builder.current.is_none() && builder.entries.is_empty() {
         builder.entry_mut();
@@ -267,7 +281,8 @@ enum LexState {
 }
 
 impl LexState {
-    fn scan(mut self, mut line: &[u8]) -> Self {
+    fn scan(mut self, mut line: &[u8]) -> (Self, bool) {
+        let mut has_code = false;
         while let Some((&byte, rest)) = line.split_first() {
             match self {
                 Self::Long(level) => {
@@ -283,7 +298,7 @@ impl LexState {
                 Self::Quoted(quote) => {
                     if byte == b'\\' {
                         if rest.is_empty() {
-                            return self; // Lua escaped newline.
+                            return (self, has_code); // Lua escaped newline.
                         }
                         line = &rest[1..];
                         continue;
@@ -299,13 +314,15 @@ impl LexState {
                         (line, false)
                     };
                     if let Some((level, len)) = long_delimiter(delimiter, b'[') {
+                        has_code |= !comment;
                         self = Self::Long(level);
                         line = &delimiter[len..];
                         continue;
                     }
                     if comment {
-                        return Self::Normal;
+                        return (Self::Normal, has_code);
                     }
+                    has_code |= !byte.is_ascii_whitespace();
                     if matches!(byte, b'\'' | b'"') {
                         self = Self::Quoted(byte);
                     }
@@ -313,10 +330,10 @@ impl LexState {
             }
             line = rest;
         }
-        match self {
-            Self::Quoted(_) => Self::Normal, // Unescaped newline in a short Lua string.
-            state => state,
+        if matches!(self, Self::Quoted(_)) {
+            self = Self::Normal; // Unescaped newline in a short Lua string.
         }
+        (self, has_code)
     }
 }
 
@@ -649,6 +666,37 @@ mod tests {
         assert_eq!(file.entries[0].source(&source), Some(body));
         assert!(file.entries[0].tracks.is_empty());
         assert_eq!(file.entries[1].source(&source), Some("return 6\n"));
+    }
+
+    #[test]
+    fn directives_stop_at_code_and_resume_at_the_next_entry() {
+        let text = "--[[\n--param:99\n]]\n--param:2\nreturn obj.getpoint('param')\n--param:9\n@Next\n--param:3\n--[[ note ]] return 3\n--param:8\n";
+        let (file, source) = ScriptFile::parse_with_source(text.as_bytes(), ScriptFormat::Classic);
+        assert_eq!(file.entries.len(), 2);
+        assert_eq!(file.entries[0].param.as_deref(), Some("2"));
+        assert_eq!(
+            file.entries[0].source(&source),
+            text.split_once("@Next").map(|v| v.0)
+        );
+        assert_eq!(file.entries[1].param.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn configured_classic_encoding_preserves_ambiguous_names_but_not_for_utf8_formats() {
+        let cp932 = b"@\x90\x55\x95\x9d\nreturn 42\n";
+        assert_eq!(ScriptFile::parse(cp932).encoding, TextEncoding::Gbk);
+        let classic = Some(TextEncoding::ShiftJis);
+        let (file, _) =
+            ScriptFile::parse_with_classic_encoding(cp932, ScriptFormat::Classic, classic);
+        assert!(file.entry("振幅").is_some());
+        for (bytes, format) in [
+            ("\u{feff}@振幅\n".as_bytes(), ScriptFormat::Classic),
+            ("@振幅\n".as_bytes(), ScriptFormat::ExEdit2),
+        ] {
+            let (file, _) = ScriptFile::parse_with_classic_encoding(bytes, format, classic);
+            assert_eq!(file.encoding, TextEncoding::Utf8);
+            assert!(file.entry("振幅").is_some());
+        }
     }
 
     #[test]

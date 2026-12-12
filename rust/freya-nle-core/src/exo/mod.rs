@@ -428,8 +428,10 @@ impl Parser {
                 "width" => header.width = parse_integer(value, header.width),
                 "height" => header.height = parse_integer(value, header.height),
                 "rate" => {
-                    header.rate = parse_rate(value, header.rate);
-                    self.rate_includes_scale = value.contains('/');
+                    if let Some((rate, includes_scale)) = parse_rate(value) {
+                        header.rate = rate;
+                        self.rate_includes_scale = includes_scale;
+                    }
                 }
                 "scale" => header.scale = parse_integer(value, header.scale),
                 "length" => header.length = parse_integer(value, header.length),
@@ -515,21 +517,19 @@ fn parse_integer(value: &str, fallback: i32) -> i32 {
     value.trim().parse().unwrap_or(fallback)
 }
 
-fn parse_rate(value: &str, fallback: f64) -> f64 {
+fn parse_rate(value: &str) -> Option<(f64, bool)> {
     // AviUtl also accepts "30000/1001" for fractional rates.
-    let value = value.trim();
-    let parsed = match value.split_once('/') {
-        Some((numerator, denominator)) => numerator
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .zip(denominator.trim().parse::<f64>().ok())
-            .and_then(|(numerator, denominator)| {
-                (denominator != 0.0 && denominator.is_finite()).then_some(numerator / denominator)
-            }),
-        None => value.parse::<f64>().ok(),
+    let (rate, includes_scale) = if let Some((numerator, denominator)) = value.split_once('/') {
+        let numerator = numerator.trim().parse::<f64>().ok()?;
+        let denominator = denominator.trim().parse::<f64>().ok()?;
+        if denominator <= 0.0 || !denominator.is_finite() {
+            return None;
+        }
+        (numerator / denominator, true)
+    } else {
+        (value.parse::<f64>().ok()?, false)
     };
-    parsed.filter(|rate| rate.is_finite()).unwrap_or(fallback)
+    (rate.is_finite() && rate > 0.0).then_some((rate, includes_scale))
 }
 
 #[cfg(test)]
@@ -665,6 +665,21 @@ mod tests {
         assert_eq!(file.header.fps(), 30_000.0 / 1001.0);
         let fraction = ExoFile::parse(b"[exedit]\nrate=30000/1001\nscale=1001\n").unwrap();
         assert_eq!(fraction.header.fps(), file.header.fps());
+    }
+
+    #[test]
+    fn invalid_duplicate_rates_preserve_the_last_valid_value_and_format() {
+        let fraction =
+            ExoFile::parse(b"[exedit]\nrate=30000/1001\nscale=1001\nrate=bad\n").unwrap();
+        assert_eq!(fraction.header.fps(), 30_000.0 / 1001.0);
+        assert_eq!(fraction.header.scale, 1);
+
+        let separate = ExoFile::parse(
+            b"[exedit]\nrate=30000/1001\nscale=1001\nrate=24000\nrate=1/0\nrate=NaN\n",
+        )
+        .unwrap();
+        assert_eq!(separate.header.fps(), 24_000.0 / 1001.0);
+        assert_eq!(separate.header.scale, 1001);
     }
 
     #[test]

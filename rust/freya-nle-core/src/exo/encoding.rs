@@ -28,6 +28,22 @@ pub enum TextEncoding {
 }
 
 impl TextEncoding {
+    /// Resolves the legacy Windows code pages supported by the ExEdit readers.
+    pub fn from_legacy_code_page(code_page: i64) -> Option<Self> {
+        match code_page {
+            932 => Some(Self::ShiftJis),
+            936 => Some(Self::Gbk),
+            _ => None,
+        }
+    }
+
+    pub(super) fn legacy_code_page(self) -> Option<i64> {
+        match self {
+            Self::ShiftJis => Some(932),
+            Self::Gbk => Some(936),
+            Self::Utf8 => None,
+        }
+    }
     /// Picks the encoding that decodes `bytes` with the fewest unmapped sequences.
     ///
     /// Valid UTF-8 wins outright. Otherwise GBK and Shift-JIS are both attempted and the
@@ -38,6 +54,11 @@ impl TextEncoding {
         if std::str::from_utf8(bytes).is_ok() {
             return Self::Utf8;
         }
+        Self::detect_legacy(bytes, None)
+    }
+
+    /// Detects non-UTF-8 input, using the known package code page to break ties.
+    pub(super) fn detect_legacy(bytes: &[u8], preferred: Option<Self>) -> Self {
         let gbk = Self::Gbk.decode_scored(bytes);
         let shift_jis = Self::ShiftJis.decode_scored(bytes);
         if gbk.invalid != shift_jis.invalid {
@@ -46,6 +67,9 @@ impl TextEncoding {
             } else {
                 Self::ShiftJis
             };
+        }
+        if let Some(encoding @ (Self::Gbk | Self::ShiftJis)) = preferred {
+            return encoding;
         }
         // An object file is mostly ASCII keys and numbers, so kana has to be measured
         // against the non-ASCII characters rather than the whole document: four katakana in

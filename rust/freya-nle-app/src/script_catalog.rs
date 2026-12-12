@@ -1,6 +1,8 @@
 //! Read-only catalog of metadata and motion scripts in an AviUtl package.
 
-use freya_nle_core::exo::{ExoFilter, MAX_SCRIPT_BYTES, ScriptEntry, ScriptFile, ScriptFormat};
+use freya_nle_core::exo::{
+    ExoFilter, MAX_SCRIPT_BYTES, ScriptEntry, ScriptFile, ScriptFormat, TextEncoding,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -63,29 +65,42 @@ impl RegisteredScript {
 pub struct ScriptCatalog {
     files: BTreeMap<Kind, BTreeMap<String, RegisteredScript>>,
     module_root: Option<PathBuf>,
+    classic_encoding: Option<TextEncoding>,
+    directory_limit_reached: bool,
 }
 
 impl ScriptCatalog {
     /// Reads the package root, its `script` directory and one level of script subdirectories.
-    /// For a duplicate of the same kind and stem, prefer the classic extension and then
-    /// the first candidate in directory order. Directory symlinks are not followed.
     pub fn scan(root: &Path) -> Self {
-        let mut catalog = Self::default();
-        let mut candidates = Vec::new();
-        let mut visited = 0;
+        Self::scan_with_classic_encoding(root, None)
+    }
+
+    /// Uses the given encoding for classic scripts, or detects their encoding when unset.
+    /// Directory symlinks are not followed. Discovery takes up to 4,096 items in filesystem
+    /// enumeration order. Duplicate precedence (classic before ExEdit2, then sorted by
+    /// filename within each directory) applies only to the discovered candidates.
+    pub fn scan_with_classic_encoding(root: &Path, classic_encoding: Option<TextEncoding>) -> Self {
+        let mut catalog = Self {
+            classic_encoding,
+            ..Self::default()
+        };
+        let mut discovery = Discovery::new(MAX_DIRECTORY_ITEMS);
         let script_dir = root.join("script");
         if std::fs::symlink_metadata(&script_dir).is_ok_and(|metadata| metadata.is_dir()) {
-            add_candidates(&script_dir, true, &mut visited, &mut candidates);
+            discovery.scan(&script_dir, true);
             catalog.module_root = script_dir.canonicalize().ok();
         }
-        add_candidates(root, false, &mut visited, &mut candidates);
+        discovery.scan(root, false);
+        catalog.directory_limit_reached = discovery.truncated;
         if catalog.module_root.is_none() {
             catalog.module_root = root.canonicalize().ok();
         }
         // Stable sort gives classic files priority even across directories or extension case.
-        candidates.sort_by_key(|candidate| candidate.2 == ScriptFormat::ExEdit2);
+        discovery
+            .candidates
+            .sort_by_key(|candidate| candidate.2 == ScriptFormat::ExEdit2);
         let mut remaining = MAX_CATALOG_BYTES;
-        for (path, kind, format) in candidates {
+        for (path, kind, format) in discovery.candidates {
             let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -100,7 +115,8 @@ impl ScriptCatalog {
                 continue;
             };
             remaining -= bytes.len() as u64;
-            let (file, source) = ScriptFile::parse_with_source(&bytes, format);
+            let (file, source) =
+                ScriptFile::parse_with_classic_encoding(&bytes, format, classic_encoding);
             if file.entries.is_empty() {
                 continue;
             }
@@ -168,6 +184,16 @@ impl ScriptCatalog {
     pub(crate) fn module_root(&self) -> Option<&Path> {
         self.module_root.as_deref()
     }
+
+    pub(crate) fn classic_encoding(&self) -> Option<TextEncoding> {
+        self.classic_encoding
+    }
+
+    pub(crate) fn discovery_warning(&self) -> Option<String> {
+        self.directory_limit_reached.then(|| {
+            format!("ExEdit script discovery stopped at the {MAX_DIRECTORY_ITEMS}-item limit; some scripts may be missing")
+        })
+    }
 }
 
 fn split_name(name: &str) -> (Option<&str>, &str) {
@@ -177,33 +203,51 @@ fn split_name(name: &str) -> (Option<&str>, &str) {
         })
 }
 
-fn add_candidates(
-    directory: &Path,
-    descend: bool,
-    visited: &mut usize,
-    candidates: &mut Vec<(PathBuf, Kind, ScriptFormat)>,
-) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries
-        .take(MAX_DIRECTORY_ITEMS.saturating_sub(*visited))
-        .flatten()
-        .collect();
-    *visited += entries.len();
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+struct Discovery {
+    remaining: usize,
+    truncated: bool,
+    candidates: Vec<(PathBuf, Kind, ScriptFormat)>,
+}
+
+impl Discovery {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            truncated: false,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn scan(&mut self, directory: &Path, descend: bool) {
+        if self.truncated {
+            return;
+        }
+        let Ok(mut entries) = std::fs::read_dir(directory) else {
+            return;
         };
-        let path = entry.path();
-        if file_type.is_dir() && descend {
-            add_candidates(&path, false, visited, candidates);
-        } else if file_type.is_file()
-            && let Some(extension) = path.extension().and_then(|ext| ext.to_str())
-            && let Some((kind, format)) = Kind::from_extension(&extension.to_ascii_lowercase())
-        {
-            candidates.push((path, kind, format));
+        let mut discovered = Vec::new();
+        // A single lookahead distinguishes exactly hitting the cap from omitting items.
+        for entry in entries.by_ref().take(self.remaining) {
+            self.remaining -= 1;
+            if let Ok(entry) = entry {
+                discovered.push(entry);
+            }
+        }
+        self.truncated = self.remaining == 0 && entries.next().is_some();
+        discovered.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in discovered {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() && descend {
+                self.scan(&path, false);
+            } else if file_type.is_file()
+                && let Some(extension) = path.extension().and_then(|ext| ext.to_str())
+                && let Some((kind, format)) = Kind::from_extension(&extension.to_ascii_lowercase())
+            {
+                self.candidates.push((path, kind, format));
+            }
         }
     }
 }
@@ -211,9 +255,9 @@ fn add_candidates(
 /// Builds a script catalog from the settings, for an import that wants script metadata.
 ///
 /// The settings key `aviutlPackageRoot` holds the path to an AviUtl package — the
-/// directory that contains `exedit.auf` and the `script` folder. `None` (unset, not a
-/// directory, or a directory with no scripts) imports without metadata, which is exactly
-/// what the importer did before this catalog existed.
+/// directory that contains `exedit.auf` and the `script` folder. Optionally set
+/// `aviutlPackageCodePage` to 932 or 936 for the package's classic scripts. A scan
+/// cut short by the directory limit is reported even if it finds no scripts.
 pub fn catalog_from_settings(settings: &crate::settings::SettingsStore) -> Option<ScriptCatalog> {
     let root = settings
         .value("aviutlPackageRoot")
@@ -222,8 +266,12 @@ pub fn catalog_from_settings(settings: &crate::settings::SettingsStore) -> Optio
     if !root.is_absolute() || !root.is_dir() {
         return None;
     }
-    let catalog = ScriptCatalog::scan(root);
-    (catalog.file_count() > 0).then_some(catalog)
+    let classic_encoding = settings
+        .value("aviutlPackageCodePage")
+        .and_then(|value| value.as_i64())
+        .and_then(TextEncoding::from_legacy_code_page);
+    let catalog = ScriptCatalog::scan_with_classic_encoding(root, classic_encoding);
+    (catalog.file_count() > 0 || catalog.directory_limit_reached).then_some(catalog)
 }
 
 #[cfg(test)]
@@ -289,6 +337,25 @@ mod tests {
                 .label,
             "Amount"
         );
+    }
+
+    #[test]
+    fn directory_scan_reports_omissions_not_an_exact_fit() {
+        let package = tempfile::tempdir().unwrap();
+        let addon = package.path().join("addon");
+        fs::create_dir(&addon).unwrap();
+        fs::write(package.path().join("root.tra"), "return 1").unwrap();
+        fs::write(addon.join("nested.tra"), "return 2").unwrap();
+        let mut full = Discovery::new(3);
+        full.scan(package.path(), true);
+        assert_eq!(full.candidates.len(), 2);
+        assert!(!full.truncated);
+
+        let mut limited = Discovery::new(2);
+        limited.scan(package.path(), true);
+        assert_eq!(limited.candidates.len(), 1);
+        assert_eq!(limited.candidates[0].0, package.path().join("root.tra"));
+        assert!(limited.truncated);
     }
 
     #[test]

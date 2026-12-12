@@ -111,7 +111,14 @@ cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-media -p freya-
 # Installed Carla libraries. The plugin-processing test also needs AVIQTL_CARLA_TEST_LADSPA.
 cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-carla -- --ignored
 # Set AVIUTL_SAMPLES to an AviUtl installation with .exo files to check import structure.
-cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-app --test exo_samples -- --ignored
+cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-app --test exo_samples \
+  shipped_object_files_import_without_losing_objects -- --ignored --exact
+# Set AVIUTL_SAMPLES to an AviUtl or AviUtl2 package with script files.
+cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-app --test exo_samples \
+  script_files_parse_and_register_their_entries -- --ignored --exact
+# Set AVIUTL_SAMPLES to the AviUtl CN package with the extended uf_easing scripts.
+cargo test --manifest-path rust/Cargo.toml --locked -p freya-nle-app --test exo_samples \
+  uf_easing_exponential_uses_the_package_module_formula -- --ignored --exact
 ```
 
 Carla tests without its libraries remain unverified, not passed. The GPU compositing

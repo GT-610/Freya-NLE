@@ -39,6 +39,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// cap keeps a malformed or hostile path from allocating without bound.
 pub const MAX_OBJECT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Bounds the optional script descriptions copied into placeholders in one import.
+const SCRIPT_METADATA_BUDGET: usize = 8 * 1024 * 1024;
+
 /// Reads and parses an AviUtl object file from disk.
 pub fn load_object_file(path: &std::path::Path) -> Result<ExoFile, String> {
     let bytes = crate::file_io::read_bounded(path, MAX_OBJECT_FILE_BYTES)
@@ -97,7 +100,9 @@ pub struct ImportReport {
     /// Filters and objects preserved as disabled placeholders. This counts items, not
     /// objects: one translated object can carry several preserved filters.
     pub placeholders: usize,
-    /// Human-readable notes, one per approximated or preserved item.
+    /// Resolved placeholders whose optional script descriptions exceeded the import budget.
+    pub script_descriptions_omitted: usize,
+    /// Human-readable notes about the import and preserved or approximated items.
     pub notes: Vec<String>,
 }
 
@@ -190,6 +195,10 @@ pub fn plan_import_with_scripts(
         scripts,
         motion_budget: MotionBudget::default(),
         motion_fallbacks: Cell::new(0),
+        script_metadata: ScriptMetadataBudget {
+            remaining: Cell::new(SCRIPT_METADATA_BUDGET),
+            omitted: Cell::new(0),
+        },
     };
     let maximum_layer = placement.maximum_layers.clamp(1, 512) - 1;
     for (index, object) in file.objects.iter().enumerate() {
@@ -219,12 +228,22 @@ pub fn plan_import_with_scripts(
         outcome.report.objects += 1;
         outcome.clips.push(clip);
     }
-    let fallbacks = context.motion_fallbacks.get();
-    if fallbacks > 0 {
-        outcome.report.notes.push(format!(
-            "{fallbacks} ExEdit script motion(s) could not be evaluated and use fallback interpolation"
+    let mut warnings = Vec::new();
+    warnings.extend(scripts.and_then(ScriptCatalog::discovery_warning));
+    let omitted = context.script_metadata.omitted.get();
+    outcome.report.script_descriptions_omitted = omitted;
+    if omitted > 0 {
+        warnings.push(format!(
+            "ExEdit script descriptions omitted from {omitted} placeholder(s) due to the import metadata limit; original values were kept"
         ));
     }
+    let fallbacks = context.motion_fallbacks.get();
+    if fallbacks > 0 {
+        warnings.push(format!(
+            "{fallbacks} ExEdit script motion(s) imported with fallback interpolation"
+        ));
+    }
+    outcome.report.notes.splice(0..0, warnings);
     resolve_overlaps(document, scene.id, &mut outcome);
     outcome
 }
@@ -669,12 +688,10 @@ fn placeholder_note(display: &str, script: Option<&str>) -> String {
 
 /// Preserves an object or filter this build cannot translate.
 ///
-/// `script` is the parameter metadata of the ExEdit script entry the filter names, when the
-/// script catalog resolved it. Its labels, ranges, and defaults ride along as
-/// `exoScriptParams`, so the object settings panel can show what the numbers mean. The raw
-/// `track0` values stay under `exoTracks`: the script metadata describes the controls, the
-/// filter values are what this object had them set to.
-fn placeholder_effect(filter: &ExoFilter, script: Option<&ScriptEntry>) -> EffectDocument {
+/// `script_parameters` carries the resolved entry's labels, ranges, and defaults as
+/// `exoScriptParams`. The raw `track0` values stay under `exoTracks`, independent of
+/// whether the optional descriptions were available or fit the import budget.
+fn placeholder_effect(filter: &ExoFilter, script_parameters: Option<Value>) -> EffectDocument {
     let display = filter.display_name();
     let mut params = Map::new();
     params.insert("exoDisplayName".to_owned(), Value::from(display));
@@ -684,9 +701,7 @@ fn placeholder_effect(filter: &ExoFilter, script: Option<&ScriptEntry>) -> Effec
     if let Some(parameter) = filter.script_parameter() {
         params.insert("exoScriptParameter".to_owned(), Value::from(parameter));
     }
-    if let Some(entry) = script
-        && let Some(described) = describe_script_parameters(entry)
-    {
+    if let Some(described) = script_parameters {
         params.insert("exoScriptParams".to_owned(), described);
     }
     let tracks = filter
@@ -740,13 +755,66 @@ fn placeholder_effect(filter: &ExoFilter, script: Option<&ScriptEntry>) -> Effec
     }
 }
 
+#[derive(Debug)]
+struct ScriptMetadataBudget {
+    remaining: Cell<usize>,
+    omitted: Cell<usize>,
+}
+
+impl ScriptMetadataBudget {
+    fn describe(&self, entry: &ScriptEntry) -> Option<Value> {
+        if !entry.has_parameters() {
+            return None;
+        }
+        if let Some(remaining) = self.charge(entry) {
+            self.remaining.set(remaining);
+            Some(describe_script_parameters(entry))
+        } else {
+            // Stop checking sizes once exhausted, even if the same large entry recurs.
+            self.remaining.set(0);
+            self.omitted.set(self.omitted.get() + 1);
+            None
+        }
+    }
+
+    fn charge(&self, entry: &ScriptEntry) -> Option<usize> {
+        let controls = entry.tracks.len()
+            + entry.checks.len()
+            + entry.dialog.len()
+            + usize::from(entry.color.is_some())
+            + usize::from(entry.file)
+            + usize::from(entry.param.is_some());
+        // Allow for object/key overhead and up to six JSON bytes per source byte
+        // (escaped control characters). Check before cloning strings or building Values.
+        let remaining = self.remaining.get().checked_sub(512 * controls)?;
+        entry
+            .tracks
+            .iter()
+            .map(|track| track.lua_name.len() + track.label.len() + track.zero_label.len())
+            .chain(
+                entry
+                    .checks
+                    .iter()
+                    .map(|check| check.lua_name.len() + check.label.len()),
+            )
+            .chain(
+                entry
+                    .dialog
+                    .iter()
+                    .map(|param| param.lua_name.len() + param.label.len() + param.default.len()),
+            )
+            .chain(entry.param.iter().map(String::len))
+            .try_fold(remaining, |remaining, len| remaining.checked_sub(6 * len))
+    }
+}
+
 /// Serializes a script entry's parameter model for the placeholder's `exoScriptParams`.
 ///
 /// Every control carries its Lua name (how the object file stores the value), its label,
 /// and everything the settings panel needs to present it: minimum, maximum, default, step,
 /// and for dialog items the widget kind and default expression. The slider multiplier
 /// is metadata, not a conversion of the stored value.
-fn describe_script_parameters(entry: &ScriptEntry) -> Option<Value> {
+fn describe_script_parameters(entry: &ScriptEntry) -> Value {
     let mut controls = Vec::new();
     for track in &entry.tracks {
         let mut control = Map::new();
@@ -811,7 +879,7 @@ fn describe_script_parameters(entry: &ScriptEntry) -> Option<Value> {
         control.insert("default".to_owned(), Value::from(param.clone()));
         controls.push(Value::Object(control));
     }
-    (!controls.is_empty()).then_some(Value::Array(controls))
+    Value::Array(controls)
 }
 
 /// Keeps every source key on a translated effect.
@@ -842,6 +910,7 @@ struct ImportContext<'a> {
     scripts: Option<&'a ScriptCatalog>,
     motion_budget: MotionBudget,
     motion_fallbacks: Cell<usize>,
+    script_metadata: ScriptMetadataBudget,
 }
 
 struct FilterContext<'a> {
@@ -852,12 +921,12 @@ struct FilterContext<'a> {
 
 impl FilterContext<'_> {
     fn placeholder(&self, filter: &ExoFilter) -> EffectDocument {
-        placeholder_effect(
-            filter,
-            self.import
-                .scripts
-                .and_then(|scripts| scripts.resolve_filter(filter)),
-        )
+        let description = self
+            .import
+            .scripts
+            .and_then(|scripts| scripts.resolve_filter(filter))
+            .and_then(|entry| self.import.script_metadata.describe(entry));
+        placeholder_effect(filter, description)
     }
 
     fn motion(&self, track: &TrackValue, scalar: bool) -> ImportedMotion {
@@ -891,6 +960,7 @@ impl FilterContext<'_> {
             let context = MotionContext {
                 module_dir: Some(directory),
                 module_root: scripts.module_root(),
+                module_encoding: scripts.classic_encoding(),
                 param,
                 start: track.start,
                 end,
@@ -1599,6 +1669,7 @@ mod tests {
             objects: 3,
             translated: 2,
             placeholders: 1,
+            script_descriptions_omitted: 0,
             notes: vec![
                 "动画效果: preserved".to_owned(),
                 "自定义物件: preserved".to_owned(),
@@ -2030,6 +2101,44 @@ mod tests {
     }
 
     #[test]
+    fn an_import_bounds_repeated_descriptions_without_losing_raw_values() {
+        let package = tempfile::tempdir().unwrap();
+        let label = "x".repeat(SCRIPT_METADATA_BUDGET / 10);
+        std::fs::write(
+            package.path().join("large.obj"),
+            format!("--track0:{label},0,100,10\n--check0:Enabled,0\n"),
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let mut data = "[exedit]\n".to_owned();
+        for index in 0..3 {
+            data.push_str(&format!(
+                "[{index}]\nstart={frame}\nend={frame}\nlayer=1\n[{index}.0]\n_name=カスタムオブジェクト\nname=large\ntrack0=12.5\ncheck0=1\n",
+                frame = index + 1,
+            ));
+        }
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.placeholders, 3);
+        assert!(outcome.report.notes[0].contains("omitted from 2 placeholder(s)"));
+        for (index, clip) in outcome.clips.iter().enumerate() {
+            let params = &clip.effects[0].params;
+            assert_eq!(params.contains_key("exoScriptParams"), index == 0);
+            assert_eq!(params["exoTracks"]["track0"], "12.5");
+            assert_eq!(params["exoChecks"]["check0"], "1");
+        }
+    }
+
+    #[test]
     fn without_a_script_catalog_placeholders_keep_the_previous_shape() {
         let (catalog, _) = EffectCatalog::load();
         let file = ExoFile::parse(&sample()).expect("sample object file");
@@ -2121,7 +2230,8 @@ mod tests {
     }
 
     #[test]
-    fn a_short_motion_uses_package_modules_and_exedit_units_before_mapping() {
+    fn a_short_motion_uses_package_code_page_and_exedit_units_before_mapping() {
+        use crate::settings::SettingsStore;
         use freya_nle_core::api::evaluate_keyframe_track;
         let package = tempfile::tempdir().unwrap();
         let script = package.path().join("script");
@@ -2130,22 +2240,33 @@ mod tests {
         std::fs::write(script.join("math_helper.lua"), "error('wrong module')\n").unwrap();
         std::fs::write(
             addon.join("math_helper.lua"),
-            "return {delta = require('timing.delta')['ひらがな']}\n",
+            "return {delta = require('timing.delta')['振幅']}\n",
         )
         .unwrap();
         std::fs::create_dir(script.join("timing")).unwrap();
         std::fs::write(
             script.join("timing/delta.lua"),
-            // The key in this module is `ひらがな` encoded as CP932, unlike the caller.
-            b"assert(not io and not os and not loadfile and not dofile)\nreturn {['\x82\xd0\x82\xe7\x82\xaa\x82\xc8'] = 20}\n",
+            // The key is `振幅` in CP932; it would be misread as GBK without the setting.
+            b"assert(not io and not os and not loadfile and not dofile)\nreturn {['\x90\x55\x95\x9d'] = 20}\n",
         )
         .unwrap();
-        std::fs::write(addon.join("curve.tra"), "--param:2\nlocal n = require('math_helper').delta\nreturn obj.getpoint(0) + n * obj.getpoint('param') * obj.getpoint('time')\n").unwrap();
+        std::fs::write(addon.join("curve.tra"), b"@\x90\x55\x95\x9d\n--param:2\nlocal n = require('math_helper').delta\nreturn obj.getpoint(0) + n * obj.getpoint('param') * obj.getpoint('time')\n").unwrap();
+        let settings_file = package.path().join("settings.json");
+        std::fs::write(
+            &settings_file,
+            json!({
+                "aviutlPackageRoot": package.path(),
+                "aviutlPackageCodePage": 932,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (settings, _) = SettingsStore::load_from(settings_file, Map::new());
+        let scripts = crate::script_catalog::catalog_from_settings(&settings).unwrap();
         let (catalog, _) = EffectCatalog::load();
-        let scripts = ScriptCatalog::scan(package.path());
         // 4-frame overlay, whose endpoints are both 20% transparency. The Lua result
         // is not constant, and its source values are in percent, not Freya opacity.
-        let data = "[exedit]\nrate=20000\nscale=1000\n[0]\nstart=1\nend=4\nlayer=1\n[0.0]\n_name=図形\n[0.1]\n_name=標準描画\n透明度=20,20,15@curve@curve\n";
+        let data = "[exedit]\nrate=20000\nscale=1000\n[0]\nstart=1\nend=4\nlayer=1\n[0.0]\n_name=図形\n[0.1]\n_name=標準描画\n透明度=20,20,15@振幅@curve\n";
         let file = ExoFile::parse(data.as_bytes()).unwrap();
         let outcome = plan_import_with_scripts(
             &file,
@@ -2174,7 +2295,7 @@ mod tests {
             assert!((actual - expected).abs() < 1e-9, "frame {frame}: {actual}");
         }
         assert_eq!(track.unwrap()["points"].as_array().unwrap().len(), 3);
-        assert_eq!(effect.params["exo_透明度"], "20,20,15@curve@curve");
+        assert_eq!(effect.params["exo_透明度"], "20,20,15@振幅@curve");
     }
 
     #[test]
@@ -2254,7 +2375,7 @@ mod tests {
                 .report
                 .notes
                 .iter()
-                .any(|note| note.contains("use fallback interpolation"))
+                .any(|note| note.contains("imported with fallback interpolation"))
         );
     }
 
