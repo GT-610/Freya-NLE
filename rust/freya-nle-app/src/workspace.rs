@@ -7420,6 +7420,82 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_running_scripts_flat_parameter_reaches_the_bake() {
+        // A script object with the flat value the importer writes; the ordinary
+        // parameter edit changes it, and the bake's script plan sees the new value.
+        let mut workspace = test_workspace_with_script_clip();
+        workspace.switch_scene(2);
+        workspace.selection.replace([3]);
+        let clip_id = 3;
+        let effect_index = 1;
+
+        let edited = workspace.set_effect_parameter_at_frame(
+            effect_index,
+            "track0",
+            0,
+            serde_json::json!(9.0),
+        );
+        assert!(edited, "the parameter edit applied");
+        let clip = workspace
+            .document()
+            .clips
+            .iter()
+            .find(|clip| clip.id == clip_id)
+            .expect("script clip");
+        let effect = &clip.effects[effect_index];
+        assert_eq!(effect.params["track0"], serde_json::json!(9.0));
+
+        let document = workspace.document();
+        let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(
+            &document,
+            2,
+        )
+        .expect("scene exists");
+        let frame = plan.evaluate(0);
+        let script = frame.layers[0]
+            .script
+            .as_ref()
+            .expect("script plan present");
+        assert_eq!(script.tracks, [("track0".to_owned(), 9.0)]);
+    }
+
+    /// A workspace whose scene-2 clip 3 is an imported script object.
+    fn test_workspace_with_script_clip() -> WorkspaceModel {
+        let state = TimelineState::from_json(
+            br#"{
+                "version": 3,
+                "settings": {"width": 1920, "height": 1080, "fps": 60, "sampleRate": 48000},
+                "scenes": [
+                    {"id": 1, "name": "Root", "duration": 300},
+                    {"id": 2, "name": "Scene 2", "duration": 180}
+                ],
+                "clips": [
+                    {"id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 20, "layer": 0},
+                    {"id": 2, "sceneId": 1, "type": "text", "start": 30, "duration": 20, "layer": 1},
+                    {"id": 3, "sceneId": 2, "type": "aviutl_script", "start": 0, "duration": 30, "layer": 0,
+                     "effects": [
+                        {"id": "transform", "params": {"x": 0, "opacity": 1}},
+                        {"id": "aviutl_script", "params": {
+                            "exoTracks": {"track0": "4"},
+                            "track0": 4.0,
+                            "scriptBody": "obj.load(\"figure\",\"\u5186\",0xffffff,obj.track0)"
+                        }}
+                     ]}
+                ]
+            }"#,
+        )
+        .expect("script workspace fixture loads");
+        let document = state.snapshot();
+        WorkspaceModel::new(ProjectSession {
+            state,
+            document,
+            path: None,
+            media_directory: None,
+            dirty: false,
+        })
+    }
+
+    #[test]
     fn a_fragment_export_writes_every_clip_the_selection_holds() {
         let mut workspace = workspace();
         // Scene 1 holds a rect and a text clip. An object file cannot hold the rect, because

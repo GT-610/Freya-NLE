@@ -820,6 +820,34 @@ impl ScriptMetadataBudget {
     }
 }
 
+
+/// Writes a script effect's trackbar and checkbox values as plain, typed parameters
+/// (`track0`, `check0`) beside the raw preserved `exoTracks`/`exoChecks` maps. The
+/// standard settings editor addresses parameters by their flat name, so this is what
+/// makes a running script's controls editable — and keyframable.
+fn write_flat_script_params(params: &mut Map<String, Value>, filter: &ExoFilter) {
+    for (key, value) in &filter.entries {
+        let kind = if key.starts_with("track") {
+            0
+        } else if key.starts_with("check") {
+            1
+        } else {
+            continue;
+        };
+        let stored = match kind {
+            0 => value.parse::<f64>().ok().filter(|v| v.is_finite()).map(Value::from),
+            _ => match value.as_str() {
+                "1" | "true" => Some(Value::Bool(true)),
+                "0" | "false" | "" => Some(Value::Bool(false)),
+                _ => None,
+            },
+        };
+        if let Some(stored) = stored {
+            params.insert(key.clone(), stored);
+        }
+    }
+}
+
 /// Composes the `--dialog` value block an ExEdit object carries: every dialog
 /// variable with the value the object file stored, or the entry's declared default
 /// when it stored none. ExEdit sets these as globals before the script runs.
@@ -1072,6 +1100,7 @@ impl FilterContext<'_> {
         if let Some(dialog) = compose_dialog(entry, filter) {
             params.insert("scriptDialog".to_owned(), Value::from(dialog));
         }
+        write_flat_script_params(&mut params, filter);
         params.insert(
             "scriptModuleDir".to_owned(),
             Value::from(directory.to_string_lossy().into_owned()),
@@ -1152,6 +1181,7 @@ impl FilterContext<'_> {
             params.insert("scriptDialog".to_owned(), Value::from(dialog));
         }
         params.insert("scriptBody".to_owned(), Value::from(body));
+        write_flat_script_params(&mut params, filter);
         params.insert(
             "scriptModuleDir".to_owned(),
             Value::from(directory.to_string_lossy().into_owned()),
@@ -2521,6 +2551,9 @@ mod tests {
         assert_eq!(clip.effects[0].id, "transform");
         assert_eq!(clip.effects[1].id, "aviutl_script");
         assert_eq!(clip.effects[1].params["exoTracks"]["track0"], "15");
+        // The flat, typed value sits beside the raw one: the standard editor writes
+        // these, which is also what the bake reads first.
+        assert_eq!(clip.effects[1].params["track0"], 15.0);
 
         // The bake carries the script with the clip's timing, and one evaluation of
         // the imported body draws the figure with the file's track value.

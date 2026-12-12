@@ -2082,6 +2082,41 @@ fn counter_text(
     )
 }
 
+
+/// A script effect's track and check values at this frame: the flat, typed
+/// parameters first — these are what the settings editor writes and what a keyframed
+/// script parameter evaluates through — then any raw `exoTracks`/`exoChecks` entry the
+/// flat form has not replaced.
+type ScriptTrackValues = (Vec<(String, f64)>, Vec<(String, bool)>);
+
+fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
+    let mut tracks = Vec::new();
+    let mut checks = Vec::new();
+    for (name, value) in &effect.params {
+        if name == "exoTracks" || name == "exoChecks" {
+            continue;
+        }
+        if let Some(number) = value.as_f64() && name.starts_with("track") {
+            tracks.push((name.clone(), number));
+        } else if let Some(flag) = value.as_bool() && name.starts_with("check") {
+            checks.push((name.clone(), flag));
+        }
+    }
+    let nested = effect.params.get("exoTracks");
+    let nested_checks = effect.params.get("exoChecks");
+    for (name, number) in script_track_values(nested) {
+        if !tracks.iter().any(|(key, _)| key == &name) {
+            tracks.push((name, number));
+        }
+    }
+    for (name, flag) in script_check_values(nested_checks) {
+        if !checks.iter().any(|(key, _)| key == &name) {
+            checks.push((name, flag));
+        }
+    }
+    (tracks, checks)
+}
+
 /// Trackbar values off a script effect's `exoTracks`. Object files store every value
 /// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as
 /// often as 15; both read the same here.
@@ -2176,6 +2211,7 @@ fn animation_script_transform(
             continue;
         }
         let dialog = value("scriptDialog").and_then(Value::as_str);
+        let (tracks, checks) = script_values_at_frame(effect);
         let context = crate::exo::ScriptDrawContext {
             base: Some(&base),
             module_dir: value("scriptModuleDir").and_then(Value::as_str).map(std::path::Path::new),
@@ -2183,8 +2219,8 @@ fn animation_script_transform(
             module_encoding: value("scriptModuleCodePage")
                 .and_then(Value::as_i64)
                 .and_then(crate::exo::TextEncoding::from_legacy_code_page),
-            tracks: &script_track_values(value("exoTracks")),
-            checks: &script_check_values(value("exoChecks")),
+            tracks: &tracks,
+            checks: &checks,
             param: value("exoScriptParameter").and_then(Value::as_str),
             dialog,
             frame: inputs.frame,
@@ -2243,8 +2279,7 @@ fn script_render_plan(
     }
     let effect = effects.iter().find(|effect| effect.id == clip_type)?;
     let value = |name| effect.params.get(name);
-    let tracks = script_track_values(value("exoTracks"));
-    let checks = script_check_values(value("exoChecks"));
+    let (tracks, checks) = script_values_at_frame(effect);
     let script_name = match value("exoScript") {
         Some(Value::String(name)) => name.clone(),
         _ => String::new(),
