@@ -5,6 +5,16 @@ All notable changes to Freya NLE are documented in this file.
 ## [Unreleased]
 
 ### Added
+- ExEdit custom-object scripts run. A `.exo` object whose own filter is
+  カスタムオブジェクト / 自定义物件 imports as a running script clip when the
+  configured AviUtl package carries its script: per-frame Lua 5.1 evaluation in a
+  budgeted sandbox (the contract the `.tra` motion runtime proved), the draws
+  rasterized to a scene-sized texture under the object's own transform and effect
+  stack. Figures, text through `obj.setfont`, multiple draws, per-draw blend modes,
+  and deterministic `obj.rand` are carried; unsupported APIs (`obj.getvalue`,
+  `obj.drawpoly`, pixel access, media loads, ExEdit2 scripts) fail the layer with a
+  named error instead of guessing, and animation-effect scripts still import as
+  placeholders.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and
