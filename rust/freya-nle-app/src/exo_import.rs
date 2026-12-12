@@ -646,6 +646,10 @@ fn translate_filter(
 ) -> EffectDocument {
     let display = filter.display_name();
     let Some(mapping): Option<&FilterMapping> = filter_mapping(display) else {
+        if let Some(effect) = context.animation_script(filter) {
+            report.scripts += 1;
+            return effect;
+        }
         report.placeholders += 1;
         report
             .notes
@@ -1095,6 +1099,85 @@ impl FilterContext<'_> {
                 filter.display_name().to_owned()
             },
             // A disabled object stays off; the script runs only when the object is on.
+            enabled: !filter.is_disabled(),
+            params,
+            keyframes: None,
+            extra: BTreeMap::new(),
+        })
+    }
+
+    /// Builds the effect document for an animation-effect filter whose script the
+    /// catalog carries: the body travels with the effect, together with its track and
+    /// check values and the module roots, exactly as a script object's does.
+    fn animation_script(&self, filter: &ExoFilter) -> Option<EffectDocument> {
+        if !matches!(
+            filter.display_name(),
+            "アニメーション効果" | "动画效果" | "動畫效果"
+        ) {
+            return None;
+        }
+        let scripts = self.import.scripts?;
+        let (entry, body, directory) = scripts.animation_script(filter)?;
+        let description = self.import.script_metadata.describe(entry);
+        let mut params = Map::new();
+        params.insert("exoDisplayName".to_owned(), Value::from(filter.display_name()));
+        if let Some(script) = filter.script_name() {
+            params.insert("exoScript".to_owned(), Value::from(script));
+        }
+        if let Some(parameter) = filter.script_parameter() {
+            params.insert("exoScriptParameter".to_owned(), Value::from(parameter));
+        }
+        if let Some(described) = description {
+            params.insert("exoScriptParams".to_owned(), described);
+        }
+        let tracks = filter
+            .entries
+            .iter()
+            .filter(|(key, _)| key.starts_with("track"))
+            .map(|(key, value)| (key.clone(), Value::from(value.clone())))
+            .collect::<Map<_, _>>();
+        if !tracks.is_empty() {
+            params.insert("exoTracks".to_owned(), Value::Object(tracks));
+        }
+        let checks = filter
+            .entries
+            .iter()
+            .filter(|(key, _)| key.starts_with("check"))
+            .map(|(key, value)| (key.clone(), Value::from(value.clone())))
+            .collect::<Map<_, _>>();
+        if !checks.is_empty() {
+            params.insert("exoChecks".to_owned(), Value::Object(checks));
+        }
+        if let Some(dialog) = compose_dialog(entry, filter) {
+            params.insert("scriptDialog".to_owned(), Value::from(dialog));
+        }
+        params.insert("scriptBody".to_owned(), Value::from(body));
+        params.insert(
+            "scriptModuleDir".to_owned(),
+            Value::from(directory.to_string_lossy().into_owned()),
+        );
+        if let Some(root) = scripts.module_root() {
+            params.insert(
+                "scriptModuleRoot".to_owned(),
+                Value::from(root.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(code_page) = scripts
+            .classic_encoding()
+            .and_then(TextEncoding::legacy_code_page)
+        {
+            params.insert("scriptModuleCodePage".to_owned(), Value::from(code_page));
+        }
+        if filter.is_disabled() {
+            params.insert("exoDisabled".to_owned(), Value::Bool(true));
+        }
+        Some(EffectDocument {
+            id: "aviutl_anm_script".to_owned(),
+            name: if filter.display_name().is_empty() {
+                "AviUtl animation script".to_owned()
+            } else {
+                filter.display_name().to_owned()
+            },
             enabled: !filter.is_disabled(),
             params,
             keyframes: None,
@@ -2346,6 +2429,61 @@ mod tests {
             assert_eq!(params["exoTracks"]["track0"], "12.5");
             assert_eq!(params["exoChecks"]["check0"], "1");
         }
+    }
+
+    #[test]
+    fn a_resolvable_animation_effect_imports_as_a_running_script_effect() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package.path().join("script")).unwrap();
+        std::fs::write(
+            package.path().join("script/zoom.anm"),
+            "--track0:倍率,0,400,100\nobj.zoom = obj.track0 / 100\n",
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+                    [0]\nstart=1\nend=30\nlayer=1\n\
+                    [0.0]\n_name=テキスト\ntext=4F4D4F4D\nsize=2\n\
+                    [0.1]\n_name=アニメーション効果\nname=zoom\ntrack0=150\n\
+                    [0.2]\n_name=標準描画\nX=0.0\nY=0.0\n";
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, 1);
+        let clip = &outcome.clips[0];
+        // The text object keeps its own translation; the animation script takes its
+        // stack position between the object and the standard drawing.
+        let ids: Vec<&str> = clip.effects.iter().map(|effect| effect.id.as_str()).collect();
+        assert_eq!(ids, ["transform", "aviutl_anm_script", "text"]);
+        let anm = clip
+            .effects
+            .iter()
+            .find(|effect| effect.id == "aviutl_anm_script")
+            .expect("animation script effect");
+        assert_eq!(anm.params["exoTracks"]["track0"], "150");
+        assert!(anm.params["scriptBody"]
+            .as_str()
+            .is_some_and(|body| body.contains("obj.zoom")));
+
+        // One bake folds the mutation: zoom 150% halves into scale 150.
+        let mut document = empty_project();
+        document.clips = outcome.clips.clone();
+        let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(
+            &document,
+            document.scenes[0].id,
+        )
+        .expect("scene exists");
+        let frame = plan.evaluate(4);
+        let layer = frame.layers.first().expect("clip is active");
+        assert!((layer.transform.scale_percent - 150.0).abs() < 1e-6);
     }
 
     #[test]

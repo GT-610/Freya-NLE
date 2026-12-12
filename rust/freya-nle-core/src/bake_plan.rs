@@ -1386,6 +1386,9 @@ impl BakePlan {
         let selected = self.selected_clips(key);
         let mut frame_layers = Vec::new();
         let mut frame_audio = Vec::new();
+        // One instruction allowance per frame for every animation script in it, so a
+        // runaway script cannot eat the bake thread indefinitely.
+        let mut script_budget = crate::exo::ScriptDrawBudget::default();
 
         for &index in &selected {
             let clip = &mut self.clips[index];
@@ -1619,6 +1622,21 @@ impl BakePlan {
                         scene_id: self.scene_id,
                     },
                     &mut transform,
+                );
+                // An ExEdit animation script mutates the object's own transform the
+                // same way, before any group control or layer nudge.
+                animation_script_transform(
+                    &evaluated_effects,
+                    &mut transform,
+                    AnimationScriptInputs {
+                        clip_id: clip.clip_id,
+                        layer: clip.layer,
+                        frame: relative_frame,
+                        duration_frames: clip.duration_frames,
+                        fps: self.fps,
+                        screen: (self.scene_width, self.scene_height),
+                    },
+                    &mut script_budget,
                 );
                 // A text script sees and writes the object's own transform, so
                 // the group control and layer nudge are applied on top of what
@@ -2064,6 +2082,141 @@ fn counter_text(
     )
 }
 
+/// Trackbar values off a script effect's `exoTracks`. Object files store every value
+/// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as
+/// often as 15; both read the same here.
+fn script_track_values(value: Option<&Value>) -> Vec<(String, f64)> {
+    let Some(Value::Object(map)) = value else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.parse::<f64>().ok()))
+                .map(|number| (name.clone(), number))
+        })
+        .collect()
+}
+
+/// Checkbox values off a script effect's `exoChecks`, in the text and JSON forms.
+fn script_check_values(value: Option<&Value>) -> Vec<(String, bool)> {
+    let Some(Value::Object(map)) = value else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| {
+            let flag = match value {
+                Value::Bool(flag) => Some(*flag),
+                Value::Number(number) => number.as_f64().map(|number| number != 0.0),
+                // ExEdit writes checkboxes as 0/1 text.
+                Value::String(text) => match text.trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" | "" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+            flag.map(|flag| (name.clone(), flag))
+        })
+        .collect()
+}
+
+/// Facts an animation script evaluation needs.
+#[derive(Debug, Clone, Copy)]
+struct AnimationScriptInputs {
+    clip_id: i32,
+    layer: i32,
+    frame: i32,
+    duration_frames: i32,
+    fps: f64,
+    screen: (i32, i32),
+}
+
+/// Runs every `aviutl_anm_script` effect in stack order and folds what each one
+/// mutated into the layer transform: `ox…rz` add, `zoom` and `alpha` multiply, in the
+/// units ExEdit's `obj` fields document.
+///
+/// The obj table an animation script sees starts at ExEdit's animation state — offsets
+/// zero, zoom and alpha at one — and `obj.getvalue` reads the transform as accumulated
+/// so far, which is what a chained script in ExEdit sees too. An evaluation that fails
+/// or emits draws leaves the transform untouched: the effect falls back to not
+/// applying, exactly what a placeholder did.
+fn animation_script_transform(
+    effects: &[EvaluatedEffect],
+    transform: &mut EvaluatedTransform,
+    inputs: AnimationScriptInputs,
+    budget: &mut crate::exo::ScriptDrawBudget,
+) {
+    // Every script in the chain reads the same base — the object's state before any
+    // animation script ran — the way `obj.getvalue` reads the standard drawing's
+    // outputs rather than a previous script's offsets. The mutations themselves
+    // accumulate onto the transform below.
+    let base = crate::exo::ScriptBaseValues {
+        x: f64::from(transform.x),
+        y: f64::from(transform.y),
+        z: f64::from(transform.z),
+        rx: f64::from(transform.rotation_x),
+        ry: f64::from(transform.rotation_y),
+        rz: f64::from(transform.rotation_z),
+        cx: f64::from(transform.pivot_x),
+        cy: f64::from(transform.pivot_y),
+        cz: f64::from(transform.pivot_z),
+        // `obj.getvalue("zoom")` is 100-based, unlike `obj.zoom`'s 1.0.
+        zoom: f64::from(transform.scale_percent),
+        aspect: f64::from(transform.aspect),
+        alpha: f64::from(transform.opacity),
+    };
+    for effect in effects.iter().filter(|effect| effect.id == "aviutl_anm_script") {
+        let value = |name| effect.params.get(name);
+        let Some(body) = value("scriptBody").and_then(Value::as_str) else {
+            continue;
+        };
+        if body.is_empty() {
+            continue;
+        }
+        let dialog = value("scriptDialog").and_then(Value::as_str);
+        let context = crate::exo::ScriptDrawContext {
+            base: Some(&base),
+            module_dir: value("scriptModuleDir").and_then(Value::as_str).map(std::path::Path::new),
+            module_root: value("scriptModuleRoot").and_then(Value::as_str).map(std::path::Path::new),
+            module_encoding: value("scriptModuleCodePage")
+                .and_then(Value::as_i64)
+                .and_then(crate::exo::TextEncoding::from_legacy_code_page),
+            tracks: &script_track_values(value("exoTracks")),
+            checks: &script_check_values(value("exoChecks")),
+            param: value("exoScriptParameter").and_then(Value::as_str),
+            dialog,
+            frame: inputs.frame,
+            totalframe: inputs.duration_frames.max(1),
+            fps: inputs.fps,
+            screen: inputs.screen,
+            layer: inputs.layer,
+            object_id: i64::from(inputs.clip_id),
+        };
+        let Ok(output) = crate::exo::evaluate_script_draw(body, &context, budget) else {
+            continue;
+        };
+        if !output.draws.is_empty() {
+            // A script that draws replaces the object's picture rather than moving it;
+            // that path is not carried here, so the effect does not apply.
+            continue;
+        }
+        let mutation = output.transform;
+        transform.x += mutation.ox as f32;
+        transform.y += mutation.oy as f32;
+        transform.z += mutation.oz as f32;
+        transform.rotation_x += mutation.rx as f32;
+        transform.rotation_y += mutation.ry as f32;
+        transform.rotation_z += mutation.rz as f32;
+        transform.scale_percent = (transform.scale_percent
+            * mutation.zoom.max(0.0) as f32)
+            .clamp(0.0, 1.0e6);
+        transform.opacity = (transform.opacity * mutation.alpha.clamp(0.0, 1.0) as f32)
+            .clamp(0.0, 1.0);
+    }
+}
+
 /// Timing and scene facts a script plan needs, bundled to keep the extractor's
 /// signature small.
 #[derive(Debug, Clone, Copy)]
@@ -2090,42 +2243,8 @@ fn script_render_plan(
     }
     let effect = effects.iter().find(|effect| effect.id == clip_type)?;
     let value = |name| effect.params.get(name);
-    // Object files store every value as text and the importer keeps them verbatim, so
-    // a trackbar arrives as "15" as often as 15; both read the same here.
-    let track_number = |value: &Value| {
-        value
-            .as_f64()
-            .or_else(|| value.as_str().and_then(|text| text.parse::<f64>().ok()))
-    };
-    let tracks = match value("exoTracks") {
-        Some(Value::Object(map)) => map
-            .iter()
-            .filter_map(|(name, value)| {
-                track_number(value).map(|number| (name.clone(), number))
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    let check_flag = |value: &Value| match value {
-        Value::Bool(flag) => Some(*flag),
-        Value::Number(number) => number.as_f64().map(|number| number != 0.0),
-        // ExEdit writes checkboxes as 0/1 text.
-        Value::String(text) => match text.trim() {
-            "1" | "true" => Some(true),
-            "0" | "false" | "" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    };
-    let checks = match value("exoChecks") {
-        Some(Value::Object(map)) => map
-            .iter()
-            .filter_map(|(name, value)| {
-                check_flag(value).map(|flag| (name.clone(), flag))
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
+    let tracks = script_track_values(value("exoTracks"));
+    let checks = script_check_values(value("exoChecks"));
     let script_name = match value("exoScript") {
         Some(Value::String(name)) => name.clone(),
         _ => String::new(),
@@ -3945,6 +4064,118 @@ mod tests {
             .evaluate(&crate::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn animation_scripts_mutate_the_layer_transform_in_exedit_units() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1,
+                "layer": 1,
+                "startFrame": 0,
+                "durationFrames": 60,
+                "type": "video",
+                "effects": [{
+                    "id": "transform",
+                    "known": true,
+                    "params": {"x": 100, "y": 20, "scale": 200, "opacity": 0.8}
+                }, {
+                    "id": "aviutl_anm_script",
+                    "known": true,
+                    "params": {
+                        "scriptBody": "obj.ox = 30; obj.rz = 45; obj.zoom = 0.5; obj.alpha = 0.5",
+                        "exoTracks": {"track0": "10"}
+                    }
+                }]
+            }]
+        }))
+        .expect("serialize animation-script fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid animation-script plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 5 });
+        let layer = frame.layers.first().expect("clip is active");
+        // Offsets add, zoom and alpha multiply, in the units obj documents.
+        assert!((layer.transform.x - 130.0).abs() < 1e-6);
+        assert!((layer.transform.rotation_z - 45.0).abs() < 1e-6);
+        assert!((layer.transform.scale_percent - 100.0).abs() < 1e-6);
+        assert!((layer.transform.opacity - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chained_animation_scripts_see_the_accumulated_state() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1,
+                "layer": 1,
+                "startFrame": 0,
+                "durationFrames": 60,
+                "type": "video",
+                "effects": [{
+                    "id": "aviutl_anm_script",
+                    "known": true,
+                    "params": {
+                        "scriptBody": "obj.ox = obj.getvalue(\"x\") + 10",
+                        "exoTracks": {}
+                    }
+                }, {
+                    "id": "aviutl_anm_script",
+                    "known": true,
+                    "params": {
+                        "scriptBody": "obj.ox = obj.getvalue(\"x\") + 5",
+                        "exoTracks": {}
+                    }
+                }]
+            }]
+        }))
+        .expect("serialize chained animation-script fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid chained plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let layer = frame.layers.first().expect("clip is active");
+        // The second script reads the first one's result: 10 then 15.
+        assert!((layer.transform.x - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_animation_script_that_draws_or_fails_leaves_the_transform_alone() {
+        for body in [
+            "obj.load(\"figure\",\"円\",0xffffff,10)",
+            "obj.getvalue(\"pos\")",
+        ] {
+            let input = serde_json::to_vec(&json!({
+                "fps": 30.0,
+                "width": 640,
+                "height": 360,
+                "clips": [{
+                    "id": 1,
+                    "layer": 1,
+                    "startFrame": 0,
+                    "durationFrames": 60,
+                    "type": "video",
+                    "effects": [{
+                        "id": "transform",
+                        "known": true,
+                        "params": {"x": 100}
+                    }, {
+                        "id": "aviutl_anm_script",
+                        "known": true,
+                        "params": {"scriptBody": body, "exoTracks": {}}
+                    }]
+                }]
+            }))
+            .expect("serialize animation-script fixture");
+            let mut plan = BakePlan::parse(&input).expect("valid plan");
+            let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+            let layer = frame.layers.first().expect("clip is active");
+            assert!(
+                (layer.transform.x - 100.0).abs() < 1e-6,
+                "{body} changed the transform"
+            );
+        }
     }
 
     #[test]

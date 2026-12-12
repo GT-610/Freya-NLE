@@ -330,29 +330,30 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
 
     let mut entries = 0usize;
     let mut evaluated = 0usize;
+    let mut animation_entries = 0usize;
+    let mut animation_mutations = 0usize;
     let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
     let mut runtime_errors = 0usize;
     let mut runtime_samples: Vec<(String, String)> = Vec::new();
     let mut no_draws = 0usize;
     let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
-    // Classic custom-object scripts only: the package's script folders also hold
-    // binaries, helper modules, and sample exports that are not entries to run.
+    // Classic custom-object and animation scripts only: the package's script folders
+    // also hold binaries, helper modules, and sample exports that are not entries.
     let mut scripts = Vec::new();
     let script_dir = root.join("script");
+    let wanted = |path: &PathBuf| {
+        path.extension()
+            .is_some_and(|ext| ext == "obj" || ext == "anm")
+    };
     if let Ok(entries) = std::fs::read_dir(&script_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             if is_dir {
                 if let Ok(inner) = std::fs::read_dir(&path) {
-                    scripts.extend(
-                        inner
-                            .flatten()
-                            .map(|file| file.path())
-                            .filter(|path| path.extension().is_some_and(|ext| ext == "obj")),
-                    );
+                    scripts.extend(inner.flatten().map(|file| file.path()).filter(wanted));
                 }
-            } else if path.extension().is_some_and(|ext| ext == "obj") {
+            } else if wanted(&path) {
                 scripts.push(path);
             }
         }
@@ -395,11 +396,18 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 layer: 1,
                 object_id: entries as i64,
             };
+            let is_animation = path.extension().is_some_and(|ext| ext == "anm");
+            if is_animation {
+                animation_entries += 1;
+            }
             match freya_nle_core::exo::evaluate_script_draw(body, &context, &budget) {
                 Ok(output) => {
                     evaluated += 1;
                     if output.draws.is_empty() {
                         no_draws += 1;
+                        if is_animation {
+                            animation_mutations += 1;
+                        }
                     }
                 }
                 Err(freya_nle_core::exo::ScriptDrawError::Unsupported(api)) => {
@@ -418,7 +426,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
         }
     }
     eprintln!(
-        "entries: {entries}, evaluated: {evaluated} (no draws: {no_draws}), \
+        "entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
+         (no draws: {no_draws}, animation mutations: {animation_mutations}), \
          runtime errors: {runtime_errors}, unsupported: {unsupported:?}"
     );
     for (message, path) in &runtime_samples {
@@ -432,5 +441,9 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     assert!(
         evaluated * 100 >= entries * 33,
         "only {evaluated} of {entries} entries evaluate"
+    );
+    assert!(
+        animation_mutations * 100 >= animation_entries * 15,
+        "only {animation_mutations} of {animation_entries} animation entries mutate"
     );
 }
