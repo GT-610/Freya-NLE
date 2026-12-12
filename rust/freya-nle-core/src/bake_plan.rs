@@ -2082,20 +2082,38 @@ fn script_render_plan(
     }
     let effect = effects.iter().find(|effect| effect.id == clip_type)?;
     let value = |name| effect.params.get(name);
+    // Object files store every value as text and the importer keeps them verbatim, so
+    // a trackbar arrives as "15" as often as 15; both read the same here.
+    let track_number = |value: &Value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str().and_then(|text| text.parse::<f64>().ok()))
+    };
     let tracks = match value("exoTracks") {
         Some(Value::Object(map)) => map
             .iter()
             .filter_map(|(name, value)| {
-                value.as_f64().map(|number| (name.clone(), number))
+                track_number(value).map(|number| (name.clone(), number))
             })
             .collect::<Vec<_>>(),
         _ => Vec::new(),
+    };
+    let check_flag = |value: &Value| match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number.as_f64().map(|number| number != 0.0),
+        // ExEdit writes checkboxes as 0/1 text.
+        Value::String(text) => match text.trim() {
+            "1" | "true" => Some(true),
+            "0" | "false" | "" => Some(false),
+            _ => None,
+        },
+        _ => None,
     };
     let checks = match value("exoChecks") {
         Some(Value::Object(map)) => map
             .iter()
             .filter_map(|(name, value)| {
-                value.as_bool().map(|flag| (name.clone(), flag))
+                check_flag(value).map(|flag| (name.clone(), flag))
             })
             .collect::<Vec<_>>(),
         _ => Vec::new(),
@@ -3868,8 +3886,8 @@ mod tests {
                     "params": {
                         "scriptBody": "obj.load(\"figure\",\"円\",0xffffff,50)",
                         "exoScript": "设定@uf_circle",
-                        "exoTracks": {"track0": 8.0, "track1": 2.5},
-                        "exoChecks": {"check0": true},
+                        "exoTracks": {"track0": 8.0, "track1": "2.5"},
+                        "exoChecks": {"check0": "1"},
                         "exoScriptParameter": "mode=fast",
                         "scriptModuleDir": "/tmp/scripts",
                         "scriptModuleRoot": "/tmp",

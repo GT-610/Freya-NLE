@@ -130,7 +130,9 @@ fn check_import(
             outcome.clips.len()
         ));
     }
-    if outcome.report.translated + outcome.report.placeholders == 0 && !outcome.clips.is_empty() {
+    if outcome.report.translated + outcome.report.scripts + outcome.report.placeholders == 0
+        && !outcome.clips.is_empty()
+    {
         problems.push("the import reported nothing about what it did".to_owned());
     }
 
