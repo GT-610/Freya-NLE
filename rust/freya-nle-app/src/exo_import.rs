@@ -2055,6 +2055,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_package_is_reported_even_without_registered_scripts() {
+        let package = tempfile::tempdir().unwrap();
+        let root = package.path().join("missing-package");
+        let path = package.path().join("settings.json");
+        std::fs::write(&path, json!({"aviutlPackageRoot": root}).to_string()).unwrap();
+        let (settings, _) = crate::settings::SettingsStore::load_from(path, Map::new());
+        let scripts = crate::script_catalog::catalog_from_settings(&settings).unwrap();
+        assert_eq!(scripts.file_count(), 0);
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &ExoFile::parse(&sample()).unwrap(),
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert!(outcome.report.notes[0].contains("directory access error"));
+        assert!(outcome.report.notes[0].contains("missing-package"));
+        assert_eq!(
+            outcome.clips[1].effects[0].params["exoTracks"]["track0"],
+            "0.00"
+        );
+
+        // An accessible package without an optional script folder is not an error.
+        std::fs::create_dir(root).unwrap();
+        assert!(crate::script_catalog::catalog_from_settings(&settings).is_none());
+    }
+
+    #[test]
     fn a_resolved_script_gives_placeholders_real_labels_and_ranges() {
         let (catalog, _) = EffectCatalog::load();
         let (scripts, _package) = sample_script_catalog();

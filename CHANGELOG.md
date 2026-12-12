@@ -10,9 +10,9 @@ All notable changes to Freya NLE are documented in this file.
   declarations (including ExEdit2 variants) to label preserved trackbars and
   checkboxes. For a classic package with a known code page, set the optional
   `aviutlPackageCodePage` to `932` (Japanese) or `936` (Simplified Chinese).
-  Otherwise Freya detects the script encoding. The import reports when directory
-  discovery or the description budget leaves metadata out. Original values are
-  kept, and placeholders remain read-only.
+  Otherwise Freya detects the script encoding. The import reports directory
+  access errors and warns when the scan or description limit leaves metadata
+  out. Original values are kept, and placeholders remain read-only.
 - Ordinary `uf_easing` motions map their curve IDs to the corresponding native
   easing names. The other `uf_easing` modes do not treat their parameters as
   curve IDs.

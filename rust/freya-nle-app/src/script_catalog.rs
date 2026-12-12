@@ -66,7 +66,7 @@ pub struct ScriptCatalog {
     files: BTreeMap<Kind, BTreeMap<String, RegisteredScript>>,
     module_root: Option<PathBuf>,
     classic_encoding: Option<TextEncoding>,
-    directory_limit_reached: bool,
+    discovery_warning: Option<String>,
 }
 
 impl ScriptCatalog {
@@ -86,12 +86,19 @@ impl ScriptCatalog {
         };
         let mut discovery = Discovery::new(MAX_DIRECTORY_ITEMS);
         let script_dir = root.join("script");
-        if std::fs::symlink_metadata(&script_dir).is_ok_and(|metadata| metadata.is_dir()) {
-            discovery.scan(&script_dir, true);
-            catalog.module_root = script_dir.canonicalize().ok();
+        match std::fs::symlink_metadata(&script_dir) {
+            Ok(metadata) if metadata.is_dir() => {
+                discovery.scan(&script_dir, true);
+                catalog.module_root = script_dir.canonicalize().ok();
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                discovery.record_error(&script_dir, &error);
+            }
+            // The script folder is optional, and directory symlinks are not followed.
+            _ => {}
         }
         discovery.scan(root, false);
-        catalog.directory_limit_reached = discovery.truncated;
+        catalog.discovery_warning = discovery.warning();
         if catalog.module_root.is_none() {
             catalog.module_root = root.canonicalize().ok();
         }
@@ -190,9 +197,7 @@ impl ScriptCatalog {
     }
 
     pub(crate) fn discovery_warning(&self) -> Option<String> {
-        self.directory_limit_reached.then(|| {
-            format!("ExEdit script discovery stopped at the {MAX_DIRECTORY_ITEMS}-item limit; some scripts may be missing")
-        })
+        self.discovery_warning.clone()
     }
 }
 
@@ -203,43 +208,80 @@ fn split_name(name: &str) -> (Option<&str>, &str) {
         })
 }
 
+#[derive(Default)]
 struct Discovery {
-    remaining: usize,
+    limit: usize,
+    visited: usize,
     truncated: bool,
+    access_errors: usize,
+    first_error: Option<String>,
     candidates: Vec<(PathBuf, Kind, ScriptFormat)>,
 }
 
 impl Discovery {
     fn new(limit: usize) -> Self {
         Self {
-            remaining: limit,
-            truncated: false,
-            candidates: Vec::new(),
+            limit,
+            ..Self::default()
         }
+    }
+
+    fn record_error(&mut self, path: &Path, error: &std::io::Error) {
+        // Keep the report bounded even if every directory entry fails.
+        self.access_errors += 1;
+        self.first_error
+            .get_or_insert_with(|| format!("{}: {error}", path.display()));
+    }
+
+    fn warning(&self) -> Option<String> {
+        let mut reasons = Vec::new();
+        if self.truncated {
+            reasons.push(format!("reached the {}-item limit", self.limit));
+        }
+        if let Some(error) = &self.first_error {
+            reasons.push(format!(
+                "{} directory access error(s), first: {error}",
+                self.access_errors
+            ));
+        }
+        (!reasons.is_empty())
+            .then(|| format!("ExEdit script discovery incomplete: {}", reasons.join("; ")))
     }
 
     fn scan(&mut self, directory: &Path, descend: bool) {
         if self.truncated {
             return;
         }
-        let Ok(mut entries) = std::fs::read_dir(directory) else {
-            return;
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.record_error(directory, &error);
+                return;
+            }
         };
         let mut discovered = Vec::new();
-        // A single lookahead distinguishes exactly hitting the cap from omitting items.
-        for entry in entries.by_ref().take(self.remaining) {
-            self.remaining -= 1;
+        for entry in entries {
+            let entry = entry.inspect_err(|error| self.record_error(directory, error));
+            // A single lookahead distinguishes exactly hitting the cap from omitting items.
+            if self.visited == self.limit {
+                self.truncated = true;
+                break;
+            }
+            self.visited += 1;
             if let Ok(entry) = entry {
                 discovered.push(entry);
             }
         }
-        self.truncated = self.remaining == 0 && entries.next().is_some();
         discovered.sort_by_key(std::fs::DirEntry::file_name);
         for entry in discovered {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
             let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    self.record_error(&path, &error);
+                    continue;
+                }
+            };
             if file_type.is_dir() && descend {
                 self.scan(&path, false);
             } else if file_type.is_file()
@@ -256,14 +298,14 @@ impl Discovery {
 ///
 /// The settings key `aviutlPackageRoot` holds the path to an AviUtl package — the
 /// directory that contains `exedit.auf` and the `script` folder. Optionally set
-/// `aviutlPackageCodePage` to 932 or 936 for the package's classic scripts. A scan
-/// cut short by the directory limit is reported even if it finds no scripts.
+/// `aviutlPackageCodePage` to 932 or 936 for the package's classic scripts. Directory
+/// access errors and scan limits are reported even if no scripts were found.
 pub fn catalog_from_settings(settings: &crate::settings::SettingsStore) -> Option<ScriptCatalog> {
     let root = settings
         .value("aviutlPackageRoot")
         .and_then(|value| value.as_str())
         .map(Path::new)?;
-    if !root.is_absolute() || !root.is_dir() {
+    if !root.is_absolute() {
         return None;
     }
     let classic_encoding = settings
@@ -271,7 +313,7 @@ pub fn catalog_from_settings(settings: &crate::settings::SettingsStore) -> Optio
         .and_then(|value| value.as_i64())
         .and_then(TextEncoding::from_legacy_code_page);
     let catalog = ScriptCatalog::scan_with_classic_encoding(root, classic_encoding);
-    (catalog.file_count() > 0 || catalog.directory_limit_reached).then_some(catalog)
+    (catalog.file_count() > 0 || catalog.discovery_warning.is_some()).then_some(catalog)
 }
 
 #[cfg(test)]
@@ -337,6 +379,29 @@ mod tests {
                 .label,
             "Amount"
         );
+    }
+
+    #[test]
+    fn discovery_keeps_readable_scripts_and_reports_access_errors_alongside_the_limit() {
+        let package = tempfile::tempdir().unwrap();
+        let root = package.path();
+        fs::write(root.join("curve.tra"), "return 1").unwrap();
+        // Missing directories produce deterministic read_dir errors even under elevated privileges.
+        let mut discovery = Discovery::new(1);
+        discovery.scan(&root.join("missing-addon"), false);
+        discovery.scan(&root.join("another-addon"), false);
+        discovery.scan(root, false);
+        assert_eq!(discovery.candidates.len(), 1);
+        assert_eq!(discovery.candidates[0].0, root.join("curve.tra"));
+        let warning = discovery.warning().unwrap();
+        assert!(warning.contains("2 directory access error(s)"));
+        assert!(warning.contains("missing-addon"));
+        assert!(!warning.contains("item limit"));
+
+        discovery.scan(root, false);
+        let warning = discovery.warning().unwrap();
+        assert!(warning.contains("missing-addon"));
+        assert!(warning.contains("1-item limit"));
     }
 
     #[test]
