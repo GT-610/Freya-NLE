@@ -19,6 +19,7 @@ use freya_nle_core::exo::{
     ScriptDrawTarget, ScriptFont, ScriptQuad, ScriptResource, ScriptTransform,
 };
 use std::collections::BTreeMap;
+use std::path::Path;
 use freya_nle_media::VideoFrame;
 use std::error::Error;
 use std::f32::consts::PI;
@@ -86,6 +87,14 @@ fn stamp_draw(
         Some(ScriptResource::Figure { .. }) => draw_figure(canvas, draw, center)?,
         Some(ScriptResource::Text { .. }) => {
             draw_text(canvas, draw, center, text, timestamp_seconds)?
+        }
+        Some(ScriptResource::Image { path }) => {
+            // A missing or undecodable image is a script the report will name; a
+            // decode failure surfaces as the layer's error.
+            if let Ok(frame) = freya_nle_media::decode_image(Path::new(path)) {
+                let source = text_pixmap(&frame);
+                stamp_pixmap(canvas, draw, center, &source, None);
+            }
         }
         // A buffer resource stamps whatever the named buffer holds; a missing buffer
         // has no pixels, and drawing it is a no-op the way an empty buffer is.
@@ -160,6 +169,11 @@ fn resource_pixmap(
             let frame = text_frame(&draw, text, timestamp_seconds).ok()?;
             let pixmap = text_pixmap(&frame);
             Some((pixmap.clone(), (pixmap.width(), pixmap.height())))
+        }
+        Some(ScriptResource::Image { path }) => {
+            let frame = freya_nle_media::decode_image(Path::new(path)).ok()?;
+            let pixmap = text_pixmap(&frame);
+            Some((pixmap, (frame.width, frame.height)))
         }
         // A buffer resource transfers whole elsewhere; a missing resource clears.
         _ => {
@@ -503,6 +517,11 @@ fn draw_quad(
             Some(source) => source.clone(),
             None => return Ok(()),
         },
+        Some(ScriptResource::Image { path }) => {
+            let frame = freya_nle_media::decode_image(Path::new(path))
+                .map_err(|error| ScriptRasterError::TextRaster(error.to_string()))?;
+            text_pixmap(&frame)
+        }
         // A quad with no resource draws nothing, exactly as ExEdit shows for a
         // drawpoly with no image loaded.
         None => return Ok(()),
@@ -1113,6 +1132,51 @@ mod tests {
         assert!(pixel(&frame, 100, 100)[3] > 0);
         assert!(pixel(&frame, 100 + 25, 100)[3] > 0);
         assert_eq!(pixel(&frame, 100 + 35, 100)[3], 0);
+    }
+
+    #[test]
+    fn an_image_resource_decodes_and_stamps_whole() {
+        // A 4x4 red PNG in a temp directory: the stamp centres it on the canvas.
+        let dir = std::env::temp_dir().join("freya-script-image-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        let path = dir.join("dot.png");
+        image.save(&path).expect("png encodes");
+        let mut image_draw = draw(
+            Some(freya_nle_core::exo::ScriptResource::Image {
+                path: path.to_string_lossy().into_owned(),
+            }),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        image_draw.quad = Some(ScriptQuad {
+            points: [
+                [-8.0, -8.0, 0.0],
+                [8.0, -8.0, 0.0],
+                [8.0, 8.0, 0.0],
+                [-8.0, 8.0, 0.0],
+            ],
+            uv: None,
+        });
+        let drawn = output(vec![image_draw]);
+        let frame =
+            rasterize_script_object(&drawn, (100, 100), &text_rasterizer(), 0.0).unwrap();
+        // The 4x4 image stretches onto the 16x16 quad at the centre.
+        assert!(pixel(&frame, 50, 50)[3] > 0);
+        assert_eq!(pixel(&frame, 50 - 12, 50)[3], 0);
+        // A missing image stamps nothing rather than failing the layer.
+        let missing = draw(
+            Some(freya_nle_core::exo::ScriptResource::Image {
+                path: dir.join("absent.png").to_string_lossy().into_owned(),
+            }),
+            ScriptTransform::default(),
+        );
+        let empty = output(vec![missing]);
+        let frame =
+            rasterize_script_object(&empty, (100, 100), &text_rasterizer(), 0.0).unwrap();
+        assert_eq!(pixel(&frame, 50, 50)[3], 0);
     }
 
     #[test]

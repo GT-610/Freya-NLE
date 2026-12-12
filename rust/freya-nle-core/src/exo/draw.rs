@@ -310,6 +310,11 @@ pub enum ScriptResource {
         /// ExEdit's alignment index; 9 and above are vertical writing.
         align: i64,
     },
+    /// `obj.load("image", path)`, resolved against the script's directory when the
+    /// script wrote a relative path.
+    Image {
+        path: String,
+    },
     /// A buffer the script drew into or copied: `obj.load("tempbuffer")` or
     /// `obj.copybuffer("obj", …)`. The name is the canonical buffer key ("tmp" for
     /// the virtual buffer, "cache:…" for a named cache); the rasterizer owns the
@@ -499,6 +504,15 @@ fn run_frame(
         .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm);
+    for (name, directory) in [("module_dir", context.module_dir), ("module_root", context.module_root)] {
+        if let Some(directory) = directory
+            && let Some(text) = directory.to_str()
+        {
+            let value = Value::Str(vm.intern_str(text));
+            set_table_field(vm, state, name, value)
+                .map_err(|error| runtime_error(vm, &error))?;
+        }
+    }
     let obj = build_obj_table(vm, context, state);
     set_table_field(vm, state, "obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
@@ -839,6 +853,25 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 .new_table()
                 .with("kind", kind)
                 .with("name", name)
+                .build();
+            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        b"image" | b"picture" => {
+            let path = string_arg(vm, function, arguments, 1)
+                .ok_or_else(|| host_error(vm, "obj.load expects the image path"))?;
+            // ExEdit resolves a script's image against the script's own directory and
+            // then the package's script root; an absolute path passes through.
+            let resolved = resolve_module_path(vm, state, &path);
+            let kind = Value::Str(vm.intern_str("image"));
+            let path_value = Value::Str(vm.intern_str(&resolved));
+            let resource = vm
+                .new_table()
+                .with("kind", kind)
+                .with("path", path_value)
                 .build();
             set_table_field(vm, state, "resource", Value::Table(resource))?;
             let obj = obj_table(vm, state)?;
@@ -1397,6 +1430,28 @@ fn deterministic_unit(object_id: i64, frame: f64, seed: f64) -> f64 {
 
 // --- host plumbing ---------------------------------------------------------
 
+/// Resolves a relative path against the module roots the state recorded at setup;
+/// absolute-looking paths pass through.
+fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> String {
+    if path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains(':')
+        || path.starts_with("\\\\")
+    {
+        return path.to_owned();
+    }
+    for name in ["module_dir", "module_root"] {
+        if let Value::Str(root) = field(vm, state, name) {
+            let root = Path::new(std::str::from_utf8(root.as_bytes()).unwrap_or(""));
+            let joined = root.join(path);
+            if joined.is_file() {
+                return joined.to_string_lossy().into_owned();
+            }
+        }
+    }
+    path.to_owned()
+}
+
 fn host_state(vm: &mut Vm, function: u32) -> Result<Gc<Table>, LuaError> {
     match vm.nat_upval(function, 0) {
         Value::Table(state) => Ok(state),
@@ -1562,6 +1617,9 @@ fn read_resource(vm: &mut Vm, resource: Gc<Table>) -> Option<ScriptResource> {
         }),
         b"buffer" => Some(ScriptResource::Buffer {
             name: read_string(vm, resource, "name").unwrap_or_else(|| "tmp".to_owned()),
+        }),
+        b"image" => Some(ScriptResource::Image {
+            path: read_string(vm, resource, "path").unwrap_or_default(),
         }),
         _ => None,
     }
@@ -2191,6 +2249,43 @@ mod tests {
     }
 
     #[test]
+    fn image_loads_resolve_against_the_script_directory() {
+        let dir = std::env::temp_dir().join("freya-draw-test-image");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dot.png"), b"not really a png, path resolution only").unwrap();
+        let context = ScriptDrawContext {
+            module_dir: Some(&dir),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            "assert(obj.load(\"image\", \"dot.png\") == true)\nobj.draw()",
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws[0].resource,
+            Some(ScriptResource::Image {
+                path: dir.join("dot.png").to_string_lossy().into_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_relative_image_no_directory_carries_keeps_the_written_path() {
+        let output = evaluate(
+            "obj.load(\"image\", \"missing.png\")\nobj.draw()",
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws[0].resource,
+            Some(ScriptResource::Image {
+                path: "missing.png".to_owned(),
+            })
+        );
+    }
+
+    #[test]
     fn setanchor_succeeds_as_an_editor_affordance() {
         evaluate("obj.setanchor(\"track\", 2)").unwrap();
     }
@@ -2216,7 +2311,6 @@ mod tests {
     fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
         for body in [
             "obj.getpixel(0, 0)",
-            "obj.load(\"image\",\"test.png\")",
             "obj.load(\"text.layout\",\"x\")",
             "obj.mes(\"hello\")",
         ] {
