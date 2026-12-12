@@ -15,8 +15,10 @@
 
 use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
-    ScriptBlend, ScriptDraw, ScriptDrawOutput, ScriptDrawTarget, ScriptQuad, ScriptResource,
+    ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawOutput,
+    ScriptDrawTarget, ScriptFont, ScriptQuad, ScriptResource, ScriptTransform,
 };
+use std::collections::BTreeMap;
 use freya_nle_media::VideoFrame;
 use std::error::Error;
 use std::f32::consts::PI;
@@ -66,6 +68,120 @@ impl Display for ScriptRasterError {
 
 impl Error for ScriptRasterError {}
 
+
+/// Renders one draw onto `canvas`, resolving buffer resources against `buffers`.
+fn stamp_draw(
+    canvas: &mut Pixmap,
+    draw: &ScriptDraw,
+    center: Point,
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+    buffers: &BTreeMap<String, Pixmap>,
+) -> Result<(), ScriptRasterError> {
+    if draw.quad.is_some() {
+        draw_quad(canvas, draw, center, text, timestamp_seconds, buffers)?;
+        return Ok(());
+    }
+    match &draw.resource {
+        Some(ScriptResource::Figure { .. }) => draw_figure(canvas, draw, center)?,
+        Some(ScriptResource::Text { .. }) => {
+            draw_text(canvas, draw, center, text, timestamp_seconds)?
+        }
+        // A buffer resource stamps whatever the named buffer holds; a missing buffer
+        // has no pixels, and drawing it is a no-op the way an empty buffer is.
+        Some(ScriptResource::Buffer { name }) => {
+            if let Some(source) = buffers.get(name.as_str()) {
+                let source = source.clone();
+                stamp_pixmap(canvas, draw, center, &source, None);
+            }
+        }
+        // A draw without a resource is the object's own content, which a custom
+        // object does not have; the runtime only emits it for loaded resources.
+        None => {}
+    }
+    Ok(())
+}
+
+/// Applies one buffer transfer: the named buffer takes the source content. An object
+/// source renders into a buffer sized to the resource; a buffer source copies it.
+fn apply_buffer_transfer(
+    buffers: &mut BTreeMap<String, Pixmap>,
+    op: &ScriptBufferOp,
+    scene: (u32, u32),
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+) {
+    let ScriptBufferTransfer::BufferFromResource {
+        destination,
+        resource,
+    } = &op.transfer;
+    match resource {
+        Some(ScriptResource::Buffer { name }) => {
+            if name == destination {
+                return;
+            }
+            if let Some(source) = buffers.get(name) {
+                let source = source.clone();
+                buffers.insert(destination.clone(), source);
+            }
+        }
+        resource => {
+            let Some((pixmap, _)) =
+                resource_pixmap(resource.as_ref(), text, timestamp_seconds, scene)
+            else {
+                return;
+            };
+            buffers.insert(destination.clone(), pixmap);
+        }
+    }
+}
+
+/// Rasterizes a resource whole as a texture, the unit buffer transfers copy.
+fn resource_pixmap(
+    resource: Option<&ScriptResource>,
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+    scene: (u32, u32),
+) -> Option<(Pixmap, (u32, u32))> {
+    match resource {
+        Some(ScriptResource::Figure { .. }) => {
+            let pixmap = figure_pixmap_resource(resource);
+            Some((pixmap.clone(), (pixmap.width(), pixmap.height())))
+        }
+        Some(ScriptResource::Text { .. }) => {
+            let draw = ScriptDraw {
+                transform: ScriptTransform::default(),
+                font: ScriptFont::default(),
+                resource: resource.cloned(),
+                quad: None,
+                blend: ScriptBlend::Normal,
+                target: ScriptDrawTarget::Frame,
+            };
+            let frame = text_frame(&draw, text, timestamp_seconds).ok()?;
+            let pixmap = text_pixmap(&frame);
+            Some((pixmap.clone(), (pixmap.width(), pixmap.height())))
+        }
+        // A buffer resource transfers whole elsewhere; a missing resource clears.
+        _ => {
+            let _ = scene;
+            None
+        }
+    }
+}
+
+/// `figure_pixmap` for a resource reference.
+fn figure_pixmap_resource(resource: Option<&ScriptResource>) -> Pixmap {
+    let draw = ScriptDraw {
+        transform: ScriptTransform::default(),
+        font: ScriptFont::default(),
+        resource: resource.cloned(),
+        quad: None,
+        blend: ScriptBlend::Normal,
+        target: ScriptDrawTarget::Frame,
+    };
+    figure_pixmap(&draw)
+}
+
 /// Composes one evaluation's draws into a frame-sized texture.
 ///
 /// `timestamp_seconds` only feeds animated text runs; script timing already happened in
@@ -92,28 +208,36 @@ pub fn rasterize_script_object(
         return Err(ScriptRasterError::AllocationFailed);
     };
     let center = Point::from_xy(width as f32 / 2.0, height as f32 / 2.0);
-    for draw in &output.draws {
-        if draw.target != ScriptDrawTarget::Frame {
-            // Virtual-buffer draws are recorded but have no buffer to land in yet.
+    // The buffers a script draws into or copies: the virtual buffer under "tmp" and
+    // named caches under "cache:…". The virtual buffer starts scene-sized; a cache
+    // takes the size of whatever was first copied into it.
+    let mut buffers: BTreeMap<String, Pixmap> = BTreeMap::new();
+    let mut ops = output.buffer_ops.iter().peekable();
+    for (index, draw) in output.draws.iter().enumerate() {
+        while ops
+            .peek()
+            .is_some_and(|op| op.after_draw <= index)
+        {
+            let op = ops.next().expect("peeked");
+            apply_buffer_transfer(&mut buffers, op, (width, height), text, timestamp_seconds);
+        }
+        // A draw aimed at the virtual buffer lands there, not on the frame.
+        let target_buffer = match draw.target {
+            ScriptDrawTarget::Frame => None,
+            ScriptDrawTarget::Temp => Some("tmp".to_owned()),
+        };
+        if let Some(name) = &target_buffer {
+            let mut buffer = buffers
+                .remove(name.as_str())
+                .unwrap_or_else(|| Pixmap::new(width, height).expect("scene-sized buffer"));
+            stamp_draw(&mut buffer, draw, center, text, timestamp_seconds, &buffers)?;
+            buffers.insert(name.clone(), buffer);
             continue;
         }
-        if draw.quad.is_some() {
-            draw_quad(&mut canvas, draw, center, text, timestamp_seconds)?;
-            continue;
-        }
-        match &draw.resource {
-            Some(ScriptResource::Figure { .. }) => draw_figure(&mut canvas, draw, center)?,
-            Some(ScriptResource::Text { .. }) => draw_text(
-                &mut canvas,
-                draw,
-                center,
-                text,
-                timestamp_seconds,
-            )?,
-            // A draw without a resource is the object's own content, which a custom
-            // object does not have; the runtime only emits it for loaded resources.
-            None => {}
-        }
+        stamp_draw(&mut canvas, draw, center, text, timestamp_seconds, &buffers)?;
+    }
+    for op in ops {
+        apply_buffer_transfer(&mut buffers, op, (width, height), text, timestamp_seconds);
     }
     Ok(VideoFrame {
         width,
@@ -364,6 +488,7 @@ fn draw_quad(
     center: Point,
     text: &TextRasterizer,
     timestamp_seconds: f64,
+    buffers: &BTreeMap<String, Pixmap>,
 ) -> Result<(), ScriptRasterError> {
     let quad = draw.quad.expect("draw_quad requires a quad");
     let source = match &draw.resource {
@@ -372,6 +497,12 @@ fn draw_quad(
             let frame = text_frame(draw, text, timestamp_seconds)?;
             text_pixmap(&frame)
         }
+        Some(ScriptResource::Buffer { name }) => match buffers.get(name) {
+            // The clone keeps the borrow short when the quad's canvas is the same
+            // buffer the pattern reads.
+            Some(source) => source.clone(),
+            None => return Ok(()),
+        },
         // A quad with no resource draws nothing, exactly as ExEdit shows for a
         // drawpoly with no image loaded.
         None => return Ok(()),
@@ -704,6 +835,7 @@ mod tests {
             draws,
             effects: Vec::new(),
             options: Vec::new(),
+            buffer_ops: Vec::new(),
             transform: ScriptTransform::default(),
         }
     }
@@ -908,6 +1040,79 @@ mod tests {
         // Half scale around the position 30 px right of centre: ink at +30, none at +80.
         assert!(pixel(&frame, 130, 100)[3] > 0);
         assert_eq!(pixel(&frame, 180, 100)[3], 0);
+    }
+
+    #[test]
+    fn virtual_buffer_draws_reach_the_frame_only_through_a_copy() {
+        // Draw a figure into the virtual buffer, then copy it back as the object
+        // image: the frame carries the content once, through the second draw.
+        let mut buffer_draw = draw(
+            Some(figure("円", 40.0, Some(0xff0000))),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        buffer_draw.target = ScriptDrawTarget::Temp;
+        let mut frame_draw = draw(
+            Some(freya_nle_core::exo::ScriptResource::Buffer {
+                name: "tmp".to_owned(),
+            }),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        frame_draw.target = ScriptDrawTarget::Frame;
+        let output = ScriptDrawOutput {
+            draws: vec![buffer_draw, frame_draw],
+            buffer_ops: Vec::new(),
+            ..output(Vec::new())
+        };
+        let frame =
+            rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
+        assert!(pixel(&frame, 100, 100)[3] > 0);
+        assert!(pixel(&frame, 100 + 20, 100)[3] > 0);
+        assert_eq!(pixel(&frame, 100 + 45, 100)[3], 0);
+    }
+
+    #[test]
+    fn named_caches_round_trip_through_transfers() {
+        // A figure is drawn, transferred into a cache, and the cache becomes the
+        // object image: the frame carries the cached copy.
+        let figure_draw = draw(
+            Some(figure("四角形", 30.0, Some(0x00ff00))),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        let cache_draw = draw(
+            Some(freya_nle_core::exo::ScriptResource::Buffer {
+                name: "cache:org".to_owned(),
+            }),
+            ScriptTransform {
+                alpha: 1.0,
+                ..ScriptTransform::default()
+            },
+        );
+        let output = ScriptDrawOutput {
+            draws: vec![figure_draw, cache_draw],
+            buffer_ops: vec![freya_nle_core::exo::ScriptBufferOp {
+                after_draw: 1,
+                transfer: freya_nle_core::exo::ScriptBufferTransfer::BufferFromResource {
+                    destination: "cache:org".to_owned(),
+                    resource: Some(figure("四角形", 30.0, Some(0x00ff00))),
+                },
+            }],
+            ..output(Vec::new())
+        };
+        let frame =
+            rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
+        // The cache holds the 60x60 square; the stamp centres it.
+        assert!(pixel(&frame, 100, 100)[3] > 0);
+        assert!(pixel(&frame, 100 + 25, 100)[3] > 0);
+        assert_eq!(pixel(&frame, 100 + 35, 100)[3], 0);
     }
 
     #[test]

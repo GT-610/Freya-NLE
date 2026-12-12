@@ -286,6 +286,13 @@ pub enum ScriptResource {
         /// ExEdit's alignment index; 9 and above are vertical writing.
         align: i64,
     },
+    /// A buffer the script drew into or copied: `obj.load("tempbuffer")` or
+    /// `obj.copybuffer("obj", …)`. The name is the canonical buffer key ("tmp" for
+    /// the virtual buffer, "cache:…" for a named cache); the rasterizer owns the
+    /// pixels and stamps whatever the buffer held at this point in the sequence.
+    Buffer {
+        name: String,
+    },
 }
 
 /// Blend mode selected by `obj.setoption("blend", …)` for subsequent draws.
@@ -337,6 +344,28 @@ pub struct ScriptQuad {
     pub uv: Option<[f64; 8]>,
 }
 
+/// One `obj.copybuffer(dst, src)` whose destination is a buffer: the buffer takes
+/// the source content. A destination of `"obj"` changes the current resource instead
+/// and needs no op — the runtime folds it into the draws that follow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptBufferOp {
+    /// Draws emitted before this transfer.
+    pub after_draw: usize,
+    pub transfer: ScriptBufferTransfer,
+}
+
+/// What a buffer transfer copies.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptBufferTransfer {
+    /// `copybuffer("tmp"/"cache:…", "obj")` and buffer-to-buffer copies: the named
+    /// buffer takes this content. `None` clears it, as copying an object with no
+    /// image does.
+    BufferFromResource {
+        destination: String,
+        resource: Option<ScriptResource>,
+    },
+}
+
 /// One `obj.effect` call, recorded for the caller to map onto its filter stack.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEffectCall {
@@ -367,6 +396,9 @@ pub struct ScriptDrawOutput {
     pub effects: Vec<ScriptEffectCall>,
     /// Extra `obj.setoption` pairs that drawing does not act on yet, recorded verbatim.
     pub options: Vec<(String, ScriptEffectValue)>,
+    /// Buffer transfers in emission order: `after_draw` counts the draws that came
+    /// before the transfer, so the rasterizer applies it between the right draws.
+    pub buffer_ops: Vec<ScriptBufferOp>,
     /// Final `obj` transform state, for callers that apply a script's mutations.
     pub transform: ScriptTransform,
 }
@@ -486,6 +518,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
     let draws = Value::Table(vm.new_table().build());
     let effects = Value::Table(vm.new_table().build());
     let options = Value::Table(vm.new_table().build());
+    let buffer_ops = Value::Table(vm.new_table().build());
     vm.new_table()
         .with("resource", Value::Nil)
         .with("font", Value::Table(font))
@@ -494,6 +527,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
         .with("draws", draws)
         .with("effects", effects)
         .with("options", options)
+        .with("buffer_ops", buffer_ops)
         .build()
 }
 
@@ -507,6 +541,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
+    let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
     let rand = vm.native_with(rand, Box::new([state_arg, Value::Int(context.object_id)]));
 
     // Collect every non-constant entry before the builder borrows the VM.
@@ -528,7 +563,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     // evaluation when called, so a script that needs it falls back instead of
     // silently drawing with invented values.
     let stubs = [
-        "copybuffer", "setanchor", "getvalue", "getoption", "getpixel",
+        "setanchor", "getvalue", "getoption", "getpixel",
         "putpixel", "getpixeldata", "putpixeldata", "copypixel", "pixeloption", "getaudio",
         "getinfo", "mes", "getfont", "multiobject", "setregion", "setcolor",
     ]
@@ -573,6 +608,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("setoption", setoption)
         .with("setfont", setfont)
         .with("drawpoly", drawpoly)
+        .with("copybuffer", copybuffer)
         .with("rand", rand);
     if let Some(param) = param {
         builder = builder.with("param", param);
@@ -665,6 +701,32 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
             output.effects.push(ScriptEffectCall::Named { name, params });
         }
     }
+    if let Value::Table(ops) = field(vm, state, "buffer_ops") {
+        for index in 1..=ops.len().min(MAX_EFFECTS) {
+            let Value::Table(record) = ops.get_int(index) else {
+                continue;
+            };
+            let after_draw = match field(vm, record, "after") {
+                Value::Int(count) => count.max(0) as usize,
+                _ => continue,
+            };
+            let destination = read_string(vm, record, "destination").unwrap_or_default();
+            if destination.is_empty() {
+                continue;
+            }
+            let resource = match field(vm, record, "resource") {
+                Value::Table(resource) => read_resource(vm, resource),
+                _ => None,
+            };
+            output.buffer_ops.push(ScriptBufferOp {
+                after_draw,
+                transfer: ScriptBufferTransfer::BufferFromResource {
+                    destination,
+                    resource,
+                },
+            });
+        }
+    }
     if let Value::Table(options) = field(vm, state, "options") {
         for index in 1..=options.len().min(MAX_OPTIONS * 2) {
             let key = options.get_int(index);
@@ -716,6 +778,24 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             let height = (size * 2.0 * (1.0 + aspect.min(0.0))).round() as i64;
             set_table_field(vm, obj, "w", Value::Int(width))?;
             set_table_field(vm, obj, "h", Value::Int(height))?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        b"tempbuffer" | b"tmp" => {
+            // A sub-rectangle load is not carried yet; the whole buffer is.
+            if number_arg(vm, function, arguments, 1).is_some() {
+                return Err(unsupported_error(vm, "obj.load(\"tempbuffer\") with a region"));
+            }
+            let kind = Value::Str(vm.intern_str("buffer"));
+            let name = Value::Str(vm.intern_str("tmp"));
+            let resource = vm
+                .new_table()
+                .with("kind", kind)
+                .with("name", name)
+                .build();
+            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
         }
         b"text" => {
@@ -901,6 +981,116 @@ fn read_uv(vm: &mut Vm, function: u32, arguments: u32, base: u32) -> [f64; 8] {
         *slot = number_arg(vm, function, arguments, argument).unwrap_or(0.0);
     }
     uv
+}
+
+/// `obj.copybuffer(dst, src)`: copies image buffers. The virtual buffer and named
+/// caches are carried; the frame buffer is composed after every layer, so a script
+/// cannot copy from it here and the call fails rather than inventing its content.
+fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let destination = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.copybuffer expects a destination"))?;
+    let source = string_arg(vm, function, arguments, 1)
+        .ok_or_else(|| host_error(vm, "obj.copybuffer expects a source"))?;
+    // The object's image as a destination changes the current resource; as a source
+    // it is the current resource snapshot.
+    match destination.as_str() {
+        "obj" | "object" => {
+            let name = match source.as_str() {
+                "tmp" | "tempbuffer" => "tmp".to_owned(),
+                other if other.starts_with("cache:") => other.to_owned(),
+                // The frame is not readable from inside a layer.
+                "frm" | "frame" | "framebuffer" | "object" | "obj" => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.copybuffer(\"obj\", \"{source}\")"),
+                    ))
+                }
+                _ => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.copybuffer(\"obj\", \"{source}\")"),
+                    ))
+                }
+            };
+            let kind = Value::Str(vm.intern_str("buffer"));
+            let name_value = Value::Str(vm.intern_str(&name));
+            let resource = vm
+                .new_table()
+                .with("kind", kind)
+                .with("name", name_value)
+                .build();
+            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+        }
+        destination_key
+            if destination_key == "tmp"
+                || destination_key == "tempbuffer"
+                || destination_key.starts_with("cache:") =>
+        {
+            let destination = if destination_key == "tempbuffer" {
+                "tmp".to_owned()
+            } else {
+                destination_key.to_owned()
+            };
+            let resource = match source.as_str() {
+                "obj" | "object" => field(vm, state, "resource"),
+                "tmp" | "tempbuffer" => buffer_resource(vm, "tmp")?,
+                other if other.starts_with("cache:") => buffer_resource(vm, other)?,
+                _ => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.copybuffer(\"{destination_key}\", \"{source}\")"),
+                    ))
+                }
+            };
+            let draws = match field(vm, state, "draws") {
+                Value::Table(draws) => draws,
+                _ => return Err(host_error(vm, "script host state lost")),
+            };
+            let ops = match field(vm, state, "buffer_ops") {
+                Value::Table(ops) => ops,
+                _ => return Err(host_error(vm, "script host state lost")),
+            };
+            let count = draws.len();
+            let record = vm.new_table().build();
+            let destination_key_value = Value::Str(vm.intern_str(&destination));
+            set_table_field(vm, record, "after", Value::Int(count))?;
+            set_table_field(vm, record, "destination", destination_key_value)?;
+            match resource {
+                Value::Nil => {
+                    set_table_field(vm, record, "resource", Value::Nil)?;
+                }
+                Value::Table(resource_table) => {
+                    set_table_field(vm, record, "resource", Value::Table(resource_table))?;
+                }
+                _ => return Err(host_error(vm, "script host state lost")),
+            }
+            let index = ops.len() + 1;
+            table_set(vm, ops, Value::Int(index), Value::Table(record))?;
+        }
+        _ => {
+            return Err(unsupported_error(
+                vm,
+                &format!("obj.copybuffer(\"{destination}\", …)"),
+            ))
+        }
+    }
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// A buffer resource table for `name`.
+fn buffer_resource(vm: &mut Vm, name: &str) -> Result<Value, LuaError> {
+    let kind = Value::Str(vm.intern_str("buffer"));
+    let name_value = Value::Str(vm.intern_str(name));
+    let resource = vm
+        .new_table()
+        .with("kind", kind)
+        .with("name", name_value)
+        .build();
+    Ok(Value::Table(resource))
 }
 
 /// `obj.effect([name, param, value, …])`.
@@ -1239,6 +1429,9 @@ fn read_resource(vm: &mut Vm, resource: Gc<Table>) -> Option<ScriptResource> {
                 Value::Float(value) => value as i64,
                 _ => 4,
             },
+        }),
+        b"buffer" => Some(ScriptResource::Buffer {
+            name: read_string(vm, resource, "name").unwrap_or_else(|| "tmp".to_owned()),
         }),
         _ => None,
     }
@@ -1736,10 +1929,93 @@ mod tests {
     }
 
     #[test]
+    fn copybuffer_into_the_object_switches_the_resource_to_the_buffer() {
+        let output = evaluate(
+            r#"
+            obj.setoption("drawtarget","tempbuffer")
+            obj.load("figure","円",0xffffff,20)
+            obj.draw()
+            obj.copybuffer("obj","tmp")
+            obj.setoption("drawtarget","framebuffer")
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        // The first draw went to the virtual buffer; after the copy the object image
+        // is that buffer, so the second draw stamps it onto the frame.
+        assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
+        assert_eq!(
+            output.draws[1].resource,
+            Some(ScriptResource::Buffer { name: "tmp".to_owned() })
+        );
+        assert_eq!(output.draws[1].target, ScriptDrawTarget::Frame);
+    }
+
+    #[test]
+    fn copybuffer_from_the_object_records_a_transfer_with_the_snapshot() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","四角形",0xffffff,10)
+            obj.draw()
+            obj.copybuffer("cache:org","obj")
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 1);
+        let op = &output.buffer_ops[0];
+        assert_eq!(op.after_draw, 1);
+        assert_eq!(
+            op.transfer,
+            ScriptBufferTransfer::BufferFromResource {
+                destination: "cache:org".to_owned(),
+                resource: Some(ScriptResource::Figure {
+                    name: "四角形".to_owned(),
+                    color: Some(0xffffff),
+                    size: 10.0,
+                    line: 0.0,
+                    round: false,
+                    aspect: 0.0,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn loading_the_tempbuffer_selects_it_as_the_resource() {
+        let output = evaluate(
+            r#"
+            obj.load("tempbuffer")
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws[0].resource,
+            Some(ScriptResource::Buffer { name: "tmp".to_owned() })
+        );
+    }
+
+    #[test]
+    fn frame_and_region_buffer_access_fail_instead_of_inventing_content() {
+        for body in [
+            "obj.copybuffer(\"obj\",\"frm\")",
+            "obj.copybuffer(\"tmp\",\"framebuffer\")",
+            "obj.copybuffer(\"framebuffer\",\"obj\")",
+            "obj.load(\"tempbuffer\", 0, 0, 100, 100)",
+            "obj.copybuffer(\"obj\",\"image:x.png\")",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
         for body in [
             "obj.getvalue(\"X\")",
-            "obj.copybuffer(\"obj\")",
             "obj.getpixel(0, 0)",
             "obj.load(\"image\",\"test.png\")",
             "obj.load(\"text.layout\",\"x\")",

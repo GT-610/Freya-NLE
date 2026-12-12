@@ -429,7 +429,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     // already runs; raising it is the job of the follow-up API work, not of the test.
     assert!(entries > 100, "the corpus scan found too few entries");
     assert!(
-        evaluated * 100 >= entries * 15,
+        evaluated * 100 >= entries * 30,
         "only {evaluated} of {entries} entries evaluate"
     );
 }
