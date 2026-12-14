@@ -175,7 +175,10 @@ fn check_import(
         // Every preserved entry keeps enough to be recognised: its name, and its script when
         // it had one. That is the promise that makes a partial translation acceptable.
         for effect in &clip.effects {
-            if effect.id != PLACEHOLDER_ID {
+            if !matches!(
+                effect.id.as_str(),
+                PLACEHOLDER_ID | "aviutl_script" | "aviutl_anm_script"
+            ) {
                 continue;
             }
             let named = effect
@@ -184,9 +187,9 @@ fn check_import(
                 .and_then(Value::as_str)
                 .is_some_and(|name| !name.is_empty());
             if !named {
-                problems.push(format!("[{index}] a placeholder lost its name"));
+                problems.push(format!("[{index}] an imported item lost its name"));
             }
-            if effect.enabled {
+            if effect.id == PLACEHOLDER_ID && effect.enabled {
                 problems.push(format!("[{index}] a placeholder is enabled"));
             }
             // A resolved entry with parameters should carry its description unless the
@@ -207,7 +210,7 @@ fn check_import(
     }
     if missing_descriptions != outcome.report.script_descriptions_omitted {
         problems.push(format!(
-            "{missing_descriptions} resolved placeholder(s) lacked descriptions; the import reported omitting {}",
+            "{missing_descriptions} resolved item(s) lacked descriptions; the import reported omitting {}",
             outcome.report.script_descriptions_omitted
         ));
     }
@@ -322,6 +325,7 @@ fn uf_easing_exponential_uses_the_package_module_formula() {
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
 fn custom_object_scripts_evaluate_with_neutral_parameters() {
+    use freya_nle_core::exo::{ScriptDrawError, evaluate_script_draw};
     let root =
         std::env::var("AVIUTL_SAMPLES").expect("set AVIUTL_SAMPLES to the AviUtl package root");
     let root = Path::new(&root);
@@ -331,11 +335,20 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let mut evaluated = 0usize;
     let mut animation_entries = 0usize;
     let mut animation_mutations = 0usize;
+    let mut animation_draw_free = 0usize;
+    let neutral = freya_nle_core::api::EvaluatedTransform::default();
+    let mut expected_mutations = BTreeMap::from([
+        ("圆轨运动@动画效果1", 0),
+        ("伸缩入场@动画效果1", 0),
+        ("弹跳循环@动画效果2", 15),
+    ]);
     let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
     let mut runtime_errors = 0usize;
     let mut runtime_samples: Vec<(String, String)> = Vec::new();
     let mut no_draws = 0usize;
-    let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
+    let mut budget_errors = 0usize;
+    let mut needs_pixels = 0usize;
+    let mut invalid_inputs = 0usize;
     // Classic custom-object and animation scripts only: the package's script folders
     // also hold binaries, helper modules, and sample exports that are not entries.
     let mut scripts = Vec::new();
@@ -357,6 +370,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             }
         }
     }
+    scripts.sort();
     for path in scripts {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -379,11 +393,24 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 .map(|check| (check.lua_name.clone(), check.default))
                 .collect::<Vec<_>>();
             let dialog = compose_dialog_defaults(entry);
-            let context = freya_nle_core::exo::ScriptDrawContext {
-                base: None,
+            let base = freya_nle_core::exo::ScriptBaseValues {
+                zoom: 100.0,
+                alpha: 1.0,
+                ..Default::default()
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let mut context = freya_nle_core::exo::ScriptDrawContext {
+                base: Some(&base),
                 camera: None,
                 pixels: None,
-                script_name: String::new(),
+                script_name: if entry.name.is_empty() {
+                    stem.to_owned()
+                } else {
+                    format!("{}{}", entry.name, stem)
+                },
                 module_dir: directory.as_deref(),
                 module_root: catalog.module_root(),
                 module_encoding: catalog.classic_encoding(),
@@ -402,20 +429,50 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             if is_animation {
                 animation_entries += 1;
             }
-            match freya_nle_core::exo::evaluate_script_draw(body, &context, &budget) {
-                Ok(output) => {
+            let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
+            match evaluate_script_draw(body, &context, &budget) {
+                Ok(mut output) => {
                     evaluated += 1;
-                    if output.draws.is_empty() {
-                        no_draws += 1;
-                        if is_animation {
-                            animation_mutations += 1;
+                    if !output.draws.is_empty() {
+                        continue;
+                    }
+                    no_draws += 1;
+                    if !is_animation {
+                        continue;
+                    }
+                    animation_draw_free += 1;
+                    // A neutral opening frame need not move. Probe the middle and
+                    // end too, counting only changes the bake would actually apply.
+                    let key = context.script_name.as_str();
+                    let mut changed = false;
+                    for frame in [0, 15, 29] {
+                        if frame != 0 {
+                            context.frame = frame;
+                            output = match evaluate_script_draw(body, &context, &budget) {
+                                Ok(sample) => sample,
+                                Err(ScriptDrawError::Budget) => {
+                                    budget_errors += 1;
+                                    break;
+                                }
+                                Err(_) => continue,
+                            };
+                        }
+                        if neutral.with_script_animation(&output) != neutral {
+                            changed = true;
+                            if expected_mutations.get(key) == Some(&frame) {
+                                expected_mutations.remove(key);
+                            }
+                            if !expected_mutations.contains_key(key) {
+                                break;
+                            }
                         }
                     }
+                    animation_mutations += usize::from(changed);
                 }
-                Err(freya_nle_core::exo::ScriptDrawError::Unsupported(api)) => {
+                Err(ScriptDrawError::Unsupported(api)) => {
                     *unsupported.entry(api).or_default() += 1;
                 }
-                Err(freya_nle_core::exo::ScriptDrawError::Runtime(message)) => {
+                Err(ScriptDrawError::Runtime(message)) => {
                     runtime_errors += 1;
                     if runtime_samples.len() < 12
                         && !runtime_samples
@@ -425,36 +482,52 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                         runtime_samples.push((message, path.display().to_string()));
                     }
                 }
-                Err(_) => {}
+                Err(ScriptDrawError::Budget) => budget_errors += 1,
+                Err(ScriptDrawError::NeedsPixels { .. }) => needs_pixels += 1,
+                Err(ScriptDrawError::InvalidInput) => invalid_inputs += 1,
             }
         }
     }
+    let unsupported_count = unsupported.values().sum::<usize>();
     eprintln!(
         "entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
-         (no draws: {no_draws}, animation mutations: {animation_mutations}), \
-         runtime errors: {runtime_errors}, unsupported: {unsupported:?}"
+         (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}), \
+         runtime errors: {runtime_errors}, budget errors: {budget_errors}, pixel requests: {needs_pixels}, \
+         invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
     );
     for (message, path) in &runtime_samples {
         eprintln!("  runtime error: {message} ({path})");
     }
-    // Today's honest floor: the corpus runs with neutral parameters, and the entries
-    // that fail name a real gap (`obj.drawpoly`, cross-entry state sharing, the pixel
-    // APIs). The assertion guards against a regression that silently drops what
-    // already runs; raising it is the job of the follow-up API work, not of the test.
+    // The old execution count included named effects the renderer silently dropped.
+    // Keep separate floors for the full CN corpus and mutation-capable evaluations.
     assert!(entries > 100, "the corpus scan found too few entries");
     assert!(
-        evaluated * 100 >= entries * 33,
+        animation_entries > 0 && animation_draw_free * 100 >= animation_entries * 15,
+        "only {animation_draw_free} of {animation_entries} animations evaluate without draws"
+    );
+    assert!(
+        evaluated * 100 >= entries * 30,
         "only {evaluated} of {entries} entries evaluate"
     );
     assert!(
-        animation_mutations * 100 >= animation_entries * 15,
-        "only {animation_mutations} of {animation_entries} animation entries mutate"
+        animation_draw_free > 0 && animation_mutations * 100 >= animation_draw_free * 15,
+        "only {animation_mutations} of {animation_draw_free} draw-free animations mutate"
     );
+    if script_dir.join("基础预设/@动画效果1.anm").is_file() {
+        assert!(
+            expected_mutations.is_empty(),
+            "missing animation changes at specified frames: {expected_mutations:?}"
+        );
+        assert!(
+            evaluated >= 325 && animation_mutations >= 38,
+            "CN corpus regression: {evaluated} evaluations, {animation_mutations} mutations"
+        );
+    }
 }
 
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
-fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
+fn shipped_exo_scripts_resolve_and_emit_draws() {
     let root =
         std::env::var("AVIUTL_SAMPLES").expect("set AVIUTL_SAMPLES to the AviUtl package root");
     let root = Path::new(&root);
@@ -464,7 +537,7 @@ fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
     let mut files_with_scripts = 0;
     let mut total_script_clips = 0;
     let mut evaluated_draws = 0;
-    let mut evaluated_mutations = 0;
+    let mut draw_free = 0;
     let mut failures = Vec::new();
     for path in object_files(root) {
         let Ok(bytes) = std::fs::read(&path) else {
@@ -502,7 +575,7 @@ fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
                 match script.evaluate(&freya_nle_core::exo::ScriptDrawBudget::default()) {
                     Ok(output) => {
                         if output.draws.is_empty() {
-                            evaluated_mutations += 1;
+                            draw_free += 1;
                         } else {
                             evaluated_draws += 1;
                         }
@@ -518,9 +591,10 @@ fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
     }
     eprintln!(
         "files with scripts: {files_with_scripts}, script clips: {total_script_clips}, \
-         evaluated with draws: {evaluated_draws}, mutation-only: {evaluated_mutations}, \
+         evaluated with draws: {evaluated_draws}, draw-free: {draw_free}, \
          failures: {failures:?}"
     );
+    assert!(failures.is_empty(), "{failures:?}");
     // The Undofish easing demos ship custom objects and animation effects that the
     // package resolves; at least one must produce actual draws.
     assert!(

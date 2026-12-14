@@ -12,7 +12,7 @@ All notable changes to Freya NLE are documented in this file.
   sandbox (the contract the `.tra` motion runtime proved), and the draws
   rasterize to a scene-sized texture under the object's own transform and effect
   stack.
-  - Imported trackbars retain their motion as editable keyframes. Nonzero
+  - Imported controls keep declared defaults and editable keyframe ranges. Nonzero
     integer checkboxes, including `100`, also work in older saved projects.
   - Scripts can read base coordinates, camera parameters, current trackbars
     and time-sampled transforms. Supported drawing calls work with or without
@@ -20,12 +20,14 @@ All notable changes to Freya NLE are documented in this file.
     Windows-style relative paths. Text alignment 0–8 uses both axes.
   - `getpixeldata` returns compact RGBA userdata. `putpixeldata` updates the
     current image for subsequent reads, draws, textured quads and buffer copies
-    without changing earlier draws. Figure and text reads share one raster
-    retry and the layer's instruction budget.
+    without changing earlier draws. Buffer reads replay prior draws and copies.
+    Figure, text and buffer reads share one raster retry and the layer's
+    instruction budget.
   - Animation effects add offsets and multiply zoom and alpha. Scripts that
-    fail or draw leave the layer transform untouched. ExEdit2 scripts remain
-    placeholders. Timed trackbar queries, frame-buffer access, movie loading,
-    audio reads and native DLL calls are not supported.
+    fail, draw or produce non-finite transforms leave the layer untouched.
+    ExEdit2 scripts and scripts over the import limits remain placeholders.
+    Named effects, non-affine quads, timed trackbar queries, frame-buffer
+    access, movie loading, audio reads and native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and
