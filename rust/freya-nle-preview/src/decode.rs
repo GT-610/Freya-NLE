@@ -234,6 +234,7 @@ fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
         value.hash(hasher);
     }
     plan.param.hash(hasher);
+    plan.dialog.hash(hasher);
     plan.module_dir.hash(hasher);
     plan.module_root.hash(hasher);
     plan.module_code_page.hash(hasher);
@@ -243,6 +244,41 @@ fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
     plan.object_id.hash(hasher);
     plan.frame.hash(hasher);
     plan.totalframe.hash(hasher);
+    // The baked base (including its keyframe curve) and the camera are inputs the
+    // script reads: an edit to the object's transform or the camera must invalidate
+    // the cached texture even at an unchanged frame.
+    if let Some(base) = &plan.base {
+        base.x.to_bits().hash(hasher);
+        base.y.to_bits().hash(hasher);
+        base.z.to_bits().hash(hasher);
+        base.rx.to_bits().hash(hasher);
+        base.ry.to_bits().hash(hasher);
+        base.rz.to_bits().hash(hasher);
+        base.cx.to_bits().hash(hasher);
+        base.cy.to_bits().hash(hasher);
+        base.cz.to_bits().hash(hasher);
+        base.zoom.to_bits().hash(hasher);
+        base.aspect.to_bits().hash(hasher);
+        base.alpha.to_bits().hash(hasher);
+        for (name, points) in &base.curve {
+            name.hash(hasher);
+            points.len().hash(hasher);
+            for (time, value) in points {
+                time.to_bits().hash(hasher);
+                value.to_bits().hash(hasher);
+            }
+        }
+    }
+    if let Some(camera) = &plan.camera {
+        camera.x.to_bits().hash(hasher);
+        camera.y.to_bits().hash(hasher);
+        camera.z.to_bits().hash(hasher);
+        camera.tx.to_bits().hash(hasher);
+        camera.ty.to_bits().hash(hasher);
+        camera.tz.to_bits().hash(hasher);
+        camera.roll.to_bits().hash(hasher);
+        camera.fov.to_bits().hash(hasher);
+    }
 }
 
 fn hash_procedural_plan(plan: &ProceduralObjectRenderPlan, hasher: &mut DefaultHasher) {

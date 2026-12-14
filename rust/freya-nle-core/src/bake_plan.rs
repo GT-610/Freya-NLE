@@ -289,7 +289,8 @@ impl ScriptRenderPlan {
             totalframe: self.totalframe,
             fps: self.fps,
             screen: self.screen,
-            layer: self.layer,
+            // ExEdit reports the 1-based UI layer; the importer already decremented.
+            layer: self.layer + 1,
             object_id: self.object_id,
         }
     }
@@ -2123,10 +2124,20 @@ fn script_base_curve(effects: &[CachedEffect]) -> BTreeMap<String, Vec<(f64, f64
     let Some(transform) = effects.iter().find(|effect| effect.id == "transform") else {
         return curves;
     };
-    for (name, track) in &transform.tracks {
+    for (track_name, track) in &transform.tracks {
         if !track.numeric {
             continue;
         }
+        // The curve is keyed by the name obj.getvalue documents (zoom, rx, ry, rz,
+        // alpha), not the transform effect's own parameter names.
+        let name = match track_name.as_str() {
+            "scale" => "zoom",
+            "rotationX" => "rx",
+            "rotationY" => "ry",
+            "rotationZ" => "rz",
+            "opacity" => "alpha",
+            other => other,
+        };
         let mut curve = Vec::new();
         for point in &track.points {
             let frame = point
@@ -2144,7 +2155,7 @@ fn script_base_curve(effects: &[CachedEffect]) -> BTreeMap<String, Vec<(f64, f64
             curve.push((frame as f64 / transform.fps.max(1.0), value));
         }
         if !curve.is_empty() {
-            curves.insert(name.clone(), curve);
+            curves.insert(name.to_owned(), curve);
         }
     }
     curves
@@ -2189,10 +2200,16 @@ fn script_track_values(value: Option<&Value>) -> Vec<(String, f64)> {
     };
     map.iter()
         .filter_map(|(name, value)| {
-            value
+            let number = value
                 .as_f64()
-                .or_else(|| value.as_str().and_then(|text| text.parse::<f64>().ok()))
-                .map(|number| (name.clone(), number))
+                .or_else(|| {
+                    value.as_str().and_then(|text| {
+                        // The raw form holds `15` or the animated
+                        // `start,end,motion,param`; both carry their leading number.
+                        crate::exo::TrackValue::parse(text).map(|track| track.start)
+                    })
+                });
+            number.map(|number| (name.clone(), number))
         })
         .collect()
 }
@@ -2300,7 +2317,8 @@ fn animation_script_transform(
             totalframe: inputs.duration_frames.max(1),
             fps: inputs.fps,
             screen: inputs.screen,
-            layer: inputs.layer,
+            // ExEdit reports the 1-based UI layer; the importer already decremented.
+            layer: inputs.layer + 1,
             object_id: i64::from(inputs.clip_id),
         };
         let Ok(output) = crate::exo::evaluate_script_draw(body, &context, budget) else {
@@ -2391,7 +2409,8 @@ fn script_render_plan(
         module_code_page: value("scriptModuleCodePage").and_then(Value::as_i64),
         screen: inputs.screen,
         fps: inputs.fps,
-        layer: inputs.layer,
+        // ExEdit reports the 1-based UI layer; the importer already decremented.
+        layer: inputs.layer + 1,
         object_id: i64::from(inputs.clip_id),
         frame: inputs.frame,
         totalframe: inputs.duration_frames.max(1),
@@ -4197,7 +4216,8 @@ mod tests {
         assert_eq!(script.module_root.as_deref(), Some("/tmp"));
         assert_eq!(script.module_code_page, Some(932));
         assert_eq!((script.frame, script.totalframe), (10, 60));
-        assert_eq!((script.screen, script.layer, script.object_id), ((640, 360), 3, 7));
+        // obj.layer is the 1-based UI layer (the document layer is 0-based here).
+        assert_eq!((script.screen, script.layer, script.object_id), ((640, 360), 4, 7));
         // The plan is evaluatable end to end: the body loads a figure, which the
         // end-of-script draw picks up.
         let output = script

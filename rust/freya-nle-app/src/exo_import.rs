@@ -834,16 +834,21 @@ fn write_flat_script_params(params: &mut Map<String, Value>, filter: &ExoFilter)
         } else {
             continue;
         };
-        let stored = match kind {
-            0 => value.parse::<f64>().ok().filter(|v| v.is_finite()).map(Value::from),
-            _ => match value.as_str() {
-                "1" | "true" => Some(Value::Bool(true)),
-                "0" | "false" | "" => Some(Value::Bool(false)),
-                _ => None,
-            },
-        };
-        if let Some(stored) = stored {
-            params.insert(key.clone(), stored);
+        if kind == 0 {
+            // A trackbar is either the constant form (`15`) or the range form
+            // (`start,end,motion,param`) the object file stores for an animated
+            // value. The range form feeds the script its start value here; the
+            // motion itself is evaluated separately, and a start beats a nil.
+            if let Some(start) = TrackValue::parse(value).map(|track| track.start) {
+                params.insert(key.clone(), Value::from(start));
+            }
+        } else {
+            let flag = match value.as_str() {
+                "1" | "true" => true,
+                "0" | "false" | "" => false,
+                _ => continue,
+            };
+            params.insert(key.clone(), Value::Bool(flag));
         }
     }
 }
@@ -889,11 +894,21 @@ pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String>
 }
 
 /// Splits a stored dialog block into its name/value pairs.
+///
+/// A stored name may carry the `local` keyword ExEdit writes for checkbox defaults
+/// (`local P_VIEW=0`); the entry declares the variable as `P_VIEW`, so the keyword
+/// is stripped for the match rather than leaving the stored value unreachable.
 fn parse_dialog_values(block: &str) -> BTreeMap<String, String> {
     block
         .split(';')
         .filter_map(|item| item.split_once('='))
-        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .map(|(name, value)| {
+            let name = name
+                .trim()
+                .strip_prefix("local ")
+                .unwrap_or_else(|| name.trim());
+            (name.to_owned(), value.trim().to_owned())
+        })
         .collect()
 }
 

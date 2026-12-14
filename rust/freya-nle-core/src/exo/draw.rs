@@ -54,6 +54,9 @@ const MAX_OPTIONS: i64 = 64;
 /// Largest pixel write diff one evaluation may record: 8K squared RGBA, the raster
 /// dimension cap, so a full-image rewrite cannot allocate without bound.
 const MAX_PIXEL_WRITES: i64 = 8192 * 8192 * 4;
+/// Buffer transfers one evaluation may sequence. Matches the draw cap: a transfer
+/// rides between draws, so exceeding it is a runaway, not a big scene.
+const MAX_BUFFER_OPS: i64 = MAX_DRAWS;
 /// Instruction allowance for one frame of one script. A typical script spends thousands;
 /// this leaves room for loops that place hundreds of draws while still bounding a stuck
 /// script to a bounded slice of the caller's frame budget.
@@ -474,6 +477,9 @@ pub struct ScriptBufferOp {
     /// Draws emitted before this transfer.
     pub after_draw: usize,
     pub transfer: ScriptBufferTransfer,
+    /// The font a text resource captured, so the cached image rasterizes with the
+    /// typeface the script had chosen when it copied.
+    pub font: ScriptFont,
 }
 
 /// What a buffer transfer copies.
@@ -649,7 +655,11 @@ fn run_frame(
         vm.native_with(rand, Box::new([Value::Table(state), Value::Int(context.object_id)]));
     vm.set_global("rand", global_rand)
         .map_err(|error| runtime_error(vm, &error))?;
-    for name in ["load", "draw", "setoption", "effect", "copybuffer", "drawpoly", "setfont", "getoption", "getvalue", "setanchor"] {
+    for name in [
+        "load", "draw", "setoption", "effect", "copybuffer", "drawpoly", "setfont",
+        "getoption", "getvalue", "setanchor", "getpixel", "getpixeldata",
+        "putpixeldata", "pixeloption",
+    ] {
         let api = obj.get(Value::Str(vm.intern_str(name)));
         vm.set_global(name, api).map_err(|error| runtime_error(vm, &error))?;
     }
@@ -942,7 +952,7 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
         }
     }
     if let Value::Table(ops) = field(vm, state, "buffer_ops") {
-        for index in 1..=ops.len().min(MAX_EFFECTS) {
+        for index in 1..=ops.len().min(MAX_BUFFER_OPS) {
             let Value::Table(record) = ops.get_int(index) else {
                 continue;
             };
@@ -958,12 +968,17 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
                 Value::Table(resource) => read_resource(vm, resource),
                 _ => None,
             };
+            let font = match field(vm, record, "font") {
+                Value::Table(font) => read_font(vm, font),
+                _ => ScriptFont::default(),
+            };
             output.buffer_ops.push(ScriptBufferOp {
                 after_draw,
                 transfer: ScriptBufferTransfer::BufferFromResource {
                     destination,
                     resource,
                 },
+                font,
             });
         }
     }
@@ -973,17 +988,22 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
             let slot = index * 2 + 1;
             let (offset, value) = (writes.get_int(slot), writes.get_int(slot + 1));
             // The script wrote Lua numbers, which arrive as floats as often as
-            // integers; both carry a byte.
-            let (Some(offset), Some(value)) = (numeric_byte(offset), numeric_byte(value)) else {
+            // integers. The VALUE is a byte; the INDEX is a byte offset into the
+            // image, only bounded by the pixel count itself.
+            let (Some(offset), Some(value)) = (numeric_index(offset), numeric_byte(value))
+            else {
                 continue;
             };
             output.pixel_writes.push((offset, value));
         }
     }
     if let Value::Table(options) = field(vm, state, "options") {
-        for index in 1..=options.len().min(MAX_OPTIONS * 2) {
-            let key = options.get_int(index);
-            let value = options.get_int(index + 1);
+        // The state stores (name, value) pairs; the stride keeps a string VALUE from
+        // being read as the next pair's name.
+        let pair_count = options.len() / 2;
+        for pair in 0..pair_count.min(MAX_OPTIONS) {
+            let key = options.get_int(pair * 2 + 1);
+            let value = options.get_int(pair * 2 + 2);
             if let Value::Str(key) = key {
                 output
                     .options
@@ -1326,11 +1346,19 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
                 Value::Table(ops) => ops,
                 _ => return Err(host_error(vm, "script host state lost")),
             };
+            if ops.len() >= MAX_BUFFER_OPS {
+                return Err(host_error(vm, "script buffer transfer limit exceeded"));
+            }
             let count = draws.len();
             let record = vm.new_table().build();
             let destination_key_value = Value::Str(vm.intern_str(&destination));
             set_table_field(vm, record, "after", Value::Int(count))?;
             set_table_field(vm, record, "destination", destination_key_value)?;
+            let font_snapshot = match field(vm, state, "font") {
+                Value::Table(font) => Value::Table(font),
+                _ => Value::Nil,
+            };
+            set_table_field(vm, record, "font", font_snapshot)?;
             match resource {
                 Value::Nil => {
                     set_table_field(vm, record, "resource", Value::Nil)?;
@@ -1796,6 +1824,15 @@ fn numeric_byte(value: Value) -> Option<i64> {
     number_of(value).map(|value| value.round().clamp(0.0, 255.0) as i64)
 }
 
+/// A byte index written by a script: any non-negative whole number, clamped only by
+/// the caller's image bounds.
+fn numeric_index(value: Value) -> Option<i64> {
+    number_of(value)
+        .map(|value| value.round())
+        .filter(|value| *value >= 0.0)
+        .map(|value| value as i64)
+}
+
 /// A numeric Lua value, accepting integers and finite floats.
 fn number_of(value: Value) -> Option<f64> {
     match value {
@@ -1903,7 +1940,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
 /// `obj.setfont(name, size[, deco, colour, outline colour, bold, italic, …])`.
 fn setfont(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
-    let font = match field(vm, state, "font") {
+    let current = match field(vm, state, "font") {
         Value::Table(font) => font,
         _ => return Err(host_error(vm, "script host state lost")),
     };
@@ -1911,6 +1948,23 @@ fn setfont(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
         .ok_or_else(|| host_error(vm, "obj.setfont expects a font name"))?;
     let size = number_arg(vm, function, arguments, 1)
         .ok_or_else(|| host_error(vm, "obj.setfont expects a font size"))?;
+    // The state's font table is replaced, not mutated: a record taken by an earlier
+    // draw aliases the table it read, so in-place writes would retroactively restyle
+    // draws the script already emitted.
+    let keys = [
+        "name", "size", "deco", "color", "outline", "bold", "italic", "charspacing",
+        "linespacing",
+    ];
+    let entries: Vec<(&'static str, Value)> = keys
+        .into_iter()
+        .map(|key| (key, current.get(Value::Str(vm.intern_str(key)))))
+        .collect();
+    let mut builder = vm.new_table();
+    for (key, value) in entries {
+        builder = builder.with(key, value);
+    }
+    let font = builder.build();
+    set_table_field(vm, state, "font", Value::Table(font))?;
     set_table_field_str(vm, font, "name", &name)?;
     set_table_field(vm, font, "size", Value::Float(size))?;
     if let Some(deco) = number_arg(vm, function, arguments, 2) {
@@ -2080,9 +2134,13 @@ fn number_arg(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Option<
 }
 
 fn bool_arg(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Option<bool> {
-    match vm.nat_arg(function, arguments, index) {
+    // Lua's own truthiness: booleans pass through, any other value is true except
+    // nil and false. Scripts pass 0/1 flags and dialog-defaulted numbers.
+    let value = vm.nat_arg(function, arguments, index);
+    match value {
         Value::Bool(value) => Some(value),
-        _ => None,
+        Value::Nil => None,
+        _ => Some(true),
     }
 }
 

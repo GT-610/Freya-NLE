@@ -131,15 +131,28 @@ fn apply_buffer_transfer(
             if name == destination {
                 return;
             }
-            if let Some(source) = buffers.get(name) {
-                let source = source.clone();
-                buffers.insert(destination.clone(), source);
+            match buffers.get(name) {
+                Some(source) => {
+                    let source = source.clone();
+                    buffers.insert(destination.clone(), source);
+                }
+                // An unpopulated source is an empty buffer: the destination clears.
+                None => {
+                    if let Some(size) = buffers.get(destination).map(|buffer| (buffer.width(), buffer.height())) {
+                        buffers.insert(destination.clone(), Pixmap::new(size.0, size.1).expect("positive dimensions"));
+                    }
+                }
             }
         }
         resource => {
+            // A missing resource CLEARS the destination — the runtime's contract —
+            // rather than silently keeping what was there.
             let Some((pixmap, _)) =
-                resource_pixmap(resource.as_ref(), text, timestamp_seconds, scene)
+                resource_pixmap(resource.as_ref(), text, timestamp_seconds, scene, &op.font)
             else {
+                if let Some(size) = buffers.get(destination).map(|buffer| (buffer.width(), buffer.height())) {
+                    buffers.insert(destination.clone(), Pixmap::new(size.0, size.1).expect("positive dimensions"));
+                }
                 return;
             };
             buffers.insert(destination.clone(), pixmap);
@@ -153,6 +166,7 @@ fn resource_pixmap(
     text: &TextRasterizer,
     timestamp_seconds: f64,
     scene: (u32, u32),
+    font: &ScriptFont,
 ) -> Option<(Pixmap, (u32, u32))> {
     match resource {
         Some(ScriptResource::Figure { .. }) => {
@@ -162,7 +176,7 @@ fn resource_pixmap(
         Some(ScriptResource::Text { .. }) => {
             let draw = ScriptDraw {
                 transform: ScriptTransform::default(),
-                font: ScriptFont::default(),
+                font: font.clone(),
                 resource: resource.cloned(),
                 quad: None,
                 blend: ScriptBlend::Normal,
@@ -322,9 +336,18 @@ pub fn rasterize_script_object(
             ScriptDrawTarget::Temp => Some("tmp".to_owned()),
         };
         if let Some(name) = &target_buffer {
-            let mut buffer = buffers
-                .remove(name.as_str())
+            // The draw may read this same buffer (a self-composite to fade or
+            // rescale it): stamping a clone reads the previous content and the
+            // entry then lands the new one, which is the feedback ExEdit shows.
+            let previous = buffers.get(name.as_str());
+            let mut buffer = previous
+                .cloned()
                 .unwrap_or_else(|| Pixmap::new(width, height).expect("scene-sized buffer"));
+            if previous.is_none() {
+                // First touch: create it so a buffer-resource draw in this same
+                // call sequence can still see it exists.
+                buffers.insert(name.clone(), buffer.clone());
+            }
             stamp_draw(&mut buffer, draw, center, text, timestamp_seconds, &buffers)?;
             buffers.insert(name.clone(), buffer);
             continue;
@@ -355,14 +378,16 @@ fn draw_transform(draw: &ScriptDraw, center: Point) -> Transform {
     let scale_x = zoom * (1.0 - aspect.max(0.0));
     let scale_y = zoom * (1.0 + aspect.min(0.0));
     Transform::from_translate(position.x, position.y)
-        // pre_concat keeps each new matrix inner, so the point mapping reads left to
-        // right: place, move to the pivot, rotate and scale, move back.
+        // pre_concat keeps each new matrix inner, so the mapping reads: place, move
+        // to the pivot, scale the OBJECT, then rotate the scaled object — the order
+        // the compositor and ExEdit's own D3D pipeline use, so an aspect-squeezed
+        // shape rotates as a rigid body instead of squeezing in screen axes.
         .pre_concat(Transform::from_translate(
             transform.cx as f32,
             transform.cy as f32,
         ))
-        .pre_concat(Transform::from_scale(scale_x, scale_y))
         .pre_concat(Transform::from_rotate(transform.rz as f32))
+        .pre_concat(Transform::from_scale(scale_x, scale_y))
         .pre_concat(Transform::from_translate(
             -transform.cx as f32,
             -transform.cy as f32,
@@ -404,6 +429,56 @@ fn figure_kind(name: &str) -> Option<FigureKind> {
     }
 }
 
+/// Appends figure vertices to a path, applying the resource aspect scale. A rounded
+/// corner entry carries its apex as a quad_to control point.
+fn append_vertices(
+    builder: &mut PathBuilder,
+    vertices: &[(Point, Option<Point>)],
+    scale_x: f32,
+    scale_y: f32,
+) {
+    let Some((first, _)) = vertices.first() else {
+        return;
+    };
+    builder.move_to(first.x * scale_x, first.y * scale_y);
+    for (point, control) in &vertices[1..] {
+        let (x, y) = (point.x * scale_x, point.y * scale_y);
+        match control {
+            Some(apex) => builder.quad_to(apex.x * scale_x, apex.y * scale_y, x, y),
+            None => builder.line_to(x, y),
+        }
+    }
+}
+
+/// The pixmap variant: vertices are placed relative to a canvas centre.
+fn append_vertices_centered(
+    builder: &mut PathBuilder,
+    vertices: &[(Point, Option<Point>)],
+    scale_x: f32,
+    scale_y: f32,
+    center: Point,
+) {
+    let Some((first, _)) = vertices.first() else {
+        return;
+    };
+    builder.move_to(
+        center.x + first.x * scale_x,
+        center.y + first.y * scale_y,
+    );
+    for (point, control) in &vertices[1..] {
+        let (x, y) = (center.x + point.x * scale_x, center.y + point.y * scale_y);
+        match control {
+            Some(apex) => builder.quad_to(
+                center.x + apex.x * scale_x,
+                center.y + apex.y * scale_y,
+                x,
+                y,
+            ),
+            None => builder.line_to(x, y),
+        }
+    }
+}
+
 fn draw_figure(
     canvas: &mut Pixmap,
     draw: &ScriptDraw,
@@ -431,13 +506,7 @@ fn draw_figure(
     let scale_y = (1.0 + aspect.min(0.0)) as f32;
     let vertices = figure_vertices(kind, radius as f32, *round);
     let mut builder = PathBuilder::new();
-    let Some(first) = vertices.first() else {
-        return Ok(());
-    };
-    builder.move_to(first.x * scale_x, first.y * scale_y);
-    for vertex in &vertices[1..] {
-        builder.line_to(vertex.x * scale_x, vertex.y * scale_y);
-    }
+    append_vertices(&mut builder, &vertices, scale_x, scale_y);
     builder.close();
     let Some(path) = builder.finish() else {
         return Ok(());
@@ -471,14 +540,26 @@ fn draw_figure(
 }
 
 /// Vertices of the figure in local coordinates, before the resource aspect.
-fn figure_vertices(kind: FigureKind, radius: f32, round: bool) -> Vec<Point> {
+fn figure_vertices(
+    kind: FigureKind,
+    radius: f32,
+    round: bool,
+) -> Vec<(Point, Option<Point>)> {
     let (sides, star) = match kind {
         FigureKind::Rectangle => (4, false),
         FigureKind::Polygon(sides) => (sides, false),
         FigureKind::Star => (5, true),
     };
     let count = if star { sides * 2 } else { sides } as usize;
-    let base_rotation = -PI / 2.0;
+    // ExEdit's 四角形 is the object's own rectangle: axis-aligned, corners at the
+    // diagonals. The half step for even side counts is what the object-file import
+    // (and the native shape renderer) apply for the same figure.
+    let base_rotation = -PI / 2.0
+        - if !star && sides.is_multiple_of(2) {
+            PI / sides as f32
+        } else {
+            0.0
+        };
     let mut vertices = Vec::with_capacity(count);
     for index in 0..count {
         let angle = if star {
@@ -499,17 +580,21 @@ fn figure_vertices(kind: FigureKind, radius: f32, round: bool) -> Vec<Point> {
     if round && !star {
         round_corners(vertices, radius as f64 * ROUND_CORNER_FRACTION)
     } else {
-        vertices
+        vertices.into_iter().map(|point| (point, None)).collect()
     }
 }
 
-/// Cuts each corner into a rounded join of the given radius.
-fn round_corners(vertices: Vec<Point>, radius: f64) -> Vec<Point> {
+/// Cuts each corner into a rounded join of the given radius. Returns path points
+/// with each corner's apex as an optional quad_to control point.
+fn round_corners(vertices: Vec<Point>, radius: f64) -> Vec<(Point, Option<Point>)> {
     let count = vertices.len();
     if count < 3 || radius <= 0.0 {
-        return vertices;
+        return vertices.into_iter().map(|point| (point, None)).collect();
     }
-    let mut rounded = Vec::with_capacity(count * 3);
+    // One rounded corner = an edge point, a quad_to with the apex as control, and
+    // the other edge point — the apex itself never sits on the path, so the corner
+    // is actually rounded instead of retracing the sharp vertex.
+    let mut rounded: Vec<(Point, Option<Point>)> = Vec::with_capacity(count * 3);
     for index in 0..count {
         let previous = vertices[(index + count - 1) % count];
         let current = vertices[index];
@@ -518,24 +603,22 @@ fn round_corners(vertices: Vec<Point>, radius: f64) -> Vec<Point> {
         let delta_next = next - current;
         let previous_length =
             (delta_previous.x * delta_previous.x + delta_previous.y * delta_previous.y).sqrt();
-        let next_length =
-            (delta_next.x * delta_next.x + delta_next.y * delta_next.y).sqrt();
+        let next_length = (delta_next.x * delta_next.x + delta_next.y * delta_next.y).sqrt();
         let limit = (previous_length.min(next_length) / 2.0).min(radius as f32);
         if limit <= 0.0 || previous_length <= 0.0 || next_length <= 0.0 {
-            rounded.push(current);
+            rounded.push((current, None));
             continue;
         }
-        let offset_previous = Point::from_xy(
+        let entry = Point::from_xy(
             delta_previous.x / previous_length * limit,
             delta_previous.y / previous_length * limit,
         );
-        let offset_next = Point::from_xy(
+        let exit = Point::from_xy(
             delta_next.x / next_length * limit,
             delta_next.y / next_length * limit,
         );
-        rounded.push(current + offset_previous);
-        rounded.push(current);
-        rounded.push(current + offset_next);
+        rounded.push((current + entry, None));
+        rounded.push((current + exit, Some(current)));
     }
     rounded
 }
@@ -599,8 +682,11 @@ fn draw_quad(
             None => return Ok(()),
         },
         Some(ScriptResource::Image { path }) => {
-            let frame = freya_nle_media::decode_image(Path::new(path))
-                .map_err(|error| ScriptRasterError::TextRaster(error.to_string()))?;
+            // A missing image draws nothing in both paths — obj.draw's contract —
+            // rather than failing the whole layer from one API form.
+            let Ok(frame) = freya_nle_media::decode_image(Path::new(path)) else {
+                return Ok(());
+            };
             text_pixmap(&frame)
         }
         // A quad with no resource draws nothing, exactly as ExEdit shows for a
@@ -657,7 +743,7 @@ fn figure_pixmap(draw: &ScriptDraw) -> Pixmap {
         name,
         color,
         size,
-        line: _,
+        line,
         round,
         aspect,
     }) = &draw.resource
@@ -679,20 +765,7 @@ fn figure_pixmap(draw: &ScriptDraw) -> Pixmap {
     let vertices = figure_vertices(kind, radius as f32, *round);
     let mut builder = PathBuilder::new();
     let center = Point::from_xy(width as f32 / 2.0, height as f32 / 2.0);
-    let mut first = true;
-    for vertex in &vertices {
-        let point = Point::from_xy(
-            center.x + vertex.x * scale_x,
-            center.y + vertex.y * scale_y,
-        );
-        if first {
-            builder.move_to(point.x, point.y);
-            first = false;
-        } else {
-            builder.line_to(point.x, point.y);
-        }
-    }
-    builder.close();
+    append_vertices_centered(&mut builder, &vertices, scale_x, scale_y, center);
     if let Some(path) = builder.finish() {
         let mut paint = Paint {
             anti_alias: true,
@@ -700,6 +773,19 @@ fn figure_pixmap(draw: &ScriptDraw) -> Pixmap {
         };
         paint.set_color(figure_color(*color, 1.0));
         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        // The outline the direct draw path strokes carries into the texture too.
+        if *line > 0.0 {
+            let stroke = Stroke {
+                width: (*line).max(0.0) as f32,
+                ..Stroke::default()
+            };
+            let mut stroke_paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            stroke_paint.set_color(figure_color(*color, 1.0));
+            pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+        }
     }
     pixmap
 }
@@ -1011,10 +1097,12 @@ mod tests {
         )]);
         let frame =
             rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
-        // Unrotated the rectangle is 80 tall and 160 wide; turned a quarter it is
-        // 160 tall and 80 wide.
-        assert!(pixel(&frame, 100, 100 - 60)[3] > 0, "above centre");
-        assert_eq!(pixel(&frame, 100 - 60, 100)[3], 0, "left of centre");
+        // The figure is an axis-aligned square (ExEdit's own quad figure) with
+        // half-diagonal 80, so half-extent 56.6, squeezed 1.5x vertically by its
+        // aspect: 85 tall, 57 wide. Turned a quarter the squeeze rotates with it:
+        // 57 tall, 85 wide.
+        assert!(pixel(&frame, 100, 100 - 25)[3] > 0, "above centre");
+        assert_eq!(pixel(&frame, 100 + 45, 100)[3], 0, "right of centre");
     }
 
     #[test]
@@ -1029,10 +1117,10 @@ mod tests {
         )]);
         let frame =
             rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
-        // Half size: 40 px off-centre is outside, 20 px inside.
+        // The square's half-extent is 35.4; half zoom makes it 17.7.
         assert!(pixel(&frame, 100, 100)[3] > 0 && pixel(&frame, 100, 100)[3] < 255);
-        assert_eq!(pixel(&frame, 100, 100 - 40)[3], 0);
-        assert!(pixel(&frame, 100, 100 - 20)[3] > 0);
+        assert_eq!(pixel(&frame, 100, 100 - 25)[3], 0);
+        assert!(pixel(&frame, 100, 100 - 12)[3] > 0);
     }
 
     #[test]
@@ -1053,9 +1141,10 @@ mod tests {
         )]);
         let frame =
             rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
-        // Horizontal squeeze: 40 px right of centre is outside, 40 px below is inside.
+        // The figure is a square (half-extent 50*cos45, about 35.4) squeezed
+        // horizontally to half by its aspect: 35.4 tall, 17.7 wide.
         assert_eq!(pixel(&frame, 100 + 40, 100)[3], 0);
-        assert!(pixel(&frame, 100, 100 + 40)[3] > 0);
+        assert!(pixel(&frame, 100, 100 + 30)[3] > 0, "inside the squeezed square");
     }
 
     #[test]
@@ -1111,7 +1200,7 @@ mod tests {
         // Half of a full square maps onto the whole quad: every interior point is
         // covered, because the sub-rect stretches.
         assert!(pixel(&frame, 100, 100)[3] > 0);
-        assert!(pixel(&frame, 100 + 30, 100 + 30)[3] > 0);
+        assert!(pixel(&frame, 100 + 25, 100 + 25)[3] > 0);
         assert_eq!(pixel(&frame, 100 + 45, 100 + 45)[3], 0);
     }
 
@@ -1205,15 +1294,16 @@ mod tests {
                     destination: "cache:org".to_owned(),
                     resource: Some(figure("四角形", 30.0, Some(0x00ff00))),
                 },
+                font: ScriptFont::default(),
             }],
             ..output(Vec::new())
         };
         let frame =
             rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
-        // The cache holds the 60x60 square; the stamp centres it.
+        // The cache holds the 42x42 square (half-diagonal 30); the stamp centres it.
         assert!(pixel(&frame, 100, 100)[3] > 0);
-        assert!(pixel(&frame, 100 + 25, 100)[3] > 0);
-        assert_eq!(pixel(&frame, 100 + 35, 100)[3], 0);
+        assert!(pixel(&frame, 100 + 15, 100)[3] > 0);
+        assert_eq!(pixel(&frame, 100 + 25, 100)[3], 0);
     }
 
     #[test]
