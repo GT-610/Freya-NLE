@@ -13,10 +13,18 @@
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
 mod encoding;
+mod draw;
 mod motion;
 mod script;
 mod track;
 
+pub use draw::{
+    ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptCamera,
+    ScriptDraw, ScriptDrawBudget, ScriptDrawContext, ScriptDrawError, ScriptDrawOutput,
+    ScriptDrawTarget, ScriptEffectCall, ScriptEffectValue,
+    ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
+    evaluate_script_draw,
+};
 pub use encoding::TextEncoding;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{

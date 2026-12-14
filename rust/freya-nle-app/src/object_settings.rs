@@ -238,7 +238,13 @@ pub fn project_object_settings(
                 selected: !audio_plugin_mode && effect_is_selected(index),
                 removable: effect_is_removable(catalog, clip, index),
                 controls: metadata.map_or_else(
-                    || placeholder_controls(effect),
+                    || {
+                        if is_running_script_effect(&effect.id) {
+                            script_controls(effect, relative_frame, clip.duration)
+                        } else {
+                            placeholder_controls(effect)
+                        }
+                    },
                     |metadata| {
                         effect_controls(
                             metadata,
@@ -310,6 +316,89 @@ pub(crate) fn replace_value_payload(original: &Value, value: Value) -> Value {
     } else {
         value
     }
+}
+
+/// Editable controls for a running ExEdit script effect: one Number row per trackbar
+/// and one Boolean row per checkbox, labelled and ranged from the script's declared
+/// parameter model. The flat `track0`/`check0` parameters are what the standard editor
+/// writes, so edits, undo, and keyframes work through the ordinary machinery.
+fn script_controls(
+    effect: &EffectDocument,
+    relative_frame: i32,
+    clip_duration: i32,
+) -> Vec<ObjectControl> {
+    let descriptions = script_param_descriptions(effect);
+    let duration = clip_duration.max(0);
+    let frame = relative_frame.clamp(0, duration);
+    let mut controls = Vec::new();
+    // Ordered by the raw groups, which keep the script's own declaration order.
+    for group in ["exoTracks", "exoChecks"] {
+        let Some(entries) = effect.params.get(group).and_then(Value::as_object) else {
+            continue;
+        };
+        let is_check = group == "exoChecks";
+        for (key, _) in entries {
+            let fallback = effect.params.get(key).cloned().unwrap_or(Value::Null);
+            let track = effect
+                .keyframes
+                .as_ref()
+                .and_then(|tracks| tracks.get(key));
+            let value = evaluate_keyframe_track(track, &fallback, duration, frame);
+            let description = descriptions.get(key.as_str()).copied();
+            let label = description
+                .and_then(|description| description.get("label"))
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(key);
+            let mut control = ObjectControl {
+                kind: if is_check {
+                    ObjectControlKind::Boolean
+                } else {
+                    ObjectControlKind::Number
+                },
+                source_kind: "script".to_owned(),
+                param: Some(key.clone()),
+                label: label.to_owned(),
+                expression: None,
+                minimum: description.and_then(|d| d.get("min")).and_then(Value::as_f64),
+                maximum: description.and_then(|d| d.get("max")).and_then(Value::as_f64),
+                step: description.and_then(|d| d.get("step")).and_then(Value::as_f64),
+                decimals: Some(3),
+                unit: description
+                    .and_then(|d| d.get("unit"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        description
+                            .and_then(|d| d.get("scale"))
+                            .and_then(Value::as_f64)
+                            .map(|scale| format!("×{scale}"))
+                    })
+                    .unwrap_or_default(),
+                filter: String::new(),
+                disabled: false,
+                keyframed: track.is_some(),
+                value: value.clone(),
+                relative_frame,
+                clip_duration: duration,
+                interval_start: 0,
+                interval_end: 0,
+                start_value: value.clone(),
+                end_value: value,
+                start_interpolation: String::new(),
+                keyframes: Vec::new(),
+                options: Vec::new(),
+            };
+            if is_check {
+                control.minimum = None;
+                control.maximum = None;
+                control.step = None;
+                control.decimals = None;
+            }
+            controls.push(control);
+        }
+    }
+    controls
 }
 
 /// Builds read-only controls for an imported placeholder.
@@ -395,6 +484,11 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
         }
     }
     controls
+}
+
+/// Whether an effect id names a running ExEdit script, whose controls are editable.
+fn is_running_script_effect(id: &str) -> bool {
+    id == "aviutl_script" || id == "aviutl_anm_script"
 }
 
 /// Borrow the original metadata; a malformed description must not hide valid later rows.
@@ -838,6 +932,57 @@ mod placeholder_tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn running_script_controls_are_editable_with_labels_and_ranges() {
+        let effect = EffectDocument {
+            id: "aviutl_script".to_owned(),
+            name: "自定义物件".to_owned(),
+            enabled: true,
+            params: serde_json::Map::from_iter([
+                (
+                    "exoTracks".to_owned(),
+                    json!({"track0": "15", "track1": "3"}),
+                ),
+                ("exoChecks".to_owned(), json!({"check0": "1"})),
+                // The importer writes the flat, typed values beside the raw maps.
+                ("track0".to_owned(), json!(15.0)),
+                ("track1".to_owned(), json!(3.0)),
+                ("check0".to_owned(), json!(true)),
+                (
+                    "exoScriptParams".to_owned(),
+                    json!([
+                        {"name": "track0", "label": "半径", "min": 0.0, "max": 100.0, "step": 1.0, "default": 20.0},
+                        {"name": "track1", "label": "速度", "min": -10.0, "max": 10.0, "step": 0.1, "default": 0.0},
+                        {"name": "check0", "label": "结合", "kind": "check", "default": false}
+                    ]),
+                ),
+                ("scriptBody".to_owned(), json!("obj.ox = obj.track0")),
+            ]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        };
+        let controls = script_controls(&effect, 0, 30);
+        assert_eq!(controls.len(), 3);
+        let track = &controls[0];
+        assert_eq!(track.kind, ObjectControlKind::Number);
+        assert_eq!(track.param.as_deref(), Some("track0"));
+        assert_eq!(track.label, "半径");
+        assert_eq!(track.minimum, Some(0.0));
+        assert_eq!(track.maximum, Some(100.0));
+        assert!(!track.disabled, "a running script's rows are editable");
+        assert_eq!(track.value, json!(15.0));
+        let check = &controls[2];
+        assert_eq!(check.kind, ObjectControlKind::Boolean);
+        assert_eq!(check.param.as_deref(), Some("check0"));
+        assert_eq!(check.value, json!(true));
+
+        // The dispatch picks these for a running script id and the placeholder rows
+        // for everything else.
+        assert!(is_running_script_effect("aviutl_script"));
+        assert!(is_running_script_effect("aviutl_anm_script"));
+        assert!(!is_running_script_effect("aviutl.exo.placeholder"));
+    }
 
     #[test]
     fn placeholders_expose_their_preserved_values() {

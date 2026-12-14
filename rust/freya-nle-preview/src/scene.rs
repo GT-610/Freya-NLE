@@ -433,6 +433,8 @@ impl PreviewPlanner {
                     },
                     opacity,
                 )
+            } else if let Some(script) = layer.script {
+                (PreviewContent::Script { plan: Box::new(script) }, 1.0)
             } else if let Some(nested) = layer.nested_scene {
                 if stack.contains(&nested.target_scene_id) {
                     self.warn_once(
@@ -1846,6 +1848,82 @@ mod tests {
     /// value each field reaches the compositor with is the plan's default, and
     /// asserts it equals the compositor's own default. A field whose defaults
     /// legitimately differ has to be named here, with the reason.
+    #[test]
+    fn a_script_object_plan_reaches_the_preview_with_its_frame_context() {
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30.0, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 7,
+                "sceneId": 1,
+                "type": "aviutl_script",
+                "start": 0,
+                "duration": 30,
+                "layer": 2,
+                "effects": [
+                    {"id": "transform", "params": {"x": 12, "y": -8}},
+                    {"id": "aviutl_script", "params": {
+                        "scriptBody": "obj.load(\"figure\",\"円\",0xffffff,20)",
+                        "exoScript": "dot",
+                        "exoTracks": {"track0": "4"},
+                        "exoChecks": {"check0": "1"}
+                    }}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 5).expect("scene plans");
+        let layer = &planned.scene.layers[0];
+        // The placement is the object's own transform; the script content carries the
+        // body and the frame's parameter values.
+        assert_eq!((layer.transform.x, layer.transform.y), (12.0, -8.0));
+        let PreviewContent::Script { plan } = &layer.content else {
+            panic!("script layer content, found {:?}", layer.content);
+        };
+        assert_eq!(plan.script_name, "dot");
+        assert_eq!((plan.frame, plan.totalframe), (5, 30));
+        assert_eq!(plan.tracks, [("track0".to_owned(), 4.0)]);
+        assert_eq!(plan.checks, [("check0".to_owned(), true)]);
+        // The plan is evaluatable from what the planner handed over.
+        let output = plan
+            .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
+            .expect("script evaluates");
+        assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn an_animation_script_folds_its_mutation_into_the_layer_transform() {
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30.0, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 1,
+                "sceneId": 1,
+                "type": "text",
+                "start": 0,
+                "duration": 30,
+                "layer": 0,
+                "effects": [
+                    {"id": "text", "params": {"text": "MM"}},
+                    {"id": "aviutl_anm_script", "params": {
+                        "scriptBody": "obj.ox = obj.track0; obj.alpha = 0.5",
+                        "exoTracks": {"track0": "24"}
+                    }},
+                    {"id": "transform", "params": {"x": 10, "scale": 200, "opacity": 0.8}}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+        let transform = planned.scene.layers[0].transform;
+        // Offsets add and alpha multiplies, on top of the object's own placement.
+        assert_eq!(transform.x, 34.0);
+        assert!((transform.scale_percent - 200.0).abs() < 1e-6);
+        assert!((transform.opacity - 0.4).abs() < 1e-6);
+    }
+
     #[test]
     fn every_transform_field_reaches_the_compositor_with_its_own_default() {
         let document = document(json!({

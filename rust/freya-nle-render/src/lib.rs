@@ -2,11 +2,15 @@
 
 mod effects;
 mod procedural;
+mod script;
 mod shape;
 mod text;
 
 pub use effects::{NativeEffectMode, NativeRenderDefinition, VisualEffect};
 pub use procedural::{ProceduralRasterError, rasterize_procedural_object};
+pub use script::{
+    ScriptRasterError, evaluate_script_layer, pixels_for_plan, rasterize_script_object,
+};
 pub use shape::{ShapeRasterError, rasterize_shape};
 pub use text::{TextRasterError, TextRasterizer, set_emoji_directories};
 
