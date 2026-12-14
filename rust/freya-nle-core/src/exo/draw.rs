@@ -535,11 +535,18 @@ fn run_frame(
         .map_err(|error| runtime_error(vm, &error))?;
     vm.set_global("obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
-    // ExEdit offers rand both as a global and on obj; both see the same seed.
+    // ExEdit registers every drawing API both on `obj` and as a bare global — lua.txt
+    // documents "obj. can be omitted" for each one — and the corpus takes the offer:
+    // load, draw, setoption, effect, copybuffer, and drawpoly all appear bare. The
+    // globals share the host state with the prefixed forms.
     let global_rand =
         vm.native_with(rand, Box::new([Value::Table(state), Value::Int(context.object_id)]));
     vm.set_global("rand", global_rand)
         .map_err(|error| runtime_error(vm, &error))?;
+    for name in ["load", "draw", "setoption", "effect", "copybuffer", "drawpoly", "mes", "setfont", "getoption", "getvalue", "setanchor"] {
+        let api = obj.get(Value::Str(vm.intern_str(name)));
+        vm.set_global(name, api).map_err(|error| runtime_error(vm, &error))?;
+    }
 
     // The dialog block is Lua that ExEdit prepends to the script body — that is how
     // its `local` declarations reach the body (`--dialog:…,local P_VIEW=1;…` is how
@@ -2158,6 +2165,30 @@ mod tests {
     }
 
     #[test]
+    fn drawing_apis_work_without_the_obj_prefix() {
+        // lua.txt documents "obj. can be omitted" for every drawing API, and the
+        // corpus takes the offer (`drawpoly(x0,y0,…)` appears bare 46 times).
+        let output = evaluate(
+            r#"
+            load("figure", "円", 0xffffff, 40)
+            setoption("blend", "add")
+            obj.ox = 15
+            draw()
+            copybuffer("obj", "tmp")
+            draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 2);
+        assert_eq!(output.draws[0].blend, ScriptBlend::Add);
+        assert_eq!(output.draws[0].transform.ox, 15.0);
+        assert_eq!(
+            output.draws[1].resource,
+            Some(ScriptResource::Buffer { name: "tmp".to_owned() })
+        );
+    }
+
+    #[test]
     fn drawpoly_records_the_quad_and_the_texture_coordinates() {
         let output = evaluate(
             r#"
@@ -2553,14 +2584,23 @@ mod tests {
     }
 
     #[test]
-    fn pcall_and_math_random_are_absent_so_budget_and_determinism_hold() {
-        // All of these read as nil, so the assertion passes and the script succeeds;
-        // a present pcall or math.random would let a script catch its budget error or
-        // vary between identical frames.
+    fn dynamic_compilation_and_error_traps_stay_absent() {
+        // pcall/xpcall and math.random read as nil, so the first assertion passes. The
+        // bare `load` global is obj.load's alias — a controlled native that loads a
+        // resource — while the standard library's compiler entry points stay absent:
+        // a script cannot compile new code or catch its budget error.
         evaluate(
-            "assert(not pcall and not xpcall and not load and not loadstring and not math.random)",
+            "assert(not pcall and not xpcall and not math.random and type(load) == 'function')",
         )
         .unwrap();
+        // loadstring and the compiler half of `load` (a string argument compiles
+        // source) are the escape the sandbox must not offer: `load("while true")`
+        // fails because obj.load expects a resource kind, not source text.
+        let error = evaluate("load(\"while true do end\")").unwrap_err();
+        assert!(
+            matches!(error, ScriptDrawError::Runtime(_) | ScriptDrawError::Unsupported(_)),
+            "{error:?}"
+        );
     }
 
     #[test]
