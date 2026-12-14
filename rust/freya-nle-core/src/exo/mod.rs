@@ -224,11 +224,20 @@ impl ExoFilter {
         TrackValue::parse(self.value(key)?)
     }
 
+    /// ExEdit stores checkboxes as integers; some packages write 100 for on.
+    pub fn parse_check(text: &str) -> Option<bool> {
+        match text.trim() {
+            "true" => Some(true),
+            "false" | "" => Some(false),
+            value => value.parse::<i64>().ok().map(|n| n != 0),
+        }
+    }
+
     /// A positional boolean (`check0`, `check1`, …).
     pub fn check(&self, index: usize) -> bool {
         self.value(&format!("check{index}"))
-            .and_then(|value| value.trim().parse::<i32>().ok())
-            .is_some_and(|value| value != 0)
+            .and_then(Self::parse_check)
+            .unwrap_or(false)
     }
 
     /// A named boolean stored as `0`/`1`, such as the text object's `B` or `I`.

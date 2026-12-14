@@ -2224,12 +2224,7 @@ fn script_check_values(value: Option<&Value>) -> Vec<(String, bool)> {
             let flag = match value {
                 Value::Bool(flag) => Some(*flag),
                 Value::Number(number) => number.as_f64().map(|number| number != 0.0),
-                // ExEdit writes checkboxes as 0/1 text.
-                Value::String(text) => match text.trim() {
-                    "1" | "true" => Some(true),
-                    "0" | "false" | "" => Some(false),
-                    _ => None,
-                },
+                Value::String(text) => crate::exo::ExoFilter::parse_check(text),
                 _ => None,
             };
             flag.map(|flag| (name.clone(), flag))
