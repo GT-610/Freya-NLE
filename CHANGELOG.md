@@ -5,17 +5,32 @@ All notable changes to Freya NLE are documented in this file.
 ## [Unreleased]
 
 ### Added
-- ExEdit custom-object and animation-effect scripts run. A `.exo` object whose own filter is
-  カスタムオブジェクト / 自定义物件 imports as a running script clip when the
-  configured AviUtl package carries its script: per-frame Lua 5.1 evaluation in a
-  budgeted sandbox (the contract the `.tra` motion runtime proved), the draws
-  rasterized to a scene-sized texture under the object's own transform and effect
-  stack. Figures, text through `obj.setfont`, multiple draws, per-draw blend modes,
-  and deterministic `obj.rand` are carried; unsupported APIs (`obj.getvalue`,
-  `obj.drawpoly`, pixel access, media loads, ExEdit2 scripts) fail the layer with a
-  named error instead of guessing. Animation effects whose scripts resolve run as
-  transform mutations: offsets add, zoom and alpha multiply, chained scripts
-  accumulate, and a script that fails or draws leaves the transform untouched.
+- ExEdit scripts run. A `.exo` object whose own filter is カスタムオブジェクト /
+  自定义物件 imports as a running script clip, and an アニメーション効果 filter
+  whose script resolves runs as a transform mutation, when the configured AviUtl
+  package carries the script. Evaluation is per-frame Lua 5.1 in a budgeted
+  sandbox (the contract the `.tra` motion runtime proved), and the draws
+  rasterize to a scene-sized texture under the object's own transform and effect
+  stack.
+  - The carried API: all `obj` fields; `obj.load` of figures (both packs'
+    spellings), text through `obj.setfont`, and images resolved against the
+    script's directory; multiple `obj.draw`s with per-draw blend modes;
+    `obj.drawpoly` quads with optional texture coordinates; the virtual buffer and
+    named caches (`copybuffer`, `obj.load("tempbuffer")`); `obj.getvalue`
+    current-value and time-interpolated forms; `obj.getoption` (camera, script
+    identity, sections); the pixel family (`getpixel`, `getpixeldata`,
+    `putpixeldata`) via a two-pass evaluation that rasterizes the object's own
+    image; `--dialog` values, including table literals and `local` declarations,
+    prepended to the body the way ExEdit runs them; every drawing API registered
+    as a bare global as well as on `obj`; and deterministic `obj.rand`.
+  - A running script's trackbars and checkboxes are ordinary editable parameters:
+    edits and undo work, and keyframing a trackbar animates the script's input.
+  - Animated animation effects fold into the layer transform: offsets add, zoom
+    and alpha multiply, and chained scripts accumulate on the same base. A script
+    that fails or draws leaves the transform untouched.
+  - Still unsupported, each failing the layer by name instead of guessing:
+    `obj.getaudio`, the frame buffer, `obj.load("movie")`, ExEdit2 `*2` scripts,
+    and cross-entry global sharing within one script file.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and
