@@ -38,6 +38,7 @@ use luna_core::runtime::{Gc, Table, Value};
 use luna_core::version::LuaVersion;
 use luna_core::vm::{LuaError, Vm};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
@@ -119,7 +120,11 @@ impl std::error::Error for ScriptDrawError {}
 /// The object's own standard-drawing outputs, the values `obj.getvalue` reads. The
 /// zoom keeps `obj.getvalue`'s documented unit (100 is unscaled), which differs from
 /// `obj.zoom`'s 1.0.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+///
+/// The `curve` carries the animated fields' keyframed samples so the time form
+/// `obj.getvalue("x", t)` can answer a past or future time; a field that never
+/// animates reads its constant.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptBaseValues {
     pub x: f64,
     pub y: f64,
@@ -136,6 +141,53 @@ pub struct ScriptBaseValues {
     pub aspect: f64,
     /// 0.0..=1.0.
     pub alpha: f64,
+    /// Sampled keyframe curves for the animated fields, by the base value names.
+    pub curve: BTreeMap<String, Vec<(f64, f64)>>,
+}
+
+impl ScriptBaseValues {
+    /// The value at a time in seconds, linear between samples and clamped at the
+    /// ends. A field without a curve is its constant.
+    pub fn value_at(&self, name: &str, time_seconds: f64) -> Option<f64> {
+        let Some(points) = self.curve.get(name) else {
+            return match name {
+                "x" => Some(self.x),
+                "y" => Some(self.y),
+                "z" => Some(self.z),
+                "rx" => Some(self.rx),
+                "ry" => Some(self.ry),
+                "rz" => Some(self.rz),
+                "cx" => Some(self.cx),
+                "cy" => Some(self.cy),
+                "cz" => Some(self.cz),
+                "zoom" => Some(self.zoom),
+                "aspect" => Some(self.aspect),
+                "alpha" => Some(self.alpha),
+                _ => None,
+            };
+        };
+        let (first_time, first_value) = points.first()?;
+        if time_seconds <= *first_time {
+            return Some(*first_value);
+        }
+        let (last_time, last_value) = points.last()?;
+        if time_seconds >= *last_time {
+            return Some(*last_value);
+        }
+        for (index, (time, value)) in points.iter().enumerate() {
+            if *time >= time_seconds
+                && let Some((previous_time, previous_value)) = points.get(index.wrapping_sub(1))
+            {
+                let span = time - previous_time;
+                if span <= 0.0 {
+                    return Some(*value);
+                }
+                let fraction = (time_seconds - previous_time) / span;
+                return Some(previous_value + (value - previous_value) * fraction);
+            }
+        }
+        Some(*last_value)
+    }
 }
 
 /// The scene camera at this frame, as `obj.getoption("camera_param")` reports it.
@@ -686,7 +738,8 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
                 .build()
         })
         .map_or(Value::Nil, Value::Table);
-    let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values]));
+    let curve_table = build_curve_table(vm, context.base);
+    let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
     let getoption = vm.native_with(getoption, Box::new([state_arg, Value::Table(camera)]));
 
     let mut builder = vm
@@ -1275,12 +1328,38 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
 /// other form — a time argument, an (effect, item) pair, another layer's values — needs
 /// state this runtime does not carry and fails as unsupported.
 fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    // A time or section argument means the script wants interpolation this runtime
-    // cannot supply.
-    if !vm.nat_arg(function, arguments, 1).is_nil() {
-        return Err(unsupported_error(vm, "obj.getvalue(target, time)"));
-    }
     let state = host_state(vm, function)?;
+    // The time form answers from the base curve: a keyframed transform field sampled
+    // at the requested seconds, linear between its own keyframes. A section argument
+    // (a midpoint index) still fails by name — the import carries endpoints only.
+    let time_argument = number_arg(vm, function, arguments, 1);
+    if time_argument.is_some() && !vm.nat_arg(function, arguments, 2).is_nil() {
+        return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
+    }
+    if let Some(time_seconds) = time_argument
+        && let Value::Str(name) = vm.nat_arg(function, arguments, 0)
+        && let Value::Table(curve) = vm.nat_upval(function, 2)
+    {
+        let name = String::from_utf8_lossy(name.as_bytes()).into_owned();
+        let known = matches!(
+            name.as_bytes(),
+            b"x" | b"y" | b"z" | b"rx" | b"ry" | b"rz" | b"cx" | b"cy" | b"cz" | b"zoom"
+                | b"aspect" | b"alpha"
+        );
+        if !known {
+            let api = format!("obj.getvalue(\"{name}\", time)");
+            return Err(unsupported_error(vm, &api));
+        }
+        let key = Value::Str(vm.intern_str(&name));
+        match curve.get(key) {
+            Value::Table(samples) => {
+                let value = interpolate_curve(vm, samples, time_seconds);
+                return Ok(vm.nat_return(function, &[value]));
+            }
+            // The field never animated: its constant.
+            _ => return read_base_value(vm, function, &name),
+        }
+    }
     let base = vm.nat_upval(function, 1);
     let obj = obj_table(vm, state)?;
     let read_base = |vm: &mut Vm, name: &str| -> Option<f64> {
@@ -1328,6 +1407,119 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         _ => return Err(unsupported_error(vm, "obj.getvalue")),
     };
     Ok(vm.nat_return(function, &[value]))
+}
+
+/// Builds the Lua-side curve table: field name → array of {time, value} pairs.
+fn build_curve_table(vm: &mut Vm, base: Option<&ScriptBaseValues>) -> Value {
+    let Some(base) = base else {
+        return Value::Nil;
+    };
+    if base.curve.is_empty() {
+        return Value::Nil;
+    }
+    let names: Vec<(String, Value)> = base
+        .curve
+        .keys()
+        .map(|name| (name.clone(), Value::Str(vm.intern_str(name))))
+        .collect();
+    let pairs: Vec<Vec<(i64, Gc<Table>)>> = base
+        .curve
+        .values()
+        .map(|points| {
+            points
+                .iter()
+                .enumerate()
+                .map(|(index, (time, value))| {
+                    let pair = vm
+                        .new_table()
+                        .with("time", Value::Float(*time))
+                        .with("value", Value::Float(*value))
+                        .build();
+                    (i64::try_from(index).expect("bounded by keyframes") + 1, pair)
+                })
+                .collect()
+        })
+        .collect();
+    let fields: Vec<(String, Gc<Table>)> = names
+        .into_iter()
+        .zip(pairs)
+        .map(|((name, _), samples)| {
+            let mut table = vm.new_table();
+            for (index, pair) in samples {
+                table = table.with(index, Value::Table(pair));
+            }
+            (name, table.build())
+        })
+        .collect();
+    let mut builder = vm.new_table();
+    for (name, samples) in fields {
+        builder = builder.with(name.as_str(), Value::Table(samples));
+    }
+    Value::Table(builder.build())
+}
+
+/// Linear interpolation over one field's {time, value} sample pairs.
+fn interpolate_curve(vm: &mut Vm, samples: Gc<Table>, time_seconds: f64) -> Value {
+    let count = samples.len().max(0);
+    let read_pair = |vm: &mut Vm, index: i64| -> Option<(f64, f64)> {
+        let Value::Table(pair) = samples.get_int(index) else {
+            return None;
+        };
+        let time = pair.get(Value::Str(vm.intern_str("time")));
+        let value = pair.get(Value::Str(vm.intern_str("value")));
+        match (number_of(time), number_of(value)) {
+            (Some(time), Some(value)) => Some((time, value)),
+            _ => None,
+        }
+    };
+    let Some((first_time, first_value)) = read_pair(vm, 1) else {
+        return Value::Float(0.0);
+    };
+    if time_seconds <= first_time || count <= 1 {
+        return Value::Float(first_value);
+    }
+    let Some((last_time, last_value)) = read_pair(vm, count) else {
+        return Value::Float(first_value);
+    };
+    if time_seconds >= last_time {
+        return Value::Float(last_value);
+    }
+    for index in 1..count {
+        let (next_time, next_value) = read_pair(vm, index + 1).unwrap_or((last_time, last_value));
+        if next_time >= time_seconds {
+            let (previous_time, previous_value) =
+                read_pair(vm, index).unwrap_or((first_time, first_value));
+            let span = next_time - previous_time;
+            if span <= 0.0 {
+                return Value::Float(next_value);
+            }
+            let fraction = (time_seconds - previous_time) / span;
+            return Value::Float(previous_value + (next_value - previous_value) * fraction);
+        }
+    }
+    Value::Float(last_value)
+}
+
+/// The constant base value of a field, for a curve that never animated.
+fn read_base_value(vm: &mut Vm, function: u32, name: &str) -> Result<u32, LuaError> {
+    let base = vm.nat_upval(function, 1);
+    let Value::Table(base) = &base else {
+        return Ok(vm.nat_return(function, &[Value::Nil]));
+    };
+    let value = base.get(Value::Str(vm.intern_str(name)));
+    if matches!(value, Value::Nil) {
+        return Ok(vm.nat_return(function, &[Value::Nil]));
+    }
+    Ok(vm.nat_return(function, &[value]))
+}
+
+/// A numeric Lua value, accepting integers and finite floats.
+fn number_of(value: Value) -> Option<f64> {
+    match value {
+        Value::Int(value) => Some(value as f64),
+        Value::Float(value) if value.is_finite() => Some(value),
+        _ => None,
+    }
 }
 
 /// Reads the Nth trackbar off the obj table.
@@ -2356,9 +2548,40 @@ mod tests {
     }
 
     #[test]
-    fn getvalue_times_effect_pairs_and_multi_targets_fail_by_name() {
+    fn getvalue_with_a_time_interpolates_the_keyframed_curve() {
+        let base = super::ScriptBaseValues {
+            x: 40.0,
+            curve: BTreeMap::from([(
+                "x".to_owned(),
+                vec![(0.0, 0.0), (1.0, 100.0), (2.0, 200.0)],
+            )]),
+            ..super::ScriptBaseValues::default()
+        };
+        let context = ScriptDrawContext {
+            base: Some(&base),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue("x", 0.0) == 0)
+            assert(obj.getvalue("x", 0.5) == 50)
+            assert(obj.getvalue("x", 1.5) == 150)
+            assert(obj.getvalue("x", 3.0) == 200)
+            assert(obj.getvalue("x", -1.0) == 0)
+            -- An unanimated field reads its constant at any time.
+            assert(obj.getvalue("y", 1.0) == 0)
+            obj.load("figure", "円", 0xffffff, 10)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn effect_pairs_layer_targets_and_sections_fail_by_name() {
         for body in [
-            "obj.getvalue(\"x\", 0.5)",
+            "obj.getvalue(\"x\", 0.5, 0)",
             "obj.getvalue(\"ぼかし\", \"範囲\")",
             "obj.getvalue(\"pos\")",
             "obj.getvalue(\"layer7.x\")",

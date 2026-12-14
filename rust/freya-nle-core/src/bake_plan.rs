@@ -1640,6 +1640,7 @@ impl BakePlan {
                         fps: self.fps,
                         screen: (self.scene_width, self.scene_height),
                         camera: script_camera_at(camera_targets, clip.layer, &camera),
+                        base_curve: script_base_curve(&clip.effects),
                     },
                     &mut script_budget,
                 );
@@ -1680,6 +1681,7 @@ impl BakePlan {
                         screen: (self.scene_width, self.scene_height),
                         transform,
                         camera: script_camera_at(camera_targets, clip.layer, &camera),
+                        base_curve: script_base_curve(&clip.effects),
                     },
                     &evaluated_effects,
                 );
@@ -2093,6 +2095,41 @@ fn counter_text(
 /// parameters first — these are what the settings editor writes and what a keyframed
 /// script parameter evaluates through — then any raw `exoTracks`/`exoChecks` entry the
 /// flat form has not replaced.
+/// Samples the transform effect's animated fields into (time, value) curves for
+/// `obj.getvalue`'s time form. Points keep their own keyframe frames; a field without
+/// a track is absent from the map and reads its constant.
+fn script_base_curve(effects: &[CachedEffect]) -> BTreeMap<String, Vec<(f64, f64)>> {
+    let mut curves = BTreeMap::new();
+    let Some(transform) = effects.iter().find(|effect| effect.id == "transform") else {
+        return curves;
+    };
+    for (name, track) in &transform.tracks {
+        if !track.numeric {
+            continue;
+        }
+        let mut curve = Vec::new();
+        for point in &track.points {
+            let frame = point
+                .get("frame")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            let value = point
+                .get("value")
+                .and_then(|value| match value {
+                    Value::Number(number) => number.as_f64(),
+                    Value::String(text) => text.parse::<f64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            curve.push((frame as f64 / transform.fps.max(1.0), value));
+        }
+        if !curve.is_empty() {
+            curves.insert(name.clone(), curve);
+        }
+    }
+    curves
+}
+
 type ScriptTrackValues = (Vec<(String, f64)>, Vec<(String, bool)>);
 
 fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
@@ -2164,7 +2201,7 @@ fn script_check_values(value: Option<&Value>) -> Vec<(String, bool)> {
 }
 
 /// Facts an animation script evaluation needs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AnimationScriptInputs {
     clip_id: i32,
     layer: i32,
@@ -2173,6 +2210,8 @@ struct AnimationScriptInputs {
     fps: f64,
     screen: (i32, i32),
     camera: Option<crate::exo::ScriptCamera>,
+    /// Keyframed transform curves for `obj.getvalue`'s time form.
+    base_curve: BTreeMap<String, Vec<(f64, f64)>>,
 }
 
 /// Runs every `aviutl_anm_script` effect in stack order and folds what each one
@@ -2190,11 +2229,14 @@ fn animation_script_transform(
     inputs: AnimationScriptInputs,
     budget: &mut crate::exo::ScriptDrawBudget,
 ) {
+    // The curve is threaded through the inputs; the evaluator effects are per-frame
+    // and no longer carry the tracks.
     // Every script in the chain reads the same base — the object's state before any
     // animation script ran — the way `obj.getvalue` reads the standard drawing's
     // outputs rather than a previous script's offsets. The mutations themselves
     // accumulate onto the transform below.
     let base = crate::exo::ScriptBaseValues {
+        curve: inputs.base_curve.clone(),
         x: f64::from(transform.x),
         y: f64::from(transform.y),
         z: f64::from(transform.z),
@@ -2265,7 +2307,7 @@ fn animation_script_transform(
 
 /// Timing and scene facts a script plan needs, bundled to keep the extractor's
 /// signature small.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ScriptPlanInputs {
     layer: i32,
     clip_id: i32,
@@ -2275,6 +2317,8 @@ struct ScriptPlanInputs {
     screen: (i32, i32),
     transform: EvaluatedTransform,
     camera: Option<crate::exo::ScriptCamera>,
+    /// Keyframed transform curves for `obj.getvalue`'s time form.
+    base_curve: BTreeMap<String, Vec<(f64, f64)>>,
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -2331,6 +2375,7 @@ fn script_render_plan(
         frame: inputs.frame,
         totalframe: inputs.duration_frames.max(1),
         base: Some(crate::exo::ScriptBaseValues {
+            curve: inputs.base_curve.clone(),
             x: f64::from(inputs.transform.x),
             y: f64::from(inputs.transform.y),
             z: f64::from(inputs.transform.z),
