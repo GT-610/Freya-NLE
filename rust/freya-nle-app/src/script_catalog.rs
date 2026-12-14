@@ -200,10 +200,7 @@ impl ScriptCatalog {
     /// The custom-object entry a filter names, with its Lua body and the directory
     /// `require` resolves against. ExEdit2 `*2` scripts are excluded: they run
     /// against the ExEdit2 API, which the custom-object runtime does not carry.
-    pub(crate) fn object_script(
-        &self,
-        filter: &ExoFilter,
-    ) -> Option<(&ScriptEntry, &str, &Path)> {
+    pub(crate) fn object_script(&self, filter: &ExoFilter) -> Option<(&ScriptEntry, &str, &Path)> {
         let name = filter.script_name()?;
         let (entry, stem) = split_name(name);
         let script = self.lookup(Kind::Object, stem)?;

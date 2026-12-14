@@ -18,7 +18,9 @@
 //! formula check requires the extended `uf_easing` scripts from the AviUtl CN pack.
 
 use freya_nle_app::effect_catalog::EffectCatalog;
-use freya_nle_app::exo_import::{ImportPlacement, PLACEHOLDER_ID, compose_dialog, plan_import_with_scripts};
+use freya_nle_app::exo_import::{
+    ImportPlacement, PLACEHOLDER_ID, compose_dialog, plan_import_with_scripts,
+};
 use freya_nle_app::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{ProjectDocument, ProjectSettings, SceneDocument};
 use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject, ScriptFile, ScriptFormat};
@@ -246,10 +248,7 @@ fn shipped_object_files_import_without_losing_objects() {
 /// The corpus check evaluates with the entry's declared defaults, exactly what the
 /// import folds in when an object file stored no dialog values.
 fn compose_dialog_defaults(entry: &freya_nle_core::exo::ScriptEntry) -> Option<String> {
-    let filter = ExoFilter::new([(
-        "_name".to_owned(),
-        "カスタムオブジェクト".to_owned(),
-    )]);
+    let filter = ExoFilter::new([("_name".to_owned(), "カスタムオブジェクト".to_owned())]);
     compose_dialog(entry, &filter)
 }
 
@@ -323,8 +322,8 @@ fn uf_easing_exponential_uses_the_package_module_formula() {
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
 fn custom_object_scripts_evaluate_with_neutral_parameters() {
-    let root = std::env::var("AVIUTL_SAMPLES")
-        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
+    let root =
+        std::env::var("AVIUTL_SAMPLES").expect("set AVIUTL_SAMPLES to the AviUtl package root");
     let root = Path::new(&root);
     let catalog = ScriptCatalog::scan(root);
 
@@ -419,7 +418,9 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 Err(freya_nle_core::exo::ScriptDrawError::Runtime(message)) => {
                     runtime_errors += 1;
                     if runtime_samples.len() < 12
-                        && !runtime_samples.iter().any(|(seen, _): &(String, String)| *seen == message)
+                        && !runtime_samples
+                            .iter()
+                            .any(|(seen, _): &(String, String)| *seen == message)
                     {
                         runtime_samples.push((message, path.display().to_string()));
                     }
@@ -454,8 +455,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
 fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
-    let root = std::env::var("AVIUTL_SAMPLES")
-        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
+    let root =
+        std::env::var("AVIUTL_SAMPLES").expect("set AVIUTL_SAMPLES to the AviUtl package root");
     let root = Path::new(&root);
     let (catalog, _) = EffectCatalog::load();
     let scripts = ScriptCatalog::scan(root);
@@ -490,10 +491,8 @@ fn shipped_exo_scripts_resolve_evaluate_and_render_draws() {
         // Bake a mid frame and evaluate every script plan the real file produced.
         let mut document = empty_project(&file, &scene);
         document.clips = outcome.clips.clone();
-        let Ok(mut plan) = freya_nle_core::api::SceneRenderPlan::from_document(
-            &document,
-            scene.id,
-        ) else {
+        let Ok(mut plan) = freya_nle_core::api::SceneRenderPlan::from_document(&document, scene.id)
+        else {
             failures.push(format!("{}: scene missing", path.display()));
             continue;
         };

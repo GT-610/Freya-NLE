@@ -820,7 +820,6 @@ impl ScriptMetadataBudget {
     }
 }
 
-
 /// Composes the `--dialog` value block an ExEdit object carries: every dialog
 /// variable with the value the object file stored, or the entry's declared default
 /// when it stored none. ExEdit sets these as globals before the script runs.
@@ -890,9 +889,10 @@ fn literal_default(default: &str) -> Option<String> {
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return Some(trimmed.to_ascii_lowercase());
     }
-    if trimmed.strip_prefix("0x").is_some_and(|hex| {
-        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
-    }) {
+    if trimmed
+        .strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+    {
         return Some(trimmed.to_owned());
     }
     if trimmed.parse::<f64>().is_ok() {
@@ -1048,7 +1048,10 @@ impl FilterContext<'_> {
     }
 
     fn animation_script(&self, filter: &ExoFilter) -> Option<EffectDocument> {
-        if !matches!(filter.display_name(), "アニメーション効果" | "动画效果" | "動畫效果") {
+        if !matches!(
+            filter.display_name(),
+            "アニメーション効果" | "动画效果" | "動畫效果"
+        ) {
             return None;
         }
         self.running_script(filter, "aviutl_anm_script")
@@ -1088,10 +1091,21 @@ impl FilterContext<'_> {
             params.insert("scriptModuleCodePage".to_owned(), Value::from(code_page));
         }
         for (key, value) in &filter.entries {
-            if key.starts_with("track") && let Some(track) = TrackValue::parse(value) {
+            if key.starts_with("track")
+                && let Some(track) = TrackValue::parse(value)
+            {
                 let motion = self.motion(&track, true);
-                write_track(&mut effect, key, &track, &motion, self.duration, std::convert::identity);
-            } else if key.starts_with("check") && let Some(flag) = ExoFilter::parse_check(value) {
+                write_track(
+                    &mut effect,
+                    key,
+                    &track,
+                    &motion,
+                    self.duration,
+                    std::convert::identity,
+                );
+            } else if key.starts_with("check")
+                && let Some(flag) = ExoFilter::parse_check(value)
+            {
                 effect.params.insert(key.clone(), Value::Bool(flag));
             }
         }
@@ -2374,7 +2388,11 @@ mod tests {
         let clip = &outcome.clips[0];
         // The text object keeps its own translation; the animation script takes its
         // stack position between the object and the standard drawing.
-        let ids: Vec<&str> = clip.effects.iter().map(|effect| effect.id.as_str()).collect();
+        let ids: Vec<&str> = clip
+            .effects
+            .iter()
+            .map(|effect| effect.id.as_str())
+            .collect();
         assert_eq!(ids, ["transform", "aviutl_anm_script", "text"]);
         let anm = clip
             .effects
@@ -2382,18 +2400,18 @@ mod tests {
             .find(|effect| effect.id == "aviutl_anm_script")
             .expect("animation script effect");
         assert_eq!(anm.params["exoTracks"]["track0"], "150,208,1");
-        assert!(anm.params["scriptBody"]
-            .as_str()
-            .is_some_and(|body| body.contains("obj.zoom")));
+        assert!(
+            anm.params["scriptBody"]
+                .as_str()
+                .is_some_and(|body| body.contains("obj.zoom"))
+        );
 
         // One bake folds the mutation: the scale at frame four is 150 + 4 × 2.
         let mut document = empty_project();
         document.clips = outcome.clips.clone();
-        let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(
-            &document,
-            document.scenes[0].id,
-        )
-        .expect("scene exists");
+        let mut plan =
+            freya_nle_core::api::SceneRenderPlan::from_document(&document, document.scenes[0].id)
+                .expect("scene exists");
         let frame = plan.evaluate(4);
         let layer = frame.layers.first().expect("clip is active");
         assert!((layer.transform.scale_percent - 158.0).abs() < 1e-6);
@@ -2444,8 +2462,8 @@ mod tests {
         // the imported body draws the figure with the file's track value.
         let mut document = empty_project();
         document.clips = outcome.clips.clone();
-        let mut plan = SceneRenderPlan::from_document(&document, document.scenes[0].id)
-            .expect("scene exists");
+        let mut plan =
+            SceneRenderPlan::from_document(&document, document.scenes[0].id).expect("scene exists");
         let frame = plan.evaluate(5);
         let layer = frame.layers.first().expect("script clip is active");
         assert!((layer.transform.x - 10.0).abs() < 1e-6);

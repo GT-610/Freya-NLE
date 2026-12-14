@@ -7446,11 +7446,8 @@ mod tests {
         assert_eq!(effect.params["track0"], serde_json::json!(9.0));
 
         let document = workspace.document();
-        let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(
-            &document,
-            2,
-        )
-        .expect("scene exists");
+        let mut plan =
+            freya_nle_core::api::SceneRenderPlan::from_document(document, 2).expect("scene exists");
         let frame = plan.evaluate(0);
         let script = frame.layers[0]
             .script

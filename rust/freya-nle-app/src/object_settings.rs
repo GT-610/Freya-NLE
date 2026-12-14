@@ -339,10 +339,7 @@ fn script_controls(
         let is_check = group == "exoChecks";
         for (key, _) in entries {
             let fallback = effect.params.get(key).cloned().unwrap_or(Value::Null);
-            let track = effect
-                .keyframes
-                .as_ref()
-                .and_then(|tracks| tracks.get(key));
+            let track = effect.keyframes.as_ref().and_then(|tracks| tracks.get(key));
             let value = evaluate_keyframe_track(track, &fallback, duration, frame);
             let description = descriptions.get(key.as_str()).copied();
             let label = description
@@ -360,9 +357,15 @@ fn script_controls(
                 param: Some(key.clone()),
                 label: label.to_owned(),
                 expression: None,
-                minimum: description.and_then(|d| d.get("min")).and_then(Value::as_f64),
-                maximum: description.and_then(|d| d.get("max")).and_then(Value::as_f64),
-                step: description.and_then(|d| d.get("step")).and_then(Value::as_f64),
+                minimum: description
+                    .and_then(|d| d.get("min"))
+                    .and_then(Value::as_f64),
+                maximum: description
+                    .and_then(|d| d.get("max"))
+                    .and_then(Value::as_f64),
+                step: description
+                    .and_then(|d| d.get("step"))
+                    .and_then(Value::as_f64),
                 decimals: Some(3),
                 unit: description
                     .and_then(|d| d.get("unit"))
