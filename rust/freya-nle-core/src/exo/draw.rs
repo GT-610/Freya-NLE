@@ -51,6 +51,9 @@ const MAX_EFFECTS: i64 = 128;
 const MAX_EFFECT_PARAMS: usize = 128;
 /// Extra `obj.setoption` pairs recorded for one evaluation.
 const MAX_OPTIONS: i64 = 64;
+/// Largest pixel write diff one evaluation may record: 8K squared RGBA, the raster
+/// dimension cap, so a full-image rewrite cannot allocate without bound.
+const MAX_PIXEL_WRITES: i64 = 8192 * 8192 * 4;
 /// Instruction allowance for one frame of one script. A typical script spends thousands;
 /// this leaves room for loops that place hundreds of draws while still bounding a stuck
 /// script to a bounded slice of the caller's frame budget.
@@ -965,7 +968,7 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
         }
     }
     if let Value::Table(writes) = field(vm, state, "pixel_writes") {
-        let count = writes.len().min(MAX_EFFECTS * 4) / 2;
+        let count = writes.len().min(MAX_PIXEL_WRITES) / 2;
         for index in 0..count {
             let slot = index * 2 + 1;
             let (offset, value) = (writes.get_int(slot), writes.get_int(slot + 1));
