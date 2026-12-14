@@ -238,6 +238,8 @@ pub struct ScriptRenderPlan {
     pub totalframe: i32,
     /// The object's evaluated standard-drawing outputs, for `obj.getvalue`.
     pub base: Option<crate::exo::ScriptBaseValues>,
+    /// The scene camera covering this layer, for `obj.getoption("camera_param")`.
+    pub camera: Option<crate::exo::ScriptCamera>,
 }
 
 impl ScriptRenderPlan {
@@ -250,6 +252,8 @@ impl ScriptRenderPlan {
             &self.body,
             &crate::exo::ScriptDrawContext {
                 base: self.base.as_ref(),
+                camera: self.camera,
+                script_name: self.script_name.clone(),
                 module_dir: self.module_dir.as_deref().map(std::path::Path::new),
                 module_root: self.module_root.as_deref().map(std::path::Path::new),
                 module_encoding: self
@@ -1635,6 +1639,7 @@ impl BakePlan {
                         duration_frames: clip.duration_frames,
                         fps: self.fps,
                         screen: (self.scene_width, self.scene_height),
+                        camera: script_camera_at(camera_targets, clip.layer, &camera),
                     },
                     &mut script_budget,
                 );
@@ -1674,6 +1679,7 @@ impl BakePlan {
                         fps: self.fps,
                         screen: (self.scene_width, self.scene_height),
                         transform,
+                        camera: script_camera_at(camera_targets, clip.layer, &camera),
                     },
                     &evaluated_effects,
                 );
@@ -2166,6 +2172,7 @@ struct AnimationScriptInputs {
     duration_frames: i32,
     fps: f64,
     screen: (i32, i32),
+    camera: Option<crate::exo::ScriptCamera>,
 }
 
 /// Runs every `aviutl_anm_script` effect in stack order and folds what each one
@@ -2214,6 +2221,9 @@ fn animation_script_transform(
         let (tracks, checks) = script_values_at_frame(effect);
         let context = crate::exo::ScriptDrawContext {
             base: Some(&base),
+            camera: inputs.camera,
+            script_name: value("exoScript").and_then(Value::as_str).unwrap_or_default()
+                .to_owned(),
             module_dir: value("scriptModuleDir").and_then(Value::as_str).map(std::path::Path::new),
             module_root: value("scriptModuleRoot").and_then(Value::as_str).map(std::path::Path::new),
             module_encoding: value("scriptModuleCodePage")
@@ -2264,6 +2274,7 @@ struct ScriptPlanInputs {
     fps: f64,
     screen: (i32, i32),
     transform: EvaluatedTransform,
+    camera: Option<crate::exo::ScriptCamera>,
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -2334,6 +2345,7 @@ fn script_render_plan(
             aspect: f64::from(inputs.transform.aspect),
             alpha: f64::from(inputs.transform.opacity),
         }),
+        camera: inputs.camera,
     })
 }
 
@@ -2489,6 +2501,32 @@ fn evaluated_camera_control(
         target_z: parameter("tz", 0.0),
         roll_degrees: parameter("roll", 0.0),
         field_of_view_degrees,
+    })
+}
+
+/// The scene camera a script on this layer sees, or none when no camera targets it.
+///
+/// ExEdit reports the camera a script's own layer falls under; a layer outside every
+/// camera's range has no camera, and the script reads an empty table there.
+fn script_camera_at(
+    camera_targets: Option<(i32, i32)>,
+    layer: i32,
+    camera: &Option<CameraRenderPlan>,
+) -> Option<crate::exo::ScriptCamera> {
+    let covered = camera_covers(camera_targets, layer);
+    if !covered {
+        return None;
+    }
+    let camera = camera.as_ref()?;
+    Some(crate::exo::ScriptCamera {
+        x: f64::from(camera.position_x),
+        y: f64::from(camera.position_y),
+        z: f64::from(camera.position_z),
+        tx: f64::from(camera.target_x),
+        ty: f64::from(camera.target_y),
+        tz: f64::from(camera.target_z),
+        roll: f64::from(camera.roll_degrees),
+        fov: f64::from(camera.field_of_view_degrees),
     })
 }
 

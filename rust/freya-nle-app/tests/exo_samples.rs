@@ -382,6 +382,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             let dialog = compose_dialog_defaults(entry);
             let context = freya_nle_core::exo::ScriptDrawContext {
                 base: None,
+                camera: None,
+                script_name: String::new(),
                 module_dir: directory.as_deref(),
                 module_root: catalog.module_root(),
                 module_encoding: catalog.classic_encoding(),

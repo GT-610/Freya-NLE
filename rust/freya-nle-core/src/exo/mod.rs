@@ -19,9 +19,9 @@ mod script;
 mod track;
 
 pub use draw::{
-    ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
-    ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget,
-    ScriptBaseValues, ScriptEffectCall, ScriptEffectValue, ScriptFont, ScriptQuad,
+    ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptCamera,
+    ScriptDraw, ScriptDrawBudget, ScriptDrawContext, ScriptDrawError, ScriptDrawOutput,
+    ScriptDrawTarget, ScriptEffectCall, ScriptEffectValue, ScriptFont, ScriptQuad,
     ScriptResource, ScriptTransform, evaluate_script_draw,
 };
 pub use encoding::TextEncoding;

@@ -926,6 +926,7 @@ mod tests {
                             zoom: 100.0,
                             ..freya_nle_core::api::ScriptBaseValues::default()
                         }),
+                        camera: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -980,6 +981,7 @@ mod tests {
                         param: None,
                         dialog: None,
                         base: None,
+                        camera: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -1023,6 +1025,7 @@ mod tests {
                         param: None,
                         dialog: None,
                         base: None,
+                        camera: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
