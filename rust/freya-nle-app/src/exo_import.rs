@@ -20,8 +20,8 @@ use freya_nle_core::api::{
     ClipDocument, EffectDocument, EffectMetadata, ProjectDocument, SceneDocument,
 };
 use freya_nle_core::exo::{
-    DialogKind, ExoFile, ExoFilter, ExoObject, MotionBudget, MotionContext, MotionSample,
-    ScriptEntry, TextEncoding, TrackValue, evaluate_motion,
+    DialogKind, ExoFile, ExoFilter, ExoObject, MAX_SCRIPT_BODY_BYTES, MotionBudget, MotionContext,
+    MotionSample, ScriptEntry, TextEncoding, TrackValue, dialog_items, evaluate_motion,
 };
 use serde_json::{Map, Value, json};
 use std::{cell::Cell, collections::BTreeMap};
@@ -39,7 +39,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// cap keeps a malformed or hostile path from allocating without bound.
 pub const MAX_OBJECT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Bounds the optional script descriptions copied into placeholders in one import.
+/// Charge each embedded copy, even when multiple objects refer to the same file.
+const SCRIPT_SOURCE_BUDGET: usize = 16 * 1024 * 1024;
+/// Bounds optional descriptions across running scripts and placeholders.
 const SCRIPT_METADATA_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Reads and parses an AviUtl object file from disk.
@@ -197,6 +199,7 @@ pub fn plan_import_with_scripts(
         scripts,
         motion_budget: MotionBudget::default(),
         motion_fallbacks: Cell::new(0),
+        script_source_remaining: Cell::new(SCRIPT_SOURCE_BUDGET),
         script_metadata: ScriptMetadataBudget {
             remaining: Cell::new(SCRIPT_METADATA_BUDGET),
             omitted: Cell::new(0),
@@ -310,8 +313,6 @@ fn translate_object(
 
     let display = object_filter.display_name();
     let mut effects = Vec::new();
-    // The script catalog is consulted only for placeholders; a translated object has a
-    // catalogue entry whose parameters already carry labels and ranges.
     let object_placeholder = || context.placeholder(object_filter);
     let (clip_type, object_effect) = match figure_shape(object_filter, catalog, &context) {
         Some((clip_type, effect)) => {
@@ -333,16 +334,14 @@ fn translate_object(
                     (placeholder_type(display), object_placeholder())
                 }
             },
-            None => match context.script_object(object_filter) {
-                Some(effect) => {
+            None => match context.running_script(object_filter, "aviutl_script") {
+                Ok(effect) => {
                     report.scripts += 1;
                     ("aviutl_script".to_owned(), effect)
                 }
-                None => {
+                Err(note) => {
                     report.placeholders += 1;
-                    report
-                        .notes
-                        .push(placeholder_note(display, object_filter.script_name()));
+                    report.notes.push(note);
                     (placeholder_type(display), object_placeholder())
                 }
             },
@@ -646,15 +645,17 @@ fn translate_filter(
 ) -> EffectDocument {
     let display = filter.display_name();
     let Some(mapping): Option<&FilterMapping> = filter_mapping(display) else {
-        if let Some(effect) = context.animation_script(filter) {
-            report.scripts += 1;
-            return effect;
-        }
-        report.placeholders += 1;
-        report
-            .notes
-            .push(placeholder_note(display, filter.script_name()));
-        return context.placeholder(filter);
+        return match context.running_script(filter, "aviutl_anm_script") {
+            Ok(effect) => {
+                report.scripts += 1;
+                effect
+            }
+            Err(note) => {
+                report.placeholders += 1;
+                report.notes.push(note);
+                context.placeholder(filter)
+            }
+        };
     };
     let Some(metadata) = catalog.find(mapping.effect_id) else {
         report.placeholders += 1;
@@ -866,8 +867,7 @@ pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String>
 /// (`local P_VIEW=0`); the entry declares the variable as `P_VIEW`, so the keyword
 /// is stripped for the match rather than leaving the stored value unreachable.
 fn parse_dialog_values(block: &str) -> BTreeMap<String, String> {
-    block
-        .split(';')
+    dialog_items(block)
         .filter_map(|item| item.split_once('='))
         .map(|(name, value)| {
             let name = name
@@ -900,7 +900,11 @@ fn literal_default(default: &str) -> Option<String> {
     }
     // Quoted strings keep their quotes; a bare word is a string too. Anything with
     // structure (braces, calls, operators) is an expression, not a literal.
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+    if trimmed.len() >= 2
+        && ['"', '\'']
+            .iter()
+            .any(|&quote| trimmed.starts_with(quote) && trimmed.ends_with(quote))
+    {
         return Some(trimmed.to_owned());
     }
     if trimmed
@@ -908,7 +912,8 @@ fn literal_default(default: &str) -> Option<String> {
         .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && !trimmed.chars().all(|c| c == '.')
     {
-        return Some(trimmed.to_owned());
+        // The accepted bare alphabet excludes escapes and quote characters.
+        return Some(format!("\"{trimmed}\""));
     }
     None
 }
@@ -1015,6 +1020,7 @@ struct ImportContext<'a> {
     scripts: Option<&'a ScriptCatalog>,
     motion_budget: MotionBudget,
     motion_fallbacks: Cell<usize>,
+    script_source_remaining: Cell<usize>,
     script_metadata: ScriptMetadataBudget,
 }
 
@@ -1034,38 +1040,39 @@ impl FilterContext<'_> {
         placeholder_effect(filter, description)
     }
 
-    /// Builds the clip's own effect for a custom object whose script the catalog
-    /// carries: the body travels with the project, together with every parameter
-    /// value and module root the per-frame evaluation needs.
-    fn script_object(&self, filter: &ExoFilter) -> Option<EffectDocument> {
-        if !matches!(
-            filter.display_name(),
-            "カスタムオブジェクト" | "自定义物件" | "自訂物件"
-        ) {
-            return None;
+    /// Keep an unresolved or over-budget entry inspectable, with the actual reason.
+    fn running_script(&self, filter: &ExoFilter, id: &str) -> Result<EffectDocument, String> {
+        let display = filter.display_name();
+        let missing = || placeholder_note(display, filter.script_name());
+        let scripts = self.import.scripts.ok_or_else(missing)?;
+        let (entry, body, directory) = match (id, display) {
+            ("aviutl_script", "カスタムオブジェクト" | "自定义物件" | "自訂物件") => {
+                scripts.object_script(filter)
+            }
+            ("aviutl_anm_script", "アニメーション効果" | "动画效果" | "動畫效果") => {
+                scripts.animation_script(filter)
+            }
+            _ => None,
         }
-        self.running_script(filter, "aviutl_script")
-    }
-
-    fn animation_script(&self, filter: &ExoFilter) -> Option<EffectDocument> {
-        if !matches!(
-            filter.display_name(),
-            "アニメーション効果" | "动画效果" | "動畫效果"
-        ) {
-            return None;
-        }
-        self.running_script(filter, "aviutl_anm_script")
-    }
-
-    /// Retain the same source metadata as an unresolved effect. Both kinds of
-    /// running script also have editable, typed parameters and native keyframes.
-    fn running_script(&self, filter: &ExoFilter, id: &str) -> Option<EffectDocument> {
-        let scripts = self.import.scripts?;
-        let (entry, body, directory) = match id {
-            "aviutl_script" => scripts.object_script(filter)?,
-            "aviutl_anm_script" => scripts.animation_script(filter)?,
-            _ => return None,
+        .ok_or_else(missing)?;
+        let rejected = |reason: &str| {
+            format!(
+                "{display}: ExEdit script {} {reason}, preserved as a disabled placeholder",
+                filter.script_name().unwrap_or_default()
+            )
         };
+        if body.len() > MAX_SCRIPT_BODY_BYTES {
+            return Err(rejected(&format!(
+                "exceeds the {MAX_SCRIPT_BODY_BYTES}-byte script body limit"
+            )));
+        }
+        let remaining = self
+            .import
+            .script_source_remaining
+            .get()
+            .checked_sub(body.len())
+            .ok_or_else(|| rejected("exceeds the aggregate script source budget"))?;
+        self.import.script_source_remaining.set(remaining);
         let mut effect = placeholder_effect(filter, self.import.script_metadata.describe(entry));
         effect.id = id.to_owned();
         effect.enabled = !filter.is_disabled();
@@ -1090,6 +1097,18 @@ impl FilterContext<'_> {
         {
             params.insert("scriptModuleCodePage".to_owned(), Value::from(code_page));
         }
+        // Descriptions are optional. The editable defaults must survive even when
+        // their labels and ranges no longer fit the metadata budget.
+        for track in &entry.tracks {
+            if track.lua_name.starts_with("track") {
+                params.insert(track.lua_name.clone(), number(track.default));
+            }
+        }
+        for check in &entry.checks {
+            if check.lua_name.starts_with("check") {
+                params.insert(check.lua_name.clone(), Value::Bool(check.default));
+            }
+        }
         for (key, value) in &filter.entries {
             if key.starts_with("track")
                 && let Some(track) = TrackValue::parse(value)
@@ -1109,7 +1128,7 @@ impl FilterContext<'_> {
                 effect.params.insert(key.clone(), Value::Bool(flag));
             }
         }
-        Some(effect)
+        Ok(effect)
     }
 
     fn motion(&self, track: &TrackValue, scalar: bool) -> ImportedMotion {
@@ -2316,9 +2335,96 @@ mod tests {
     }
 
     #[test]
+    fn script_source_limits_preserve_excess_objects_and_effects() {
+        let package = tempfile::tempdir().unwrap();
+        let body = "-".repeat(MAX_SCRIPT_BODY_BYTES);
+        std::fs::write(package.path().join("full.obj"), &body).unwrap();
+        std::fs::write(package.path().join("over.anm"), format!("{body}\n")).unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let fits = SCRIPT_SOURCE_BUDGET / MAX_SCRIPT_BODY_BYTES;
+        let mut data = "[exedit]\n".to_owned();
+        for i in 0..=fits {
+            data.push_str(&format!("[{i}]\nstart={f}\nend={f}\nlayer=1\n[{i}.0]\n_name=カスタムオブジェクト\nname=full\ntrack0=12\n", f=i+1));
+            if i == 0 {
+                data.push_str("[0.1]\n_name=アニメーション効果\nname=over\ncheck0=1\n");
+            }
+        }
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, fits);
+        assert_eq!(outcome.report.placeholders, 2);
+        let notes = outcome.report.notes.join(" ");
+        assert!(
+            notes.contains("script body limit") && notes.contains("aggregate script source budget")
+        );
+        let placeholders: Vec<_> = outcome
+            .clips
+            .iter()
+            .flat_map(|c| &c.effects)
+            .filter(|e| e.id == PLACEHOLDER_ID)
+            .collect();
+        assert_eq!(placeholders.len(), 2);
+        assert!(
+            placeholders
+                .iter()
+                .all(|e| !e.enabled && !e.params.contains_key("scriptBody"))
+        );
+        assert_eq!(placeholders[0].params["exoChecks"]["check0"], "1");
+        assert_eq!(placeholders[1].params["exoTracks"]["track0"], "12");
+    }
+
+    #[test]
+    fn declared_defaults_and_stored_dialog_strings_reach_lua() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("settings.obj"),
+            r#"--track0:Size,1,100,20
+--check0:Visible,1
+--dialog:Style,style=plain;Title,title="default";Options,options={}
+assert(style == "plain" and title == "a;b" and options[2] == "c;d")
+assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
+"#,
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let file = ExoFile::parse("[exedit]\n[0]\nstart=1\nend=30\nlayer=1\n[0.0]\n_name=カスタムオブジェクト\nname=settings\ncheck0=invalid\nparam=title=\"a;b\";options={1;[=[c;d]=]}\n".as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let mut document = empty_project();
+        document.clips = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &document,
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        )
+        .clips;
+        let mut plan =
+            freya_nle_core::api::SceneRenderPlan::from_document(&document, document.scenes[0].id)
+                .unwrap();
+        let frame = plan.evaluate(0);
+        frame.layers[0]
+            .script
+            .as_ref()
+            .unwrap()
+            .evaluate(&Default::default())
+            .unwrap();
+    }
+
+    #[test]
     fn an_import_bounds_repeated_descriptions_without_losing_raw_values() {
         let package = tempfile::tempdir().unwrap();
-        let label = "x".repeat(SCRIPT_METADATA_BUDGET / 10);
+        let label = "x".repeat(SCRIPT_METADATA_BUDGET / 40);
         std::fs::write(
             package.path().join("large.obj"),
             format!("--track0:{label},0,100,10\n--check0:Enabled,0\n"),
@@ -2326,7 +2432,7 @@ mod tests {
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
         let mut data = "[exedit]\n".to_owned();
-        for index in 0..3 {
+        for index in 0..8 {
             data.push_str(&format!(
                 "[{index}]\nstart={frame}\nend={frame}\nlayer=1\n[{index}.0]\n_name=カスタムオブジェクト\nname=large\ntrack0=12.5\ncheck0=1\n",
                 frame = index + 1,
@@ -2345,13 +2451,13 @@ mod tests {
         );
         // The objects run as ExEdit scripts now, and the description budget still
         // bounds their metadata without losing any raw value.
-        assert_eq!(outcome.report.scripts, 3);
+        assert_eq!(outcome.report.scripts, 8);
         assert_eq!(outcome.report.placeholders, 0);
         assert!(outcome.report.notes[0].contains("omitted from 2 script-backed item(s)"));
         for (index, clip) in outcome.clips.iter().enumerate() {
             assert_eq!(clip.clip_type, "aviutl_script");
             let params = &clip.effects[0].params;
-            assert_eq!(params.contains_key("exoScriptParams"), index == 0);
+            assert_eq!(params.contains_key("exoScriptParams"), index < 6);
             assert!(params.contains_key("scriptBody"));
             assert_eq!(params["exoTracks"]["track0"], "12.5");
             assert_eq!(params["exoChecks"]["check0"], "1");
@@ -2478,7 +2584,7 @@ mod tests {
         assert_eq!(
             output.draws[0].resource,
             Some(freya_nle_core::exo::ScriptResource::Figure {
-                name: "円".to_owned(),
+                name: "円".into(),
                 color: Some(0xff0000),
                 size: 25.0,
                 line: 0.0,

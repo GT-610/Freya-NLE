@@ -43,13 +43,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
-const MAX_LUA_BYTES: usize = 256 * 1024;
+/// Largest Lua body one evaluation accepts. The importer applies the same limit
+/// before it decides a script can run, so an oversized body is preserved as a
+/// placeholder instead of failing every frame.
+pub const MAX_SCRIPT_BODY_BYTES: usize = 256 * 1024;
 /// Draw calls one script may emit; more is a runaway loop, not a picture.
 const MAX_DRAWS: i64 = 1024;
 /// Effect invocations one script may record.
 const MAX_EFFECTS: i64 = 128;
-/// Parameter pairs one `obj.effect` call may carry.
-const MAX_EFFECT_PARAMS: usize = 128;
+/// Native strings retained by one output, independently of the VM heap.
+const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
 /// Extra `obj.setoption` pairs recorded for one evaluation.
 const MAX_OPTIONS: i64 = 64;
 /// Cumulative host-side pixel copies per evaluation. Lua's heap budget does
@@ -123,6 +126,9 @@ pub enum ScriptDrawError {
     NeedsPixels {
         resource: Option<ScriptResource>,
         font: Box<ScriptFont>,
+        /// Present when the object image is a script buffer: the caller rebuilds it
+        /// from these ordered operations instead of rasterizing a single resource.
+        buffer: Option<Box<ScriptBufferRequest>>,
     },
     /// The script raised a Lua error; the message is the error text.
     Runtime(String),
@@ -148,9 +154,9 @@ impl std::error::Error for ScriptDrawError {}
 /// zoom keeps `obj.getvalue`'s documented unit (100 is unscaled), which differs from
 /// `obj.zoom`'s 1.0.
 ///
-/// The `curve` carries the animated fields' keyframed samples so the time form
-/// `obj.getvalue("x", t)` can answer a past or future time; a field that never
-/// animates reads its constant.
+/// The `curve` carries the animated fields' keyframes so the time form
+/// `obj.getvalue("x", t)` samples the same interpolation the picture uses; a field
+/// that never animates reads its constant.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptBaseValues {
     pub x: f64,
@@ -168,52 +174,60 @@ pub struct ScriptBaseValues {
     pub aspect: f64,
     /// 0.0..=1.0.
     pub alpha: f64,
-    /// Sampled keyframe curves for the animated fields, by the base value names.
-    pub curve: BTreeMap<String, Vec<(f64, f64)>>,
+    /// Keyframed curves for the animated fields, by the base value names.
+    pub curve: Arc<BTreeMap<String, ScriptCurve>>,
+}
+
+/// One animated field's keyframes, kept in document frames with the interpolation
+/// each segment stores, so a timed `obj.getvalue` samples what the picture shows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScriptCurve {
+    pub fps: f64,
+    pub points: Arc<[serde_json::Value]>,
+}
+
+impl ScriptCurve {
+    fn sample(&self, time_seconds: f64) -> Option<f64> {
+        let frame = (time_seconds * self.fps).round();
+        if !frame.is_finite() || frame < f64::from(i32::MIN) || frame > f64::from(i32::MAX) {
+            return None;
+        }
+        let sampled = crate::keyframe_document::evaluate_resolved_track(
+            &self.points,
+            frame as i32,
+            &serde_json::Value::Null,
+        );
+        crate::bake_plan::numeric_value(&sampled).or_else(|| sampled.as_str()?.parse().ok())
+    }
 }
 
 impl ScriptBaseValues {
-    /// The value at a time in seconds, linear between samples and clamped at the
-    /// ends. A field without a curve is its constant.
+    /// The value at a time in seconds, sampled with the keyframes' own interpolation
+    /// and clamped at the ends. A field without a curve is its constant.
     pub fn value_at(&self, name: &str, time_seconds: f64) -> Option<f64> {
-        let Some(points) = self.curve.get(name) else {
-            return match name {
-                "x" => Some(self.x),
-                "y" => Some(self.y),
-                "z" => Some(self.z),
-                "rx" => Some(self.rx),
-                "ry" => Some(self.ry),
-                "rz" => Some(self.rz),
-                "cx" => Some(self.cx),
-                "cy" => Some(self.cy),
-                "cz" => Some(self.cz),
-                "zoom" => Some(self.zoom),
-                "aspect" => Some(self.aspect),
-                "alpha" => Some(self.alpha),
-                _ => None,
-            };
+        let Some(curve) = self.curve.get(name) else {
+            return self.constant(name);
         };
-        let (first_time, first_value) = points.first()?;
-        if time_seconds <= *first_time {
-            return Some(*first_value);
+        curve.sample(time_seconds)
+    }
+
+    /// The unanimated value of a base field.
+    pub fn constant(&self, name: &str) -> Option<f64> {
+        match name {
+            "x" => Some(self.x),
+            "y" => Some(self.y),
+            "z" => Some(self.z),
+            "rx" => Some(self.rx),
+            "ry" => Some(self.ry),
+            "rz" => Some(self.rz),
+            "cx" => Some(self.cx),
+            "cy" => Some(self.cy),
+            "cz" => Some(self.cz),
+            "zoom" => Some(self.zoom),
+            "aspect" => Some(self.aspect),
+            "alpha" => Some(self.alpha),
+            _ => None,
         }
-        let (last_time, last_value) = points.last()?;
-        if time_seconds >= *last_time {
-            return Some(*last_value);
-        }
-        for (index, (time, value)) in points.iter().enumerate() {
-            if *time >= time_seconds
-                && let Some((previous_time, previous_value)) = points.get(index.wrapping_sub(1))
-            {
-                let span = time - previous_time;
-                if span <= 0.0 {
-                    return Some(*value);
-                }
-                let fraction = (time_seconds - previous_time) / span;
-                return Some(previous_value + (value - previous_value) * fraction);
-            }
-        }
-        Some(*last_value)
     }
 }
 
@@ -320,11 +334,11 @@ pub struct ScriptDrawContext<'a> {
 
 impl ScriptDrawContext<'_> {
     fn time(&self) -> f64 {
-        f64::from(self.frame) / self.fps.max(1.0)
+        f64::from(self.frame) / self.fps
     }
 
     fn totaltime(&self) -> f64 {
-        f64::from(self.totalframe) / self.fps.max(1.0)
+        f64::from(self.totalframe) / self.fps
     }
 }
 
@@ -399,7 +413,7 @@ impl ScriptTransform {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptFont {
     /// Empty selects the environment's default font, as in ExEdit.
-    pub name: String,
+    pub name: Arc<str>,
     pub size: f64,
     /// 0–6: plain, shadow, faint shadow, outline, thin outline, bold outline, square.
     pub deco: i64,
@@ -416,7 +430,7 @@ pub struct ScriptFont {
 impl Default for ScriptFont {
     fn default() -> Self {
         Self {
-            name: String::new(),
+            name: Arc::default(),
             size: 30.0,
             deco: 0,
             color: None,
@@ -435,7 +449,7 @@ pub enum ScriptResource {
     /// `obj.load("figure", name, color, size, line, round, aspect)`.
     Figure {
         /// Localized built-in figure name as written by the script.
-        name: String,
+        name: Arc<str>,
         /// 0xRRGGBB.
         color: Option<i64>,
         /// Drawn half-extent: a figure of size 100 covers 200 px.
@@ -446,9 +460,10 @@ pub enum ScriptResource {
         /// -1.0..=1.0.
         aspect: f64,
     },
-    /// `obj.load("text", text, speed, time, align)`.
+    /// `obj.load("text", text, speed, time, align)`. The string is shared: a frame
+    /// that draws one long text many times must not copy it per draw.
     Text {
-        text: String,
+        text: Arc<str>,
         /// Characters per second; 0 shows the whole string.
         speed: f64,
         /// Elapsed seconds against `speed`.
@@ -458,14 +473,14 @@ pub enum ScriptResource {
     },
     /// `obj.load("image", path)`, resolved against the script's directory when the
     /// script wrote a relative path.
-    Image { path: String },
+    Image { path: Arc<str> },
     /// Immutable object image at the time of a draw or buffer copy.
     Pixels(Arc<ScriptPixels>),
     /// A buffer the script drew into or copied: `obj.load("tempbuffer")` or
     /// `obj.copybuffer("obj", …)`. The name is the canonical buffer key ("tmp" for
     /// the virtual buffer, "cache:…" for a named cache); the rasterizer owns the
     /// pixels and stamps whatever the buffer held at this point in the sequence.
-    Buffer { name: String },
+    Buffer { name: Arc<str> },
 }
 
 /// Blend mode selected by `obj.setoption("blend", …)` for subsequent draws.
@@ -517,9 +532,7 @@ pub struct ScriptQuad {
     pub uv: Option<[f64; 8]>,
 }
 
-/// One `obj.copybuffer(dst, src)` whose destination is a buffer: the buffer takes
-/// the source content. A destination of `"obj"` changes the current resource instead
-/// and needs no op — the runtime folds it into the draws that follow.
+/// One ordered buffer copy, including private snapshots for object destinations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptBufferOp {
     /// Draws emitted before this transfer.
@@ -537,29 +550,35 @@ pub enum ScriptBufferTransfer {
     /// buffer takes this content. `None` clears it, as copying an object with no
     /// image does.
     BufferFromResource {
-        destination: String,
+        destination: Arc<str>,
         resource: Option<ScriptResource>,
     },
 }
 
-/// One `obj.effect` call, recorded for the caller to map onto its filter stack.
+/// A request to continue the object’s own filter stack. Named effects are unsupported.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEffectCall {
     /// `obj.effect()` with no arguments: continue with the object's own filter stack.
     ContinueStack,
-    /// `obj.effect(name, param, value, …)` with the parameters as written.
-    Named {
-        name: String,
-        params: Vec<(String, ScriptEffectValue)>,
-    },
 }
 
-/// A parameter value passed to `obj.effect`, kept as the script wrote it.
+/// An option value kept as the script wrote it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEffectValue {
     Number(f64),
-    Str(String),
+    Str(Arc<str>),
     Bool(bool),
+}
+
+/// The operations that built a script buffer at the point of a pixel read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptBufferRequest {
+    /// Canonical buffer key: `tmp` for the virtual buffer, `cache:…`, or a copy's own.
+    pub name: Arc<str>,
+    /// Draws emitted before the request, in order.
+    pub draws: Vec<ScriptDraw>,
+    /// Transfers sequenced among those draws.
+    pub ops: Vec<ScriptBufferOp>,
 }
 
 /// What one evaluation produced.
@@ -571,7 +590,7 @@ pub struct ScriptDrawOutput {
     /// Effect invocations in call order.
     pub effects: Vec<ScriptEffectCall>,
     /// Extra `obj.setoption` pairs that drawing does not act on yet, recorded verbatim.
-    pub options: Vec<(String, ScriptEffectValue)>,
+    pub options: Vec<(Arc<str>, ScriptEffectValue)>,
     /// Buffer transfers in emission order: `after_draw` counts the draws that came
     /// before the transfer, so the rasterizer applies it between the right draws.
     pub buffer_ops: Vec<ScriptBufferOp>,
@@ -590,7 +609,7 @@ pub fn evaluate_script_draw(
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     if context.pixels.as_ref().is_some_and(|p| !p.valid())
-        || body.len() > MAX_LUA_BYTES
+        || body.len() > MAX_SCRIPT_BODY_BYTES
         || !context.fps.is_finite()
         || context.fps <= 0.0
         || context.totalframe < 1
@@ -617,7 +636,7 @@ pub fn evaluate_script_draw(
         .with_memory_cap(MEMORY_CAP)
         .build();
     vm.set_jit_enabled(false);
-    vm.set_loader_input_budget(2 * MAX_LUA_BYTES);
+    vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
     let output = run_frame(&mut vm, body, context, search, budget.image_decoder);
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
@@ -727,22 +746,38 @@ fn run_frame(
     charge_source(vm, body.len()).map_err(|error| runtime_error(vm, &error))?;
     if let Err(error) = vm.eval_chunk(source.as_deref().unwrap_or(body), "ExEdit custom object") {
         if vm.error_text(&error) == PIXEL_REQUEST_MARKER {
+            let mut pool = OutputPool::default();
             let resource = match field(vm, state, "resource") {
-                Value::Table(resource) => read_resource(vm, resource),
+                Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
                 _ => None,
             };
             let font = match field(vm, state, "font") {
-                Value::Table(font) => read_font(vm, font),
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
                 _ => ScriptFont::default(),
+            };
+            // A buffer's image only exists in the rasterizer, and it depends on every
+            // draw and transfer before the read. Hand those over so the caller can
+            // rebuild exactly the buffer the script is looking at.
+            let buffer = match &resource {
+                Some(ScriptResource::Buffer { name }) => {
+                    let prefix = collect_output(vm, state, obj, false)?;
+                    Some(Box::new(ScriptBufferRequest {
+                        name: name.clone(),
+                        draws: prefix.draws,
+                        ops: prefix.buffer_ops,
+                    }))
+                }
+                _ => None,
             };
             return Err(ScriptDrawError::NeedsPixels {
                 resource,
                 font: Box::new(font),
+                buffer,
             });
         }
         return Err(runtime_error(vm, &error));
     }
-    Ok(collect_output(vm, state, obj))
+    collect_output(vm, state, obj, true)
 }
 
 /// Host state the natives share: `resource`, `font`, `blend`, `drawtarget`, `draws`,
@@ -764,7 +799,6 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
     let blend = Value::Str(vm.intern_str("normal"));
     let drawtarget = Value::Str(vm.intern_str("frame"));
     let draws = Value::Table(vm.new_table().build());
-    let effects = Value::Table(vm.new_table().build());
     let options = Value::Table(vm.new_table().build());
     let buffer_ops = Value::Table(vm.new_table().build());
     vm.new_table()
@@ -773,7 +807,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
         .with("blend", blend)
         .with("drawtarget", drawtarget)
         .with("draws", draws)
-        .with("effects", effects)
+        .with("effects", Value::Int(0))
         .with("options", options)
         .with("buffer_ops", buffer_ops)
         .build()
@@ -870,7 +904,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
                 .build()
         })
         .map_or(Value::Nil, Value::Table);
-    let curve_table = build_curve_table(vm, context.base);
+    let curve_table = build_curve_host(vm, context.base);
     let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
     let getoption = vm.native_with(getoption, Box::new([state_arg, Value::Table(camera)]));
     let pixel_arg = match context.pixels {
@@ -945,7 +979,58 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     builder.build()
 }
 
-fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOutput {
+/// Every string remains rooted by the host tables throughout collection. Use its
+/// VM byte slice identity so repeated snapshots need neither a copy nor a rescan.
+#[derive(Default)]
+struct OutputPool {
+    strings: BTreeMap<(*const u8, usize), Arc<str>>,
+    pixels: std::collections::BTreeSet<*const ScriptPixels>,
+    string_bytes: usize,
+    pixel_bytes: usize,
+}
+
+impl OutputPool {
+    fn string(&mut self, value: Value) -> Result<Arc<str>, ScriptDrawError> {
+        let Value::Str(value) = value else {
+            return Ok(Arc::default());
+        };
+        let bytes = value.as_bytes();
+        let key = (bytes.as_ptr(), bytes.len());
+        if let Some(shared) = self.strings.get(&key) {
+            return Ok(Arc::clone(shared));
+        }
+        let text = String::from_utf8_lossy(bytes);
+        self.string_bytes = self.string_bytes.saturating_add(text.len());
+        if self.string_bytes > MAX_OUTPUT_STRING_BYTES {
+            return Err(ScriptDrawError::Runtime(
+                "script output string budget exceeded".into(),
+            ));
+        }
+        let shared: Arc<str> = Arc::from(text.as_ref());
+        self.strings.insert(key, Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    fn pixels(&mut self, image: &Arc<ScriptPixels>) -> Result<(), ScriptDrawError> {
+        if self.pixels.insert(Arc::as_ptr(image)) {
+            self.pixel_bytes = self.pixel_bytes.saturating_add(image.rgba.len());
+            if self.pixel_bytes > MAX_PIXEL_BYTES {
+                return Err(ScriptDrawError::Runtime(
+                    "script output pixel budget exceeded".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn collect_output(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    obj: Gc<Table>,
+    finished: bool,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    let mut pool = OutputPool::default();
     let mut output = ScriptDrawOutput {
         transform: ScriptTransform::read(vm, obj),
         ..ScriptDrawOutput::default()
@@ -956,13 +1041,13 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
                 continue;
             };
             let resource = match field(vm, record, "resource") {
-                Value::Table(resource) => read_resource(vm, resource),
+                Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
                 _ => None,
             };
             let blend = read_blend(vm, record);
             let target = read_target(vm, record);
             let font = match field(vm, record, "font") {
-                Value::Table(font) => read_font(vm, font),
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
                 _ => ScriptFont::default(),
             };
             output.draws.push(ScriptDraw {
@@ -977,14 +1062,14 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
     }
     // ExEdit draws an object that never called `obj.draw` through the same state at the
     // end; a script that loaded nothing renders nothing.
-    if output.draws.is_empty() {
+    if finished && output.draws.is_empty() {
         let resource = match field(vm, state, "resource") {
-            Value::Table(resource) => read_resource(vm, resource),
+            Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
             _ => None,
         };
         if let Some(resource) = resource {
             let font = match field(vm, state, "font") {
-                Value::Table(font) => read_font(vm, font),
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
                 _ => ScriptFont::default(),
             };
             output.draws.push(ScriptDraw {
@@ -997,34 +1082,8 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
             });
         }
     }
-    if let Value::Table(effects) = field(vm, state, "effects") {
-        for index in 1..=effects.len().min(MAX_EFFECTS) {
-            let Value::Table(record) = effects.get_int(index) else {
-                continue;
-            };
-            let name = read_string(vm, record, "name").unwrap_or_default();
-            if name.is_empty() {
-                output.effects.push(ScriptEffectCall::ContinueStack);
-                continue;
-            }
-            let mut params = Vec::new();
-            if let Value::Table(flat) = field(vm, record, "params") {
-                let pairs = (flat.len() as usize / 2).min(MAX_EFFECT_PARAMS);
-                for pair in 0..pairs {
-                    let key = flat.get_int(i64::try_from(pair * 2 + 1).expect("bounded"));
-                    let value = flat.get_int(i64::try_from(pair * 2 + 2).expect("bounded"));
-                    if let Value::Str(key) = key {
-                        params.push((
-                            String::from_utf8_lossy(key.as_bytes()).into_owned(),
-                            effect_value(value),
-                        ));
-                    }
-                }
-            }
-            output
-                .effects
-                .push(ScriptEffectCall::Named { name, params });
-        }
+    if let Value::Int(count) = field(vm, state, "effects") {
+        output.effects = vec![ScriptEffectCall::ContinueStack; count as usize];
     }
     if let Value::Table(ops) = field(vm, state, "buffer_ops") {
         for index in 1..=ops.len().min(MAX_BUFFER_OPS) {
@@ -1035,16 +1094,16 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
                 Value::Int(count) => count.max(0) as usize,
                 _ => continue,
             };
-            let destination = read_string(vm, record, "destination").unwrap_or_default();
+            let destination = pool.string(field(vm, record, "destination"))?;
             if destination.is_empty() {
                 continue;
             }
             let resource = match field(vm, record, "resource") {
-                Value::Table(resource) => read_resource(vm, resource),
+                Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
                 _ => None,
             };
             let font = match field(vm, record, "font") {
-                Value::Table(font) => read_font(vm, font),
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
                 _ => ScriptFont::default(),
             };
             output.buffer_ops.push(ScriptBufferOp {
@@ -1064,15 +1123,14 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
         for pair in 0..pair_count.min(MAX_OPTIONS) {
             let key = options.get_int(pair * 2 + 1);
             let value = options.get_int(pair * 2 + 2);
-            if let Value::Str(key) = key {
-                output.options.push((
-                    String::from_utf8_lossy(key.as_bytes()).into_owned(),
-                    effect_value(value),
-                ));
+            if matches!(key, Value::Str(_)) {
+                output
+                    .options
+                    .push((pool.string(key)?, effect_value(value, &mut pool)?));
             }
         }
     }
-    output
+    Ok(output)
 }
 
 /// `obj.load([type], …)`: selects the resource subsequent draws place.
@@ -1358,14 +1416,14 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
                     ));
                 }
             };
-            let kind = Value::Str(vm.intern_str("buffer"));
-            let name_value = Value::Str(vm.intern_str(&name));
-            let resource = vm
-                .new_table()
-                .with("kind", kind)
-                .with("name", name_value)
-                .build();
-            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            // Copy into a snapshot of the object's own: a later write to the source
+            // buffer must not change what the object already took.
+            // Earlier draws have already consumed the previous object snapshot
+            // when the renderer reaches this transfer, so one private slot suffices.
+            let source_resource = buffer_resource(vm, &name)?;
+            record_transfer(vm, state, "obj", source_resource)?;
+            let resource = buffer_resource(vm, "obj")?;
+            set_table_field(vm, state, "resource", resource)?;
             let obj = obj_table(vm, state)?;
             set_table_field(vm, obj, "w", Value::Int(0))?;
             set_table_field(vm, obj, "h", Value::Int(0))?;
@@ -1391,38 +1449,7 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
                     ));
                 }
             };
-            let draws = match field(vm, state, "draws") {
-                Value::Table(draws) => draws,
-                _ => return Err(host_error(vm, "script host state lost")),
-            };
-            let ops = match field(vm, state, "buffer_ops") {
-                Value::Table(ops) => ops,
-                _ => return Err(host_error(vm, "script host state lost")),
-            };
-            if ops.len() >= MAX_BUFFER_OPS {
-                return Err(host_error(vm, "script buffer transfer limit exceeded"));
-            }
-            let count = draws.len();
-            let record = vm.new_table().build();
-            let destination_key_value = Value::Str(vm.intern_str(&destination));
-            set_table_field(vm, record, "after", Value::Int(count))?;
-            set_table_field(vm, record, "destination", destination_key_value)?;
-            let font_snapshot = match field(vm, state, "font") {
-                Value::Table(font) => Value::Table(font),
-                _ => Value::Nil,
-            };
-            set_table_field(vm, record, "font", font_snapshot)?;
-            match resource {
-                Value::Nil => {
-                    set_table_field(vm, record, "resource", Value::Nil)?;
-                }
-                Value::Table(resource_table) => {
-                    set_table_field(vm, record, "resource", Value::Table(resource_table))?;
-                }
-                _ => return Err(host_error(vm, "script host state lost")),
-            }
-            let index = ops.len() + 1;
-            table_set(vm, ops, Value::Int(index), Value::Table(record))?;
+            record_transfer(vm, state, &destination, resource)?;
         }
         _ => {
             return Err(unsupported_error(
@@ -1432,6 +1459,38 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
         }
     }
     Ok(vm.nat_return(function, &[]))
+}
+
+/// Records one transfer at the current point in the draw sequence.
+fn record_transfer(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    destination: &str,
+    resource: Value,
+) -> Result<(), LuaError> {
+    let draws = match field(vm, state, "draws") {
+        Value::Table(draws) => draws,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    let ops = match field(vm, state, "buffer_ops") {
+        Value::Table(ops) => ops,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    if ops.len() >= MAX_BUFFER_OPS {
+        return Err(host_error(vm, "script buffer transfer limit exceeded"));
+    }
+    let record = vm.new_table().build();
+    set_table_field(vm, record, "after", Value::Int(draws.len()))?;
+    let destination = Value::Str(vm.intern_str(destination));
+    set_table_field(vm, record, "destination", destination)?;
+    let font_snapshot = match field(vm, state, "font") {
+        Value::Table(font) => Value::Table(font),
+        _ => Value::Nil,
+    };
+    set_table_field(vm, record, "font", font_snapshot)?;
+    set_table_field(vm, record, "resource", resource)?;
+    let index = ops.len() + 1;
+    table_set(vm, ops, Value::Int(index), Value::Table(record))
 }
 
 /// A buffer resource table for `name`.
@@ -1752,11 +1811,8 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         name.as_str(),
         "x" | "y" | "z" | "rx" | "ry" | "rz" | "cx" | "cy" | "cz" | "zoom" | "aspect" | "alpha"
     ) {
-        if let Some(t) = time
-            && let Value::Table(curves) = vm.nat_upval(function, 2)
-            && let Value::Table(samples) = field(vm, curves, &name)
-        {
-            interpolate_curve(vm, samples, t)
+        if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, &name, t)) {
+            sampled
         } else if let Value::Table(base) = vm.nat_upval(function, 1) {
             field(vm, base, &name)
         } else {
@@ -1768,98 +1824,30 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
     Ok(vm.nat_return(function, &[value]))
 }
 
-/// Builds the Lua-side curve table: field name → array of {time, value} pairs.
-fn build_curve_table(vm: &mut Vm, base: Option<&ScriptBaseValues>) -> Value {
-    let Some(base) = base else {
-        return Value::Nil;
-    };
-    if base.curve.is_empty() {
-        return Value::Nil;
+/// The curve host data `obj.getvalue(field, time)` samples. Keeping the resolved
+/// keyframes native lets the query reuse the document evaluator, so held, stepped and
+/// eased segments answer the same as they do in the picture.
+#[derive(Clone)]
+struct CurveSet(Arc<BTreeMap<String, ScriptCurve>>);
+
+impl LuaUserdata for CurveSet {}
+
+fn build_curve_host(vm: &mut Vm, base: Option<&ScriptBaseValues>) -> Value {
+    match base {
+        Some(base) if !base.curve.is_empty() => {
+            vm.create_userdata(CurveSet(Arc::clone(&base.curve)))
+        }
+        _ => Value::Nil,
     }
-    let names: Vec<(String, Value)> = base
-        .curve
-        .keys()
-        .map(|name| (name.clone(), Value::Str(vm.intern_str(name))))
-        .collect();
-    let pairs: Vec<Vec<(i64, Gc<Table>)>> = base
-        .curve
-        .values()
-        .map(|points| {
-            points
-                .iter()
-                .enumerate()
-                .map(|(index, (time, value))| {
-                    let pair = vm
-                        .new_table()
-                        .with("time", Value::Float(*time))
-                        .with("value", Value::Float(*value))
-                        .build();
-                    (
-                        i64::try_from(index).expect("bounded by keyframes") + 1,
-                        pair,
-                    )
-                })
-                .collect()
-        })
-        .collect();
-    let fields: Vec<(String, Gc<Table>)> = names
-        .into_iter()
-        .zip(pairs)
-        .map(|((name, _), samples)| {
-            let mut table = vm.new_table();
-            for (index, pair) in samples {
-                table = table.with(index, Value::Table(pair));
-            }
-            (name, table.build())
-        })
-        .collect();
-    let mut builder = vm.new_table();
-    for (name, samples) in fields {
-        builder = builder.with(name.as_str(), Value::Table(samples));
-    }
-    Value::Table(builder.build())
 }
 
-/// Linear interpolation over one field's {time, value} sample pairs.
-fn interpolate_curve(vm: &mut Vm, samples: Gc<Table>, time_seconds: f64) -> Value {
-    let count = samples.len().max(0);
-    let read_pair = |vm: &mut Vm, index: i64| -> Option<(f64, f64)> {
-        let Value::Table(pair) = samples.get_int(index) else {
-            return None;
-        };
-        let time = pair.get(Value::Str(vm.intern_str("time")));
-        let value = pair.get(Value::Str(vm.intern_str("value")));
-        match (number_of(time), number_of(value)) {
-            (Some(time), Some(value)) => Some((time, value)),
-            _ => None,
-        }
+fn sampled_curve_value(vm: &mut Vm, function: u32, name: &str, seconds: f64) -> Option<Value> {
+    let Value::Userdata(curves) = vm.nat_upval(function, 2) else {
+        return None;
     };
-    let Some((first_time, first_value)) = read_pair(vm, 1) else {
-        return Value::Float(0.0);
-    };
-    if time_seconds <= first_time || count <= 1 {
-        return Value::Float(first_value);
-    }
-    let Some((last_time, last_value)) = read_pair(vm, count) else {
-        return Value::Float(first_value);
-    };
-    if time_seconds >= last_time {
-        return Value::Float(last_value);
-    }
-    for index in 1..count {
-        let (next_time, next_value) = read_pair(vm, index + 1).unwrap_or((last_time, last_value));
-        if next_time >= time_seconds {
-            let (previous_time, previous_value) =
-                read_pair(vm, index).unwrap_or((first_time, first_value));
-            let span = next_time - previous_time;
-            if span <= 0.0 {
-                return Value::Float(next_value);
-            }
-            let fraction = (time_seconds - previous_time) / span;
-            return Value::Float(previous_value + (next_value - previous_value) * fraction);
-        }
-    }
-    Value::Float(last_value)
+    let curves = curves.downcast::<CurveSet>()?;
+    let curve = curves.0.get(name)?;
+    curve.sample(seconds).map(Value::Float)
 }
 
 /// A byte written by a script: an integer or a float, clamped to 0..=255.
@@ -1885,38 +1873,19 @@ fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaEr
 
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    let state = host_state(vm, function)?;
-    let effects = match field(vm, state, "effects") {
-        Value::Table(effects) => effects,
-        _ => return Err(host_error(vm, "script host state lost")),
-    };
-    if effects.len() >= MAX_EFFECTS {
-        return Err(host_error(vm, "script effect limit exceeded"));
-    }
-    let record = vm.new_table().build();
-    if arguments == 0 {
-        set_table_field_str(vm, record, "name", "")?;
-    } else {
+    if arguments != 0 {
         let name = string_arg(vm, function, arguments, 0)
             .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
-        set_table_field_str(vm, record, "name", &name)?;
-        let params = vm.new_table().build();
-        let pairs = ((arguments as usize - 1) / 2).min(MAX_EFFECT_PARAMS);
-        for pair in 0..pairs {
-            let first = index_of(pair * 2 + 1);
-            let second = index_of(pair * 2 + 2);
-            let key = vm.nat_arg(function, arguments, first);
-            let value = vm.nat_arg(function, arguments, second);
-            if !matches!(key, Value::Str(_)) {
-                return Err(host_error(vm, "obj.effect expects parameter names"));
-            }
-            table_set(vm, params, Value::Int(i64::from(first)), key)?;
-            table_set(vm, params, Value::Int(i64::from(second)), value)?;
-        }
-        set_table_field(vm, record, "params", Value::Table(params))?;
+        return Err(unsupported_error(vm, &format!("obj.effect({name:?})")));
     }
-    let index = effects.len() + 1;
-    table_set(vm, effects, Value::Int(index), Value::Table(record))?;
+    let state = host_state(vm, function)?;
+    let Value::Int(count) = field(vm, state, "effects") else {
+        return Err(host_error(vm, "script host state lost"));
+    };
+    if count >= MAX_EFFECTS {
+        return Err(host_error(vm, "script effect limit exceeded"));
+    }
+    set_table_field(vm, state, "effects", Value::Int(count + 1))?;
     Ok(vm.nat_return(function, &[]))
 }
 
@@ -2205,10 +2174,6 @@ fn arg_or_field(
     }
 }
 
-fn index_of(index: usize) -> u32 {
-    u32::try_from(index).expect("bounded by MAX_EFFECT_PARAMS")
-}
-
 fn read_string(vm: &mut Vm, table: Gc<Table>, name: &str) -> Option<String> {
     match field(vm, table, name) {
         Value::Str(value) => Some(String::from_utf8_lossy(value.as_bytes()).into_owned()),
@@ -2241,14 +2206,18 @@ fn read_number(vm: &mut Vm, table: Gc<Table>, name: &str) -> Option<f64> {
     }
 }
 
-fn read_font(vm: &mut Vm, font: Gc<Table>) -> ScriptFont {
+fn read_font(
+    vm: &mut Vm,
+    font: Gc<Table>,
+    pool: &mut OutputPool,
+) -> Result<ScriptFont, ScriptDrawError> {
     let read_int = |vm: &mut Vm, name: &str| match field(vm, font, name) {
         Value::Int(value) => value,
         Value::Float(value) => value as i64,
         _ => 0,
     };
-    ScriptFont {
-        name: read_string(vm, font, "name").unwrap_or_default(),
+    Ok(ScriptFont {
+        name: pool.string(field(vm, font, "name"))?,
         size: read_number(vm, font, "size").unwrap_or(30.0),
         deco: read_int(vm, "deco"),
         color: match field(vm, font, "color") {
@@ -2263,14 +2232,20 @@ fn read_font(vm: &mut Vm, font: Gc<Table>) -> ScriptFont {
         italic: matches!(field(vm, font, "italic"), Value::Bool(true)),
         char_spacing: read_number(vm, font, "charspacing").unwrap_or(0.0),
         line_spacing: read_number(vm, font, "linespacing").unwrap_or(0.0),
-    }
+    })
 }
 
-fn read_resource(vm: &mut Vm, resource: Gc<Table>) -> Option<ScriptResource> {
-    let kind = read_string(vm, resource, "kind")?;
-    match kind.as_bytes() {
+fn read_resource(
+    vm: &mut Vm,
+    resource: Gc<Table>,
+    pool: &mut OutputPool,
+) -> Result<Option<ScriptResource>, ScriptDrawError> {
+    let Some(kind) = read_string(vm, resource, "kind") else {
+        return Ok(None);
+    };
+    Ok(match kind.as_bytes() {
         b"figure" => Some(ScriptResource::Figure {
-            name: read_string(vm, resource, "name").unwrap_or_default(),
+            name: pool.string(field(vm, resource, "name"))?,
             color: match field(vm, resource, "color") {
                 Value::Int(value) => Some(value),
                 _ => None,
@@ -2283,7 +2258,7 @@ fn read_resource(vm: &mut Vm, resource: Gc<Table>) -> Option<ScriptResource> {
                 .clamp(-1.0, 1.0),
         }),
         b"text" => Some(ScriptResource::Text {
-            text: read_string(vm, resource, "text").unwrap_or_default(),
+            text: pool.string(field(vm, resource, "text"))?,
             speed: read_number(vm, resource, "speed").unwrap_or(0.0),
             time: read_number(vm, resource, "time").unwrap_or(0.0),
             align: match field(vm, resource, "align") {
@@ -2292,17 +2267,21 @@ fn read_resource(vm: &mut Vm, resource: Gc<Table>) -> Option<ScriptResource> {
                 _ => 4,
             },
         }),
-        b"pixels" => Some(ScriptResource::Pixels(
-            PixelData::from_value(field(vm, resource, "pixels"))?.image,
-        )),
+        b"pixels" => {
+            let Some(data) = PixelData::from_value(field(vm, resource, "pixels")) else {
+                return Ok(None);
+            };
+            pool.pixels(&data.image)?;
+            Some(ScriptResource::Pixels(data.image))
+        }
         b"buffer" => Some(ScriptResource::Buffer {
-            name: read_string(vm, resource, "name").unwrap_or_else(|| "tmp".to_owned()),
+            name: pool.string(field(vm, resource, "name"))?,
         }),
         b"image" => Some(ScriptResource::Image {
-            path: read_string(vm, resource, "path").unwrap_or_default(),
+            path: pool.string(field(vm, resource, "path"))?,
         }),
         _ => None,
-    }
+    })
 }
 
 /// Reads one draw's `poly` record into a quad. The runtime writes twelve corner
@@ -2337,16 +2316,13 @@ fn read_quad(vm: &mut Vm, record: Gc<Table>) -> Option<ScriptQuad> {
     Some(ScriptQuad { points, uv })
 }
 
-fn effect_value(value: Value) -> ScriptEffectValue {
-    match value {
+fn effect_value(value: Value, pool: &mut OutputPool) -> Result<ScriptEffectValue, ScriptDrawError> {
+    Ok(match value {
         Value::Int(value) => ScriptEffectValue::Number(value as f64),
         Value::Float(value) => ScriptEffectValue::Number(value),
-        Value::Str(value) => {
-            ScriptEffectValue::Str(String::from_utf8_lossy(value.as_bytes()).into_owned())
-        }
         Value::Bool(value) => ScriptEffectValue::Bool(value),
-        _ => ScriptEffectValue::Str(String::new()),
-    }
+        _ => ScriptEffectValue::Str(pool.string(value)?),
+    })
 }
 
 /// Parses the dialog block (`name=value;name=value`) and sets each name as a global.
@@ -2356,7 +2332,7 @@ fn effect_value(value: Value) -> ScriptEffectValue {
 /// value (`name=`) or a value the grammar cannot express stays out rather than being
 /// invented.
 fn set_dialog_globals(vm: &mut Vm, dialog: &str) -> Result<(), LuaError> {
-    for item in dialog.split(';') {
+    for item in super::dialog_items(dialog) {
         let Some((name, value)) = item.split_once('=') else {
             continue;
         };
@@ -2470,7 +2446,7 @@ mod tests {
         assert_eq!(
             draw.resource,
             Some(ScriptResource::Figure {
-                name: "円".to_owned(),
+                name: "円".into(),
                 color: Some(0xffffff),
                 size: 100.0,
                 line: 0.0,
@@ -2538,7 +2514,7 @@ mod tests {
         assert_eq!(
             output.draws[0].resource,
             Some(ScriptResource::Text {
-                text: "こんにちは".to_owned(),
+                text: "こんにちは".into(),
                 speed: 0.0,
                 time: 0.0,
                 align: 4,
@@ -2654,31 +2630,31 @@ mod tests {
         .unwrap();
         assert_eq!(output.draws.len(), 1);
         assert_eq!(output.options.len(), 2);
-        assert_eq!(output.options[0].0, "billboard");
+        assert_eq!(output.options[0].0.as_ref(), "billboard");
         assert_eq!(output.options[0].1, ScriptEffectValue::Bool(true));
     }
 
     #[test]
-    fn effect_calls_are_recorded_with_parameters() {
-        let output = evaluate(
-            r#"
-            obj.effect()
-            obj.effect("ぼかし","範囲",8,"色",0xffffff)
-            "#,
-        )
-        .unwrap();
-        assert_eq!(output.effects.len(), 2);
-        assert!(matches!(output.effects[0], ScriptEffectCall::ContinueStack));
-        assert_eq!(
-            output.effects[1],
-            ScriptEffectCall::Named {
-                name: "ぼかし".to_owned(),
-                params: vec![
-                    ("範囲".to_owned(), ScriptEffectValue::Number(8.0)),
-                    ("色".to_owned(), ScriptEffectValue::Number(0xffffff as f64)),
-                ],
-            }
-        );
+    fn named_effects_fail_instead_of_rendering_an_unfiltered_picture() {
+        let output = evaluate("obj.effect()").unwrap();
+        assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
+        assert!(matches!(evaluate("obj.effect('ぼかし','範囲',8); draw()"),
+            Err(ScriptDrawError::Unsupported(name)) if name.contains("ぼかし")));
+    }
+
+    #[test]
+    fn draw_and_transfer_snapshots_share_native_payloads() {
+        let result = evaluate("load('text',string.rep('a',262144)); for i=1,1024 do draw() end; copybuffer('tmp','obj')").unwrap();
+        let Some(ScriptResource::Text { text, .. }) = &result.draws[0].resource else {
+            panic!()
+        };
+        assert_eq!(Arc::strong_count(text), 1025);
+        let mut pool = OutputPool {
+            string_bytes: MAX_OUTPUT_STRING_BYTES,
+            ..Default::default()
+        };
+        let mut vm = Vm::sandbox(LuaVersion::Lua51).build();
+        assert!(pool.string(Value::Str(vm.intern_str("x"))).is_err());
     }
 
     #[test]
@@ -2786,9 +2762,7 @@ mod tests {
         assert_eq!(output.draws[0].transform.ox, 15.0);
         assert_eq!(
             output.draws[1].resource,
-            Some(ScriptResource::Buffer {
-                name: "tmp".to_owned()
-            })
+            Some(ScriptResource::Buffer { name: "obj".into() })
         );
     }
 
@@ -2859,9 +2833,7 @@ mod tests {
         assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
         assert_eq!(
             output.draws[1].resource,
-            Some(ScriptResource::Buffer {
-                name: "tmp".to_owned()
-            })
+            Some(ScriptResource::Buffer { name: "obj".into() })
         );
         assert_eq!(output.draws[1].target, ScriptDrawTarget::Frame);
     }
@@ -2882,9 +2854,9 @@ mod tests {
         assert_eq!(
             op.transfer,
             ScriptBufferTransfer::BufferFromResource {
-                destination: "cache:org".to_owned(),
+                destination: "cache:org".into(),
                 resource: Some(ScriptResource::Figure {
-                    name: "四角形".to_owned(),
+                    name: "四角形".into(),
                     color: Some(0xffffff),
                     size: 10.0,
                     line: 0.0,
@@ -2906,9 +2878,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             output.draws[0].resource,
-            Some(ScriptResource::Buffer {
-                name: "tmp".to_owned()
-            })
+            Some(ScriptResource::Buffer { name: "tmp".into() })
         );
     }
 
@@ -2962,13 +2932,48 @@ mod tests {
     }
 
     #[test]
-    fn getvalue_with_a_time_interpolates_the_keyframed_curve() {
+    fn time_and_duration_follow_sub_one_fps_scenes() {
+        let slow = ScriptDrawContext {
+            frame: 1,
+            totalframe: 3,
+            fps: 0.5,
+            ..context()
+        };
+        evaluate_script_draw(
+            "assert(obj.time == 2 and obj.totaltime == 6 and obj.framerate == 0.5)",
+            &slow,
+            &Default::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getvalue_with_a_time_samples_the_keyframed_curve() {
+        let points = |values: [(i64, f64, &str); 3]| {
+            values
+                .into_iter()
+                .map(|(frame, value, interp)| {
+                    serde_json::json!({"frame": frame, "value": value, "interp": interp})
+                })
+                .collect::<Arc<[_]>>()
+        };
         let base = super::ScriptBaseValues {
             x: 40.0,
-            curve: BTreeMap::from([("x".to_owned(), vec![(0.0, 0.0), (1.0, 100.0), (2.0, 200.0)])]),
+            curve: BTreeMap::from([(
+                "x".to_owned(),
+                super::ScriptCurve {
+                    fps: 30.0,
+                    points: points([
+                        (0, 0.0, "linear"),
+                        (30, 100.0, "linear"),
+                        (60, 200.0, "linear"),
+                    ]),
+                },
+            )])
+            .into(),
             ..super::ScriptBaseValues::default()
         };
-        let context = ScriptDrawContext {
+        let linear_context = ScriptDrawContext {
             base: Some(&base),
             ..context()
         };
@@ -2983,7 +2988,37 @@ mod tests {
             assert(obj.getvalue("y", 1.0) == 0)
             obj.load("figure", "円", 0xffffff, 10)
             "#,
-            &context,
+            &linear_context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        // A held segment keeps its value: the picture shows 0 until frame 30, so the
+        // query must not invent the linear midpoint.
+        let held = super::ScriptBaseValues {
+            curve: BTreeMap::from([(
+                "x".to_owned(),
+                super::ScriptCurve {
+                    fps: 30.0,
+                    points: points([
+                        (0, 0.0, "none"),
+                        (30, 100.0, "linear"),
+                        (60, 200.0, "linear"),
+                    ]),
+                },
+            )])
+            .into(),
+            ..super::ScriptBaseValues::default()
+        };
+        let held_context = ScriptDrawContext {
+            base: Some(&held),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue("x", 0.5) == 0)
+            assert(obj.getvalue("x", 1.0) == 100)
+            "#,
+            &held_context,
             &ScriptDrawBudget::default(),
         )
         .unwrap();
@@ -3030,7 +3065,11 @@ mod tests {
         assert_eq!(
             output.draws[0].resource,
             Some(ScriptResource::Image {
-                path: dir.join("texture/dot.png").to_string_lossy().into_owned(),
+                path: dir
+                    .join("texture/dot.png")
+                    .to_string_lossy()
+                    .as_ref()
+                    .into(),
             })
         );
     }

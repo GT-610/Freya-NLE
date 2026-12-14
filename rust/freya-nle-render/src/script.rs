@@ -26,6 +26,7 @@ use std::error::Error;
 use std::f32::consts::PI;
 use std::fmt::{Display, Formatter};
 use std::path::Path;
+use std::sync::Arc;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, Point, Rect,
     SpreadMode, Stroke, Transform,
@@ -36,6 +37,8 @@ use crate::text::TextRasterizer;
 const MAX_RASTER_DIMENSION: f32 = 8_192.0;
 /// One scene-sized canvas at 8K is already 256 MiB; refuse beyond that.
 const MAX_CANVAS_PIXELS: u64 = 64 * 1024 * 1024;
+/// Bytes every script buffer in one evaluation may retain together.
+const MAX_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 /// Sides the circle approximation uses, matching the object-file import's dense polygon.
 const CIRCLE_SIDES: u32 = 64;
 /// Star proportions match the native shape object's default.
@@ -49,9 +52,12 @@ pub enum ScriptRasterError {
     InvalidDimensions,
     UnsupportedFigure(String),
     UnsupportedText,
+    UnsupportedQuad,
     TextRaster(String),
     ImageDecode(String),
     AllocationFailed,
+    /// The script's buffers together exceed the raster byte limit.
+    BufferBudget,
 }
 
 impl Display for ScriptRasterError {
@@ -63,6 +69,7 @@ impl Display for ScriptRasterError {
             Self::UnsupportedFigure(name) => {
                 return write!(formatter, "unsupported script figure: {name}");
             }
+            Self::UnsupportedQuad => "obj.drawpoly requires an affine texture mapping",
             Self::UnsupportedText => "a script drew vertical text, which is not rasterized",
             Self::ImageDecode(path) => {
                 return write!(formatter, "could not decode script image: {path}");
@@ -71,6 +78,7 @@ impl Display for ScriptRasterError {
                 return write!(formatter, "script text rasterization failed: {reason}");
             }
             Self::AllocationFailed => "the script canvas could not be allocated",
+            Self::BufferBudget => "script buffers exceed the raster byte limit",
         })
     }
 }
@@ -84,20 +92,44 @@ fn stamp_draw(
     center: Point,
     text: &TextRasterizer,
     timestamp_seconds: f64,
-    buffers: &BTreeMap<String, Pixmap>,
+    buffers: &BTreeMap<Arc<str>, Pixmap>,
 ) -> Result<(), ScriptRasterError> {
+    if let Some(quad) = draw.quad {
+        // A single affine pattern must agree at all four corners. Reject a
+        // distorted destination or UV rectangle instead of ignoring corner 2.
+        let parallelogram = |a: f64, b: f64, c: f64, d: f64| {
+            let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(1.0);
+            (a + c - b - d).abs() <= scale * 1e-9
+        };
+        for axis in 0..2 {
+            let [a, b, c, d] = quad.points.map(|point| point[axis]);
+            if !parallelogram(a, b, c, d)
+                || quad.uv.is_some_and(|uv| {
+                    !parallelogram(uv[axis], uv[2 + axis], uv[4 + axis], uv[6 + axis])
+                })
+            {
+                return Err(ScriptRasterError::UnsupportedQuad);
+            }
+        }
+    }
     match &draw.resource {
         Some(ScriptResource::Figure { .. }) if draw.quad.is_none() => {
             draw_figure(canvas, draw, center)?
         }
         Some(ScriptResource::Buffer { name }) => {
             if let Some(source) = buffers.get(name) {
-                stamp_pixmap(canvas, draw, center, source, draw.quad);
+                stamp_pixmap(canvas, draw, center, source, draw.quad)?;
             }
         }
         Some(resource) => {
-            if let Some(source) = resource_pixmap(resource, text, timestamp_seconds, &draw.font)? {
-                stamp_pixmap(canvas, draw, center, &source, draw.quad);
+            if let Some(source) = resource_pixmap(
+                resource,
+                text,
+                timestamp_seconds,
+                &draw.font,
+                MAX_BUFFER_BYTES,
+            )? {
+                stamp_pixmap(canvas, draw, center, &source, draw.quad)?;
             }
         }
         None => (),
@@ -108,8 +140,9 @@ fn stamp_draw(
 /// Applies one buffer transfer: the named buffer takes the source content. An object
 /// source renders into a buffer sized to the resource; a buffer source copies it.
 fn apply_buffer_transfer(
-    buffers: &mut BTreeMap<String, Pixmap>,
+    buffers: &mut BTreeMap<Arc<str>, Pixmap>,
     op: &ScriptBufferOp,
+    limit: usize,
     text: &TextRasterizer,
     timestamp_seconds: f64,
 ) -> Result<(), ScriptRasterError> {
@@ -117,16 +150,30 @@ fn apply_buffer_transfer(
         destination,
         resource,
     } = &op.transfer;
+    if matches!(resource, Some(ScriptResource::Buffer { name }) if name == destination) {
+        return Ok(());
+    }
+    // Release the old image before allocating its replacement, including when
+    // the replacement is a copy of a different named buffer.
+    let previous_size = buffers
+        .remove(destination)
+        .map(|old| (old.width(), old.height()));
+    let available = buffer_space(buffers, limit);
     let source = match resource {
-        Some(ScriptResource::Buffer { name }) if name == destination => return Ok(()),
-        Some(ScriptResource::Buffer { name }) => buffers.get(name).cloned(),
-        Some(resource) => resource_pixmap(resource, text, timestamp_seconds, &op.font)?,
+        Some(ScriptResource::Buffer { name }) => {
+            let source = buffers.get(name);
+            if source.is_some_and(|map| map.data().len() > available) {
+                return Err(ScriptRasterError::BufferBudget);
+            }
+            source.cloned()
+        }
+        Some(resource) => resource_pixmap(resource, text, timestamp_seconds, &op.font, available)?,
         None => None,
     };
     if let Some(source) = source {
         buffers.insert(destination.clone(), source);
-    } else if let Some(buffer) = buffers.get_mut(destination) {
-        buffer.fill(tiny_skia::Color::TRANSPARENT);
+    } else if let Some((width, height)) = previous_size {
+        buffers.insert(destination.clone(), new_buffer(width, height, available)?);
     }
     Ok(())
 }
@@ -137,9 +184,13 @@ fn resource_pixmap(
     text: &TextRasterizer,
     timestamp_seconds: f64,
     font: &ScriptFont,
+    available: usize,
 ) -> Result<Option<Pixmap>, ScriptRasterError> {
     match resource {
         ScriptResource::Pixels(image) => {
+            if image.rgba.len() > available {
+                return Err(ScriptRasterError::BufferBudget);
+            }
             let size = tiny_skia::IntSize::from_wh(image.width as u32, image.height as u32)
                 .ok_or(ScriptRasterError::InvalidDimensions)?;
             Pixmap::from_vec(premultiplied_rgba(&image.rgba), size)
@@ -149,10 +200,10 @@ fn resource_pixmap(
         ScriptResource::Buffer { .. } => Ok(None),
         // A path-only plan can still reference an absent optional asset. A
         // present but undecodable image must not silently become transparent.
-        ScriptResource::Image { path } if !Path::new(path).is_file() => Ok(None),
-        ScriptResource::Image { path } => freya_nle_media::decode_image(Path::new(path))
-            .map(|frame| Some(text_pixmap(&frame)))
-            .map_err(|_| ScriptRasterError::ImageDecode(path.clone())),
+        ScriptResource::Image { path } if !Path::new(path.as_ref()).is_file() => Ok(None),
+        ScriptResource::Image { path } => freya_nle_media::decode_image(Path::new(path.as_ref()))
+            .map_err(|_| ScriptRasterError::ImageDecode(path.to_string()))
+            .and_then(|frame| text_pixmap(&frame, available).map(Some)),
         _ => {
             let draw = ScriptDraw {
                 transform: ScriptTransform::default(),
@@ -163,9 +214,9 @@ fn resource_pixmap(
                 target: ScriptDrawTarget::Frame,
             };
             if matches!(resource, ScriptResource::Figure { .. }) {
-                figure_pixmap(&draw).map(Some)
+                figure_pixmap(&draw, available).map(Some)
             } else {
-                text_frame(&draw, text, timestamp_seconds).map(|frame| Some(text_pixmap(&frame)))
+                text_pixmap(&text_frame(&draw, text, timestamp_seconds)?, available).map(Some)
             }
         }
     }
@@ -187,9 +238,10 @@ pub fn evaluate_script_layer(
     text: &TextRasterizer,
 ) -> Result<ScriptDrawOutput, String> {
     let budget = budget.with_image_decoder(decode_script_image);
+    let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     match plan.evaluate(&budget) {
         Err(error @ ScriptDrawError::NeedsPixels { .. }) => {
-            let pixels = request_pixels(&error, text, 0.0)?;
+            let pixels = request_pixels(&error, text, 0.0, screen)?;
             plan.evaluate_with_pixels(&budget, pixels)
                 .map_err(|error| error.to_string())
         }
@@ -198,38 +250,69 @@ pub fn evaluate_script_layer(
 }
 
 /// The object image a pixel-reading script sees: its current resource, rasterized
-/// whole at the resource's own size, in straight RGBA.
+/// whole at the resource's own size, in straight RGBA. A script buffer is rebuilt from
+/// the draws and transfers that produced it at the read.
 ///
-/// Callers probing for pixels only need their availability. Layer evaluation
-/// uses the fallible path so it can report the original raster error.
+/// Callers probing for pixels only need their availability. Layer evaluation uses the
+/// fallible path so it can report the original raster error.
 pub fn pixels_for_plan(
     error: &ScriptDrawError,
     text: &TextRasterizer,
     timestamp_seconds: f64,
+    screen: (u32, u32),
 ) -> Option<freya_nle_core::exo::ScriptPixels> {
-    request_pixels(error, text, timestamp_seconds).ok()
+    request_pixels(error, text, timestamp_seconds, screen).ok()
 }
 
 fn request_pixels(
     error: &ScriptDrawError,
     text: &TextRasterizer,
     timestamp_seconds: f64,
+    screen: (u32, u32),
 ) -> Result<freya_nle_core::exo::ScriptPixels, String> {
     let ScriptDrawError::NeedsPixels {
-        resource: Some(resource),
+        resource,
         font,
+        buffer,
     } = error
     else {
         return Err(error.to_string());
     };
-    let map = resource_pixmap(resource, text, timestamp_seconds, font)
-        .map_err(|e| e.to_string())?
+    if let Some(request) = buffer {
+        let rendered = render_sequence(
+            &request.draws,
+            &request.ops,
+            MAX_BUFFER_BYTES,
+            screen,
+            text,
+            timestamp_seconds,
+        )
+        .map_err(|error| error.to_string())?;
+        let map = rendered
+            .buffers
+            .get(&request.name)
+            .ok_or_else(|| format!("script buffer {:?} holds no image", request.name))?;
+        return Ok(freya_nle_core::exo::ScriptPixels {
+            width: i64::from(map.width()),
+            height: i64::from(map.height()),
+            rgba: straight_alpha_rgba(map.data()),
+        });
+    }
+    let resource = resource.as_ref().ok_or_else(|| error.to_string())?;
+    let map = resource_pixmap(resource, text, timestamp_seconds, font, MAX_BUFFER_BYTES)
+        .map_err(|error| error.to_string())?
         .ok_or_else(|| error.to_string())?;
     Ok(freya_nle_core::exo::ScriptPixels {
         width: i64::from(map.width()),
         height: i64::from(map.height()),
         rgba: straight_alpha_rgba(map.data()),
     })
+}
+
+/// One sequence's frame canvas and the buffers it built.
+struct RenderedScript {
+    canvas: Pixmap,
+    buffers: BTreeMap<Arc<str>, Pixmap>,
 }
 
 /// Composes one evaluation's draws into a frame-sized texture.
@@ -239,6 +322,35 @@ pub fn rasterize_script_object(
     text: &TextRasterizer,
     timestamp_seconds: f64,
 ) -> Result<VideoFrame, ScriptRasterError> {
+    let rendered = render_sequence(
+        &output.draws,
+        &output.buffer_ops,
+        MAX_BUFFER_BYTES,
+        screen,
+        text,
+        timestamp_seconds,
+    )?;
+    Ok(VideoFrame {
+        width: screen.0,
+        height: screen.1,
+        rgba: straight_alpha_rgba(rendered.canvas.data()),
+        timestamp_seconds,
+    })
+}
+
+/// Plays draws and their interleaved buffer transfers into a scene-sized canvas.
+///
+/// Shared by the frame composite and by a pixel read of a buffer: both need the same
+/// sequence applied in the same order. Buffers are charged against one byte budget, so a
+/// script cannot retain hundreds of full-size copies.
+fn render_sequence(
+    draws: &[ScriptDraw],
+    buffer_ops: &[ScriptBufferOp],
+    limit: usize,
+    screen: (u32, u32),
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+) -> Result<RenderedScript, ScriptRasterError> {
     let (width, height) = screen;
     if width == 0
         || height == 0
@@ -255,25 +367,29 @@ pub fn rasterize_script_object(
         return Err(ScriptRasterError::AllocationFailed);
     };
     let center = Point::from_xy(width as f32 / 2.0, height as f32 / 2.0);
-    // The buffers a script draws into or copies: the virtual buffer under "tmp" and
-    // named caches under "cache:…". The virtual buffer starts scene-sized; a cache
-    // takes the size of whatever was first copied into it.
-    let mut buffers: BTreeMap<String, Pixmap> = BTreeMap::new();
-    let mut ops = output.buffer_ops.iter().peekable();
-    for (index, draw) in output.draws.iter().enumerate() {
+    // The buffers a script draws into or copies: the virtual buffer under "tmp", named
+    // caches under "cache:…", and the current `copybuffer("obj", …)` snapshot.
+    let mut buffers: BTreeMap<Arc<str>, Pixmap> = BTreeMap::new();
+    let mut ops = buffer_ops.iter().peekable();
+    for (index, draw) in draws.iter().enumerate() {
         while ops.peek().is_some_and(|op| op.after_draw <= index) {
             let op = ops.next().expect("peeked");
-            apply_buffer_transfer(&mut buffers, op, text, timestamp_seconds)?;
+            apply_buffer_transfer(&mut buffers, op, limit, text, timestamp_seconds)?;
         }
         // A draw aimed at the virtual buffer lands there, not on the frame.
         if draw.target == ScriptDrawTarget::Temp {
             // Only a self-composite needs a copy of the old target. A preceding
             // transfer may have resized it to the source rather than the scene.
-            let mut buffer = match buffers.remove("tmp") {
+            let previous = buffers.remove("tmp");
+            let mut buffer = match previous {
                 Some(buffer) => buffer,
-                None => Pixmap::new(width, height).ok_or(ScriptRasterError::AllocationFailed)?,
+                None => new_buffer(width, height, buffer_space(&buffers, limit))?,
             };
-            if matches!(&draw.resource,Some(ScriptResource::Buffer{name}) if name=="tmp") {
+            if matches!(&draw.resource, Some(ScriptResource::Buffer { name }) if name.as_ref() == "tmp")
+            {
+                if buffer.data().len().saturating_mul(2) > buffer_space(&buffers, limit) {
+                    return Err(ScriptRasterError::BufferBudget);
+                }
                 buffers.insert("tmp".into(), buffer.clone());
             }
             let midpoint =
@@ -292,14 +408,23 @@ pub fn rasterize_script_object(
         stamp_draw(&mut canvas, draw, center, text, timestamp_seconds, &buffers)?;
     }
     for op in ops {
-        apply_buffer_transfer(&mut buffers, op, text, timestamp_seconds)?;
+        apply_buffer_transfer(&mut buffers, op, limit, text, timestamp_seconds)?;
     }
-    Ok(VideoFrame {
-        width,
-        height,
-        rgba: straight_alpha_rgba(canvas.data()),
-        timestamp_seconds,
-    })
+    Ok(RenderedScript { canvas, buffers })
+}
+
+/// The live map excludes a destination that has already been released.
+fn buffer_space(buffers: &BTreeMap<Arc<str>, Pixmap>, limit: usize) -> usize {
+    buffers
+        .values()
+        .fold(limit, |free, map| free.saturating_sub(map.data().len()))
+}
+
+fn new_buffer(width: u32, height: u32, available: usize) -> Result<Pixmap, ScriptRasterError> {
+    if u64::from(width) * u64::from(height) > (available / 4) as u64 {
+        return Err(ScriptRasterError::BufferBudget);
+    }
+    Pixmap::new(width, height).ok_or(ScriptRasterError::AllocationFailed)
 }
 
 /// The draw transform: translate to the screen position, then rotate and scale around
@@ -404,7 +529,7 @@ fn draw_figure(
         return Ok(());
     };
     let Some(kind) = figure_kind(name) else {
-        return Err(ScriptRasterError::UnsupportedFigure(name.clone()));
+        return Err(ScriptRasterError::UnsupportedFigure(name.to_string()));
     };
     // The resource's own aspect squeezes the figure geometry; the transform's aspect
     // squeezes the placement. Both apply, as they do in ExEdit.
@@ -571,7 +696,7 @@ fn text_frame(
         let characters = (*speed * time.max(0.0)).floor().max(0.0) as usize;
         content.chars().take(characters).collect::<String>()
     } else {
-        content.clone()
+        content.to_string()
     };
     let plan = text_plan(draw, &content);
     text.rasterize(&plan, timestamp_seconds)
@@ -579,17 +704,20 @@ fn text_frame(
 }
 
 /// Converts a rasterized frame into a premultiplied source pixmap.
-fn text_pixmap(frame: &VideoFrame) -> Pixmap {
+fn text_pixmap(frame: &VideoFrame, available: usize) -> Result<Pixmap, ScriptRasterError> {
+    if frame.rgba.len() > available {
+        return Err(ScriptRasterError::BufferBudget);
+    }
     Pixmap::from_vec(
         premultiplied_rgba(&frame.rgba),
         tiny_skia::IntSize::from_wh(frame.width, frame.height)
             .expect("frame dimensions are positive"),
     )
-    .expect("frame dimensions are positive")
+    .ok_or(ScriptRasterError::InvalidDimensions)
 }
 
 /// A figure resource rasterized whole, the texture a quad maps.
-fn figure_pixmap(draw: &ScriptDraw) -> Result<Pixmap, ScriptRasterError> {
+fn figure_pixmap(draw: &ScriptDraw, available: usize) -> Result<Pixmap, ScriptRasterError> {
     let Some(ScriptResource::Figure { size, aspect, .. }) = &draw.resource else {
         return Err(ScriptRasterError::InvalidDimensions);
     };
@@ -598,7 +726,7 @@ fn figure_pixmap(draw: &ScriptDraw) -> Result<Pixmap, ScriptRasterError> {
     if width as f32 > MAX_RASTER_DIMENSION || height as f32 > MAX_RASTER_DIMENSION {
         return Err(ScriptRasterError::InvalidDimensions);
     }
-    let mut map = Pixmap::new(width, height).ok_or(ScriptRasterError::AllocationFailed)?;
+    let mut map = new_buffer(width, height, available)?;
     draw_figure(
         &mut map,
         draw,
@@ -615,11 +743,8 @@ fn stamp_pixmap(
     center: Point,
     source: &Pixmap,
     quad: Option<ScriptQuad>,
-) {
+) -> Result<(), ScriptRasterError> {
     let (source_width, source_height) = (source.width() as f32, source.height() as f32);
-    if source_width <= 0.0 || source_height <= 0.0 {
-        return;
-    }
     let (left, top) = match draw.resource {
         Some(ScriptResource::Text { align, .. }) if (0..9).contains(&align) => (
             -(align % 3) as f32 * source_width / 2.0,
@@ -651,8 +776,8 @@ fn stamp_pixmap(
             let du = s1 - s0;
             let dv = s3 - s0;
             let determinant = du.x * dv.y - dv.x * du.y;
-            if determinant.abs() < f32::EPSILON {
-                return;
+            if !determinant.is_finite() || determinant.abs() < f32::EPSILON {
+                return Err(ScriptRasterError::UnsupportedQuad);
             }
             // Solving M·du = p1-p0 and M·dv = p3-p0 for the 2x2 M.
             let b1 = points[1] - points[0];
@@ -696,6 +821,7 @@ fn stamp_pixmap(
             canvas.fill_path(&path, &paint, FillRule::Winding, transform, None);
         }
     }
+    Ok(())
 }
 
 /// The shared text rasterizer's plan for one script text draw. The font fields map
@@ -744,7 +870,7 @@ fn text_plan(draw: &ScriptDraw, content: &str) -> TextRenderPlan {
         content: content.to_owned(),
         runs: Vec::new(),
         runs_authoritative: false,
-        font_family: font.name.clone(),
+        font_family: font.name.to_string(),
         font_size: font.size as f32,
         bold: font.bold,
         italic: font.italic,
@@ -827,7 +953,7 @@ mod tests {
 
     fn figure(name: &str, size: f64, color: Option<i64>) -> ScriptResource {
         ScriptResource::Figure {
-            name: name.to_owned(),
+            name: name.into(),
             color,
             size,
             line: 0.0,
@@ -875,7 +1001,7 @@ mod tests {
                 ScriptTransform::default(),
             );
             let mut canvas = Pixmap::new(12, 12).unwrap();
-            stamp_pixmap(&mut canvas, &draw, Point::from_xy(6.0, 6.0), &source, None);
+            stamp_pixmap(&mut canvas, &draw, Point::from_xy(6.0, 6.0), &source, None).unwrap();
             let left = 6 - 2 * (align % 3);
             let top = 6 - 2 * (align / 3);
             for y in 0..12 {
@@ -898,7 +1024,7 @@ mod tests {
             ScriptTransform::default(),
         );
         assert!(
-            figure_pixmap(&unknown)
+            figure_pixmap(&unknown, MAX_BUFFER_BYTES)
                 .unwrap_err()
                 .to_string()
                 .contains("no-such-figure")
@@ -908,7 +1034,7 @@ mod tests {
             ScriptTransform::default(),
         );
         assert!(matches!(
-            figure_pixmap(&oversized),
+            figure_pixmap(&oversized, MAX_BUFFER_BYTES),
             Err(ScriptRasterError::InvalidDimensions)
         ));
     }
@@ -941,6 +1067,104 @@ mod tests {
         });
         let frame = rasterize_script_object(&plan, (64, 64), &text_rasterizer(), 0.0).unwrap();
         assert_eq!(pixel(&frame, 32, 32)[3], 255);
+    }
+
+    #[test]
+    fn buffer_reads_replay_the_prefix_and_object_copies_survive_overwrites() {
+        let plan = ScriptRenderPlan {
+            script_name: "snapshot".into(),
+            body: r#"
+                load('figure','circle',0x0000ff,4); copybuffer('cache:blue','obj')
+                setoption('drawtarget','tempbuffer')
+                load('figure','circle',0xff0000,4); draw()
+                copybuffer('obj','tmp')
+                copybuffer('tmp','cache:blue')
+                local w,h=getpixel(); assert(w==16 and h==16)
+                assert(getpixel(8,8)==0xff0000)
+                setoption('drawtarget','framebuffer'); draw()
+                copybuffer('obj','tmp'); draw(6,0)
+            "#
+            .into(),
+            tracks: vec![],
+            checks: vec![],
+            param: None,
+            dialog: None,
+            module_dir: None,
+            module_root: None,
+            module_code_page: None,
+            screen: (16, 16),
+            fps: 30.0,
+            layer: 1,
+            object_id: 1,
+            frame: 0,
+            totalframe: 30,
+            base: None,
+            camera: None,
+            pixels: None,
+        };
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+        assert_eq!(pixel(&frame, 8, 8), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 14, 8), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn buffer_budget_includes_copies_but_releases_replaced_images() {
+        let text = text_rasterizer();
+        let transfer = |dest: &str| ScriptBufferOp {
+            after_draw: 1,
+            transfer: ScriptBufferTransfer::BufferFromResource {
+                destination: dest.into(),
+                resource: Some(ScriptResource::Buffer { name: "tmp".into() }),
+            },
+            font: ScriptFont::default(),
+        };
+        let mut temp = draw(Some(figure("circle", 2.0, None)), Default::default());
+        temp.target = ScriptDrawTarget::Temp;
+        let draws = [temp.clone()];
+        let bytes = 8 * 8 * 4;
+        let render = |draws: &[ScriptDraw], ops: &[ScriptBufferOp], limit| {
+            render_sequence(draws, ops, limit, (8, 8), &text, 0.0)
+        };
+        let copies = [transfer("cache:a"), transfer("cache:a")];
+        assert!(render(&draws, &copies, 2 * bytes).is_ok());
+        assert!(matches!(
+            render(&draws, &copies, 2 * bytes - 1),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        assert!(matches!(
+            render(&draws, &[], bytes - 1),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        temp.resource = Some(ScriptResource::Buffer { name: "tmp".into() });
+        assert!(matches!(
+            render(&[temp], &[], bytes),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+    }
+
+    #[test]
+    fn drawpoly_rejects_an_unrepresentable_third_uv_pair() {
+        let mut item = draw(Some(figure("circle", 3.0, None)), Default::default());
+        item.quad = Some(ScriptQuad {
+            points: [
+                [0.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 4.0, 0.0],
+                [0.0, 4.0, 0.0],
+            ],
+            uv: Some([0.0, 0.0, 4.0, 0.0, 2.0, 4.0, 0.0, 4.0]),
+        });
+        assert!(matches!(
+            rasterize_script_object(&output(vec![item.clone()]), (8, 8), &text_rasterizer(), 0.0),
+            Err(ScriptRasterError::UnsupportedQuad)
+        ));
+        item.quad.as_mut().unwrap().uv = Some([0.0; 8]);
+        assert!(matches!(
+            rasterize_script_object(&output(vec![item]), (8, 8), &text_rasterizer(), 0.0),
+            Err(ScriptRasterError::UnsupportedQuad)
+        ));
     }
 
     #[test]
@@ -983,7 +1207,7 @@ mod tests {
         let text = text_rasterizer();
         let budget = ScriptDrawBudget::default();
         let request = evaluate_script_draw(body, &ctx, &budget).unwrap_err();
-        ctx.pixels = pixels_for_plan(&request, &text, 0.0);
+        ctx.pixels = pixels_for_plan(&request, &text, 0.0, (40, 8));
         let output = evaluate_script_draw(body, &ctx, &budget).unwrap();
         let frame = rasterize_script_object(&output, (40, 8), &text, 0.0).unwrap();
         assert_eq!(
@@ -1036,7 +1260,7 @@ mod tests {
     fn rotation_turns_a_rectangle_around_the_pivot() {
         let output = output(vec![draw(
             Some(ScriptResource::Figure {
-                name: "四角形".to_owned(),
+                name: "四角形".into(),
                 color: Some(0xffffff),
                 size: 80.0,
                 line: 0.0,
@@ -1080,7 +1304,7 @@ mod tests {
     fn figure_aspect_squeezes_the_resource_geometry() {
         let output = output(vec![draw(
             Some(ScriptResource::Figure {
-                name: "四角形".to_owned(),
+                name: "四角形".into(),
                 color: Some(0xffffff),
                 size: 50.0,
                 line: 0.0,
@@ -1197,9 +1421,7 @@ mod tests {
         );
         buffer_draw.target = ScriptDrawTarget::Temp;
         let mut frame_draw = draw(
-            Some(freya_nle_core::exo::ScriptResource::Buffer {
-                name: "tmp".to_owned(),
-            }),
+            Some(freya_nle_core::exo::ScriptResource::Buffer { name: "tmp".into() }),
             ScriptTransform {
                 alpha: 1.0,
                 ..ScriptTransform::default()
@@ -1230,7 +1452,7 @@ mod tests {
         );
         let cache_draw = draw(
             Some(freya_nle_core::exo::ScriptResource::Buffer {
-                name: "cache:org".to_owned(),
+                name: "cache:org".into(),
             }),
             ScriptTransform {
                 alpha: 1.0,
@@ -1242,7 +1464,7 @@ mod tests {
             buffer_ops: vec![freya_nle_core::exo::ScriptBufferOp {
                 after_draw: 1,
                 transfer: freya_nle_core::exo::ScriptBufferTransfer::BufferFromResource {
-                    destination: "cache:org".to_owned(),
+                    destination: "cache:org".into(),
                     resource: Some(figure("四角形", 30.0, Some(0x00ff00))),
                 },
                 font: ScriptFont::default(),
@@ -1286,10 +1508,10 @@ mod tests {
         };
         let budget = ScriptDrawBudget::default().with_image_decoder(decode_script_image);
         let bad = ScriptResource::Image {
-            path: dir.join("bad.png").to_string_lossy().into_owned(),
+            path: dir.join("bad.png").to_string_lossy().as_ref().into(),
         };
         assert!(
-            matches!(resource_pixmap(&bad,&text_rasterizer(),0.0,&ScriptFont::default()),Err(ScriptRasterError::ImageDecode(path)) if path.ends_with("bad.png"))
+            matches!(resource_pixmap(&bad,&text_rasterizer(),0.0,&ScriptFont::default(), MAX_BUFFER_BYTES),Err(ScriptRasterError::ImageDecode(path)) if path.ends_with("bad.png"))
         );
         let script = r#"
             assert(not load('image','bad.png'))
@@ -1303,7 +1525,7 @@ mod tests {
         assert_eq!(pixel(&frame, 4, 4), [255, 0, 0, 255]);
         let mut image_draw = draw(
             Some(freya_nle_core::exo::ScriptResource::Image {
-                path: path.to_string_lossy().into_owned(),
+                path: path.to_string_lossy().as_ref().into(),
             }),
             ScriptTransform {
                 alpha: 1.0,
@@ -1327,7 +1549,7 @@ mod tests {
         // A missing image stamps nothing rather than failing the layer.
         let missing = draw(
             Some(freya_nle_core::exo::ScriptResource::Image {
-                path: dir.join("absent.png").to_string_lossy().into_owned(),
+                path: dir.join("absent.png").to_string_lossy().as_ref().into(),
             }),
             ScriptTransform::default(),
         );
@@ -1365,7 +1587,7 @@ mod tests {
 
         let vertical = output(vec![draw(
             Some(ScriptResource::Text {
-                text: "縦".to_owned(),
+                text: "縦".into(),
                 speed: 0.0,
                 time: 0.0,
                 align: 9,
@@ -1403,7 +1625,7 @@ mod tests {
     fn text_draws_land_centred_at_the_position() {
         let output = output(vec![draw(
             Some(ScriptResource::Text {
-                text: "MM".to_owned(),
+                text: "MM".into(),
                 speed: 0.0,
                 time: 0.0,
                 align: 4,
@@ -1427,7 +1649,7 @@ mod tests {
     fn typed_text_shows_only_the_elapsed_characters() {
         let visible = output(vec![draw(
             Some(ScriptResource::Text {
-                text: "MMMMMM".to_owned(),
+                text: "MMMMMM".into(),
                 speed: 2.0,
                 time: 1.0,
                 align: 4,
@@ -1444,7 +1666,7 @@ mod tests {
             .count();
         let full = output(vec![draw(
             Some(ScriptResource::Text {
-                text: "MMMMMM".to_owned(),
+                text: "MMMMMM".into(),
                 speed: 0.0,
                 time: 0.0,
                 align: 4,

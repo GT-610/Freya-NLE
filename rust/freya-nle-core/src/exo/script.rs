@@ -521,9 +521,64 @@ fn parse_check(builder: &mut EntryBuilder, slot: &str, body: &str) {
     });
 }
 
+/// Separate ExEdit dialog fields without cutting through Lua strings or tables.
+pub fn dialog_items(block: &str) -> impl Iterator<Item = &str> {
+    let mut rest = block;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        let mut state = LexState::Normal;
+        let mut depth = 0usize;
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            match state {
+                LexState::Quoted(quote) => {
+                    if byte == b'\\' {
+                        i += 1;
+                    } else if byte == quote {
+                        state = LexState::Normal;
+                    }
+                }
+                LexState::Long(level) => {
+                    if let Some((closing, len)) = long_delimiter(&bytes[i..], b']')
+                        && closing == level
+                    {
+                        state = LexState::Normal;
+                        i += len - 1;
+                    }
+                }
+                LexState::Normal => match byte {
+                    b'\'' | b'"' => state = LexState::Quoted(byte),
+                    b'[' => {
+                        if let Some((level, len)) = long_delimiter(&bytes[i..], b'[') {
+                            state = LexState::Long(level);
+                            i += len - 1;
+                        } else {
+                            depth += 1;
+                        }
+                    }
+                    b'{' | b'(' => depth += 1,
+                    b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+                    b';' if depth == 0 => {
+                        let item = &rest[..i];
+                        rest = &rest[i + 1..];
+                        return Some(item);
+                    }
+                    _ => (),
+                },
+            }
+            i += 1;
+        }
+        Some(std::mem::take(&mut rest))
+    })
+}
+
 /// `--dialog:label,expr;label,expr;…` — one input per `;`-separated item.
 fn parse_dialog(builder: &mut EntryBuilder, body: &str) {
-    for item in body.split(';') {
+    for item in dialog_items(body) {
         let item = item.trim();
         if item.is_empty() {
             continue;

@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 const FRAME_BUCKET_SIZE: i32 = 120;
 const DEFAULT_SPEED_PERCENT: f32 = 100.0;
@@ -285,8 +286,8 @@ impl ScriptRenderPlan {
             totalframe: self.totalframe,
             fps: self.fps,
             screen: self.screen,
-            // ExEdit reports the 1-based UI layer; the importer already decremented.
-            layer: self.layer + 1,
+            // The plan already carries ExEdit's 1-based UI layer.
+            layer: self.layer,
             object_id: self.object_id,
         }
     }
@@ -534,7 +535,7 @@ fn payload(value: &Value) -> &Value {
         .unwrap_or(value)
 }
 
-fn numeric_value(value: &Value) -> Option<f64> {
+pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
     let value = payload(value);
     value
         .as_f64()
@@ -574,7 +575,7 @@ fn point_value(point: &Value) -> Option<&Value> {
 
 struct ResolvedTrack {
     fallback: Value,
-    points: Vec<Value>,
+    points: Arc<[Value]>,
     numeric: bool,
 }
 
@@ -586,7 +587,7 @@ impl ResolvedTrack {
             .all(|point| point_value(point).and_then(numeric_value).is_some());
         Self {
             fallback,
-            points,
+            points: points.into(),
             numeric,
         }
     }
@@ -1563,6 +1564,7 @@ impl BakePlan {
                 pivot_z: 0.0,
             };
             let mut evaluated_effects = Vec::new();
+            let mut active_transform = None;
 
             for (effect_index, effect) in clip.effects.iter().enumerate() {
                 if !effect.enabled || !effect.known {
@@ -1573,6 +1575,7 @@ impl BakePlan {
                     // it, not fall to zero: an object saved with only `x` would
                     // otherwise draw at scale 0 - invisible - in the preview and in an
                     // export, while every parameter it does carry looks correct.
+                    active_transform = Some(effect);
                     render_input.has_transform = 1;
                     render_input.x = effect.float_or("x", 0.0, relative_frame);
                     render_input.y = effect.float_or("y", 0.0, relative_frame);
@@ -1644,23 +1647,39 @@ impl BakePlan {
                     },
                     &mut transform,
                 );
-                // An ExEdit animation script mutates the object's own transform the
-                // same way, before any group control or layer nudge.
-                animation_script_transform(
-                    &evaluated_effects,
-                    &mut transform,
-                    AnimationScriptInputs {
-                        clip_id: clip.clip_id,
-                        layer: clip.layer,
-                        frame: relative_frame,
-                        duration_frames: clip.duration_frames,
-                        fps: self.fps,
-                        screen: (self.scene_width, self.scene_height),
-                        camera: script_camera_at(camera_targets, clip.layer, &camera),
-                        base_curve: script_base_curve(&clip.effects),
-                    },
-                    &mut script_budget,
-                );
+                let runs = |id| {
+                    evaluated_effects.iter().any(|effect| {
+                        effect.id == id
+                            && effect
+                                .params
+                                .get("scriptBody")
+                                .and_then(Value::as_str)
+                                .is_some_and(|body| !body.is_empty())
+                    })
+                };
+                let animate = runs("aviutl_anm_script");
+                let custom = clip.clip_type == "aviutl_script" && runs("aviutl_script");
+                let curves =
+                    std::cell::LazyCell::new(|| Arc::new(script_base_curve(active_transform)));
+                if animate {
+                    // An ExEdit animation script mutates the object's own transform the
+                    // same way, before any group control or layer nudge.
+                    animation_script_transform(
+                        &evaluated_effects,
+                        &mut transform,
+                        AnimationScriptInputs {
+                            clip_id: clip.clip_id,
+                            layer: clip.layer,
+                            frame: relative_frame,
+                            duration_frames: clip.duration_frames,
+                            fps: self.fps,
+                            screen: (self.scene_width, self.scene_height),
+                            camera: script_camera_at(camera_targets, clip.layer, &camera),
+                            base_curve: Arc::clone(&curves),
+                        },
+                        &mut script_budget,
+                    );
+                }
                 // A text script sees and writes the object's own transform, so
                 // the group control and layer nudge are applied on top of what
                 // the script left rather than being folded into its inputs.
@@ -1687,21 +1706,25 @@ impl BakePlan {
                     self.fps,
                     &self.scene_timing,
                 );
-                let script = script_render_plan(
-                    &clip.clip_type,
-                    &ScriptPlanInputs {
-                        layer: clip.layer,
-                        clip_id: clip.clip_id,
-                        frame: relative_frame,
-                        duration_frames: clip.duration_frames,
-                        fps: self.fps,
-                        screen: (self.scene_width, self.scene_height),
-                        transform,
-                        camera: script_camera_at(camera_targets, clip.layer, &camera),
-                        base_curve: script_base_curve(&clip.effects),
-                    },
-                    &evaluated_effects,
-                );
+                let script = if custom {
+                    script_render_plan(
+                        &clip.clip_type,
+                        &ScriptPlanInputs {
+                            layer: clip.layer,
+                            clip_id: clip.clip_id,
+                            frame: relative_frame,
+                            duration_frames: clip.duration_frames,
+                            fps: self.fps,
+                            screen: (self.scene_width, self.scene_height),
+                            transform,
+                            camera: script_camera_at(camera_targets, clip.layer, &camera),
+                            base_curve: Arc::clone(&curves),
+                        },
+                        &evaluated_effects,
+                    )
+                } else {
+                    None
+                };
                 frame_layers.push(RenderLayerPlan {
                     clip_id: clip.clip_id,
                     clip_type: clip.clip_type.clone(),
@@ -2107,12 +2130,14 @@ fn counter_text(
     )
 }
 
-/// Samples the transform effect's animated fields into (time, value) curves for
+/// Carries the active transform’s resolved keyframes for
 /// `obj.getvalue`'s time form. Points keep their own keyframe frames; a field without
 /// a track is absent from the map and reads its constant.
-fn script_base_curve(effects: &[CachedEffect]) -> BTreeMap<String, Vec<(f64, f64)>> {
+fn script_base_curve(
+    transform: Option<&CachedEffect>,
+) -> BTreeMap<String, crate::exo::ScriptCurve> {
     let mut curves = BTreeMap::new();
-    let Some(transform) = effects.iter().find(|effect| effect.id == "transform") else {
+    let Some(transform) = transform else {
         return curves;
     };
     for (track_name, track) in &transform.tracks {
@@ -2129,25 +2154,18 @@ fn script_base_curve(effects: &[CachedEffect]) -> BTreeMap<String, Vec<(f64, f64
             "opacity" => "alpha",
             other => other,
         };
-        let mut curve = Vec::new();
-        for point in &track.points {
-            let frame = point
-                .get("frame")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let value = point
-                .get("value")
-                .and_then(|value| match value {
-                    Value::Number(number) => number.as_f64(),
-                    Value::String(text) => text.parse::<f64>().ok(),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            curve.push((frame as f64 / transform.fps.max(1.0), value));
+        if track.points.is_empty() {
+            continue;
         }
-        if !curve.is_empty() {
-            curves.insert(name.to_owned(), curve);
-        }
+        // The resolved points keep each segment's own interpolation; the script
+        // runtime samples them with the document evaluator.
+        curves.insert(
+            name.to_owned(),
+            crate::exo::ScriptCurve {
+                fps: transform.fps,
+                points: Arc::clone(&track.points),
+            },
+        );
     }
     curves
 }
@@ -2240,7 +2258,7 @@ struct AnimationScriptInputs {
     screen: (i32, i32),
     camera: Option<crate::exo::ScriptCamera>,
     /// Keyframed transform curves for `obj.getvalue`'s time form.
-    base_curve: BTreeMap<String, Vec<(f64, f64)>>,
+    base_curve: Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
 }
 
 /// Runs every `aviutl_anm_script` effect in stack order and folds what each one
@@ -2265,7 +2283,7 @@ fn animation_script_transform(
     // outputs rather than a previous script's offsets. The mutations themselves
     // accumulate onto the transform below.
     let base = crate::exo::ScriptBaseValues {
-        curve: inputs.base_curve.clone(),
+        curve: inputs.base_curve,
         x: f64::from(transform.x),
         y: f64::from(transform.y),
         z: f64::from(transform.z),
@@ -2325,22 +2343,48 @@ fn animation_script_transform(
         let Ok(output) = crate::exo::evaluate_script_draw(body, &context, budget) else {
             continue;
         };
+        *transform = transform.with_script_animation(&output);
+    }
+}
+
+impl EvaluatedTransform {
+    /// Apply the supported animation fields as one change. A script that draws
+    /// replaces the object's picture rather than moving it; neither that case nor
+    /// an invalid numeric result may leave a partial transform behind.
+    pub fn with_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Self {
         if !output.draws.is_empty() {
-            // A script that draws replaces the object's picture rather than moving it;
-            // that path is not carried here, so the effect does not apply.
-            continue;
+            return self;
         }
-        let mutation = output.transform;
-        transform.x += mutation.ox as f32;
-        transform.y += mutation.oy as f32;
-        transform.z += mutation.oz as f32;
-        transform.rotation_x += mutation.rx as f32;
-        transform.rotation_y += mutation.ry as f32;
-        transform.rotation_z += mutation.rz as f32;
-        transform.scale_percent =
-            (transform.scale_percent * mutation.zoom.max(0.0) as f32).clamp(0.0, 1.0e6);
-        transform.opacity =
-            (transform.opacity * mutation.alpha.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0);
+        let m = output.transform;
+        let mut next = self;
+        next.x += m.ox as f32;
+        next.y += m.oy as f32;
+        next.z += m.oz as f32;
+        next.rotation_x += m.rx as f32;
+        next.rotation_y += m.ry as f32;
+        next.rotation_z += m.rz as f32;
+        next.scale_percent *= m.zoom as f32;
+        next.opacity *= (m.alpha as f32).clamp(0.0, 1.0);
+        if [
+            next.x,
+            next.y,
+            next.z,
+            next.rotation_x,
+            next.rotation_y,
+            next.rotation_z,
+            next.scale_percent,
+            next.opacity,
+            m.alpha as f32,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+        {
+            next.scale_percent = next.scale_percent.clamp(0.0, 1.0e6);
+            next.opacity = next.opacity.clamp(0.0, 1.0);
+            next
+        } else {
+            self
+        }
     }
 }
 
@@ -2357,7 +2401,7 @@ struct ScriptPlanInputs {
     transform: EvaluatedTransform,
     camera: Option<crate::exo::ScriptCamera>,
     /// Keyframed transform curves for `obj.getvalue`'s time form.
-    base_curve: BTreeMap<String, Vec<(f64, f64)>>,
+    base_curve: Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -4280,7 +4324,7 @@ mod tests {
     }
 
     #[test]
-    fn chained_animation_scripts_see_the_accumulated_state() {
+    fn chained_animation_scripts_accumulate_offsets_from_the_same_base() {
         let input = serde_json::to_vec(&json!({
             "fps": 30.0,
             "width": 640,
@@ -4312,15 +4356,49 @@ mod tests {
         let mut plan = BakePlan::parse(&input).expect("valid chained plan");
         let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
         let layer = frame.layers.first().expect("clip is active");
-        // The second script reads the first one's result: 10 then 15.
+        // Both read the original X of zero; their offsets add.
         assert!((layer.transform.x - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timed_script_queries_use_the_same_active_track_as_the_layer() {
+        for (enabled, interpolation, expected) in [
+            (false, "linear", 0.0),
+            (true, "none", 0.0),
+            (true, "linear", 50.0),
+        ] {
+            let input = serde_json::to_vec(&json!({
+                "fps":30.0, "width":640, "height":360,
+                "clips":[{"id":1, "layer":0, "durationFrames":60, "type":"aviutl_script", "effects":[
+                    {"id":"transform", "known":true, "enabled":enabled, "params":{"x":0},
+                     "keyframes":{"x":[{"frame":0,"value":0,"interp":interpolation},{"frame":30,"value":100}]}},
+                    {"id":"aviutl_anm_script", "known":true, "params":{"scriptBody":"obj.oy = obj.getvalue('x',0.5)"}},
+                    {"id":"aviutl_script", "known":true, "params":{"scriptBody":"assert(obj.layer == 1); obj.ox = obj.getvalue('x',0.5)"}}
+                ]}]
+            })).unwrap();
+            let mut plan = BakePlan::parse(&input).unwrap();
+            let frame = plan.compute_frame(EvaluationKey { current_frame: 15 });
+            let layer = &frame.layers[0];
+            assert_eq!(layer.transform.x, expected);
+            assert_eq!(layer.transform.y, expected);
+            let result = layer
+                .script
+                .as_ref()
+                .unwrap()
+                .evaluate(&Default::default())
+                .unwrap();
+            assert_eq!(result.transform.ox, f64::from(expected));
+        }
     }
 
     #[test]
     fn an_animation_script_that_draws_or_fails_leaves_the_transform_alone() {
         for body in [
-            "obj.load(\"figure\",\"円\",0xffffff,10)",
-            "obj.getvalue(\"pos\")",
+            "obj.ox = 12; obj.load('figure','円',0xffffff,10)",
+            "obj.ox = 12; obj.getvalue('pos')",
+            "obj.ox = 12; obj.ry = 1e100",
+            "obj.ox = 12; obj.zoom = 0/0",
+            "obj.ox = 12; obj.alpha = 1/0",
         ] {
             let input = serde_json::to_vec(&json!({
                 "fps": 30.0,

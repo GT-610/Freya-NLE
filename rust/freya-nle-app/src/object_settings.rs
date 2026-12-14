@@ -318,6 +318,45 @@ pub(crate) fn replace_value_payload(original: &Value, value: Value) -> Value {
     }
 }
 
+struct ControlSamples {
+    value: Value,
+    keyframes: Vec<KeyframePoint>,
+    interval_start: i32,
+    interval_end: i32,
+    start_value: Value,
+    end_value: Value,
+    start_interpolation: String,
+}
+
+fn control_samples(
+    track: Option<&Value>,
+    fallback: &Value,
+    frame: i32,
+    duration: i32,
+) -> ControlSamples {
+    let duration = duration.max(0);
+    let sample = |at| evaluate_keyframe_track(track, fallback, duration, at);
+    let keyframes = inspect_keyframe_track(track, fallback, duration);
+    let (interval_start, interval_end) = keyframe_interval(&keyframes, frame, duration);
+    let start_interpolation = if track.is_some() {
+        keyframes
+            .iter()
+            .find(|point| point.frame == interval_start)
+            .map_or_else(|| "linear".to_owned(), |point| point.interpolation.clone())
+    } else {
+        "constant".to_owned()
+    };
+    ControlSamples {
+        value: sample(frame),
+        keyframes,
+        interval_start,
+        interval_end,
+        start_value: sample(interval_start),
+        end_value: sample(interval_end),
+        start_interpolation,
+    }
+}
+
 /// Editable controls for a running ExEdit script effect: one Number row per trackbar
 /// and one Boolean row per checkbox, labelled and ranged from the script's declared
 /// parameter model. The flat `track0`/`check0` parameters are what the standard editor
@@ -331,16 +370,27 @@ fn script_controls(
     let duration = clip_duration.max(0);
     let frame = relative_frame.clamp(0, duration);
     let mut controls = Vec::new();
-    // Ordered by the raw groups, which keep the script's own declaration order.
-    for group in ["exoTracks", "exoChecks"] {
-        let Some(entries) = effect.params.get(group).and_then(Value::as_object) else {
-            continue;
-        };
+    // Raw groups contain only explicit EXO overrides. Declared defaults are flat.
+    for (group, prefix) in [("exoTracks", "track"), ("exoChecks", "check")] {
+        let raw = effect.params.get(group).and_then(Value::as_object);
+        let keys = raw
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .chain(effect.params.keys().filter(|name| name.starts_with(prefix)))
+            .collect::<std::collections::BTreeSet<_>>();
         let is_check = group == "exoChecks";
-        for (key, _) in entries {
+        for key in keys {
             let fallback = effect.params.get(key).cloned().unwrap_or(Value::Null);
             let track = effect.keyframes.as_ref().and_then(|tracks| tracks.get(key));
-            let value = evaluate_keyframe_track(track, &fallback, duration, frame);
+            let ControlSamples {
+                value,
+                keyframes,
+                interval_start,
+                interval_end,
+                start_value,
+                end_value,
+                start_interpolation,
+            } = control_samples(track, &fallback, frame, duration);
             let description = descriptions.get(key.as_str()).copied();
             let label = description
                 .and_then(|description| description.get("label"))
@@ -381,15 +431,15 @@ fn script_controls(
                 filter: String::new(),
                 disabled: false,
                 keyframed: track.is_some(),
-                value: value.clone(),
+                value,
                 relative_frame,
                 clip_duration: duration,
-                interval_start: 0,
-                interval_end: 0,
-                start_value: value.clone(),
-                end_value: value,
-                start_interpolation: String::new(),
-                keyframes: Vec::new(),
+                interval_start,
+                interval_end,
+                start_value,
+                end_value,
+                start_interpolation,
+                keyframes,
                 options: Vec::new(),
             };
             if is_check {
@@ -595,23 +645,15 @@ fn effect_controls(
             let track = param
                 .as_deref()
                 .and_then(|name| effect.keyframes.as_ref()?.get(name));
-            let value =
-                evaluate_keyframe_track(track, &fallback, clip_duration.max(0), relative_frame);
-            let keyframes = inspect_keyframe_track(track, &fallback, clip_duration.max(0));
-            let (interval_start, interval_end) =
-                keyframe_interval(&keyframes, relative_frame, clip_duration.max(0));
-            let start_value =
-                evaluate_keyframe_track(track, &fallback, clip_duration.max(0), interval_start);
-            let end_value =
-                evaluate_keyframe_track(track, &fallback, clip_duration.max(0), interval_end);
-            let start_interpolation = if track.is_some() {
-                keyframes
-                    .iter()
-                    .find(|point| point.frame == interval_start)
-                    .map_or_else(|| "linear".to_owned(), |point| point.interpolation.clone())
-            } else {
-                "constant".to_owned()
-            };
+            let ControlSamples {
+                value,
+                keyframes,
+                interval_start,
+                interval_end,
+                start_value,
+                end_value,
+                start_interpolation,
+            } = control_samples(track, &fallback, relative_frame, clip_duration);
             let source_property = definition
                 .get("sourceProperty")
                 .and_then(Value::as_str)
@@ -979,6 +1021,30 @@ mod placeholder_tests {
         assert_eq!(check.kind, ObjectControlKind::Boolean);
         assert_eq!(check.param.as_deref(), Some("check0"));
         assert_eq!(check.value, json!(true));
+
+        let mut defaults = effect.clone();
+        for key in ["exoScriptParams", "exoTracks", "exoChecks"] {
+            defaults.params.remove(key);
+        }
+        defaults.keyframes = Some(
+            serde_json::from_value(
+                json!({"track0":{"start":{"frame":0,"value":15.0,"interp":"linear"},
+                    "points":[{"frame":29,"value":73.0}
+                ]}}),
+            )
+            .unwrap(),
+        );
+        let rows = script_controls(&defaults, 5, 30);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].value, true);
+        let row = &rows[0];
+        assert_eq!(row.label, "track0");
+        assert_eq!((row.interval_start, row.interval_end), (0, 29));
+        assert_eq!(row.value, 25.0);
+        assert_eq!(row.start_value, 15.0);
+        assert_eq!(row.end_value, 73.0);
+        assert_eq!(row.start_interpolation, "linear");
+        assert!(row.keyframes.iter().any(|point| point.frame == 29));
 
         // The dispatch picks these for a running script id and the placeholder rows
         // for everything else.

@@ -19,16 +19,17 @@ mod script;
 mod track;
 
 pub use draw::{
-    ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptCamera, ScriptDraw,
-    ScriptDrawBudget, ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget,
-    ScriptEffectCall, ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource,
-    ScriptTransform, evaluate_script_draw,
+    MAX_SCRIPT_BODY_BYTES, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
+    ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,
+    ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall,
+    ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
+    evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,
-    ScriptTrack,
+    ScriptTrack, dialog_items,
 };
 pub use track::TrackValue;
 

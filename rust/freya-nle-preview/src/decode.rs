@@ -260,13 +260,10 @@ fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
         base.zoom.to_bits().hash(hasher);
         base.aspect.to_bits().hash(hasher);
         base.alpha.to_bits().hash(hasher);
-        for (name, points) in &base.curve {
+        for (name, curve) in base.curve.iter() {
             name.hash(hasher);
-            points.len().hash(hasher);
-            for (time, value) in points {
-                time.to_bits().hash(hasher);
-                value.to_bits().hash(hasher);
-            }
+            curve.fps.to_bits().hash(hasher);
+            curve.points.hash(hasher);
         }
     }
     if let Some(camera) = &plan.camera {
@@ -753,7 +750,7 @@ fn decode_scene(
 ) -> DecodedScene {
     let mut layers = Vec::with_capacity(scene.layers.len());
     for source in scene.layers {
-        let cache_key = source.render_cache_key();
+        let mut cache_key = source.render_cache_key();
         let label = source.label();
         let PreviewSource {
             clip_id,
@@ -775,7 +772,17 @@ fn decode_scene(
                 errors,
             ))),
             content => match decode_source(&content, videos, images, native_canvases, text) {
-                Ok(frame) => DecodedContent::Frame(frame),
+                Ok(frame) => {
+                    if matches!(content, PreviewContent::Script { .. }) {
+                        // A module or image can change without changing the plan or
+                        // presentation time. Stamp fresh decodes, not every repaint.
+                        let mut stamp = DefaultHasher::new();
+                        cache_key.hash(&mut stamp);
+                        frame.rgba.hash(&mut stamp);
+                        cache_key = stamp.finish();
+                    }
+                    DecodedContent::Frame(frame)
+                }
                 Err(error) => {
                     errors.push(format!("clip #{clip_id} ({label}): {error}"));
                     continue;
@@ -873,10 +880,7 @@ fn decode_source(
             // instead of silencing every other script object in the scene.
             let output =
                 freya_nle_render::evaluate_script_layer(plan, ScriptDrawBudget::default(), text)?;
-            let screen = (
-                plan.screen.0.clamp(1, 8192) as u32,
-                plan.screen.1.clamp(1, 8192) as u32,
-            );
+            let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
             let frame = rasterize_script_object(&output, screen, text, 0.0)
                 .map_err(|error| error.to_string())?;
             Ok(Arc::new(frame))
@@ -987,6 +991,54 @@ mod tests {
         let mut native_canvases = HashMap::new();
         let text = TextRasterizer::new();
         let mut errors = Vec::new();
+        let mut oversized = scene.clone();
+        let PreviewContent::Script { plan } = &mut oversized.layers[0].content else {
+            unreachable!()
+        };
+        plan.screen = (10000, 500);
+        let invalid = decode_scene(
+            oversized,
+            &mut videos,
+            &mut images,
+            &mut native_canvases,
+            &text,
+            &mut errors,
+        );
+        assert!(invalid.layers.is_empty());
+        assert!(errors.pop().unwrap().contains("canvas dimensions"));
+
+        let mut external = scene.clone();
+        let PreviewContent::Script { plan } = &mut external.layers[0].content else {
+            unreachable!()
+        };
+        plan.body = "local data = getpixeldata(); putpixeldata(data)".into();
+        plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        let mut replaced = external.clone();
+        let PreviewContent::Script { plan } = &mut replaced.layers[0].content else {
+            unreachable!()
+        };
+        plan.pixels.as_mut().unwrap().rgba[0] = 0;
+        assert_eq!(
+            external.layers[0].render_cache_key(),
+            replaced.layers[0].render_cache_key()
+        );
+        let mut decode_key = |scene| {
+            decode_scene(
+                scene,
+                &mut videos,
+                &mut images,
+                &mut native_canvases,
+                &text,
+                &mut errors,
+            )
+            .layers[0]
+                .cache_key
+        };
+        assert_ne!(decode_key(external), decode_key(replaced));
         let decoded = decode_scene(
             scene,
             &mut videos,

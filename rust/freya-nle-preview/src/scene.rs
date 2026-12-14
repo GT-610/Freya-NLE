@@ -346,19 +346,6 @@ impl PreviewPlanner {
             };
             let crop = layer_crop(&layer);
             let backface_visible = effect_bool_or(&layer, "transform", "backfaceVisible", true);
-            if !self.known_objects.is_empty()
-                && !self.known_objects.contains(&layer.clip_type)
-                && !matches!(
-                    layer.clip_type.as_str(),
-                    "audio" | "camera" | "camera_control" | "GroupControl" | "frame_buffer"
-                )
-                && self.warned_objects.insert(layer.clip_type.clone())
-            {
-                warnings.push(format!(
-                    "object {} is not in the catalog and will not draw",
-                    layer.clip_type
-                ));
-            }
             let mut unrouted = Vec::new();
             let effects = layer_visual_effects(
                 &layer.effects,
@@ -500,6 +487,19 @@ impl PreviewPlanner {
                     .clamp(0.0, 1.0);
                 (PreviewContent::NativeCanvas { width, height }, opacity)
             } else {
+                if !self.known_objects.is_empty()
+                    && !self.known_objects.contains(&layer.clip_type)
+                    && !matches!(
+                        layer.clip_type.as_str(),
+                        "audio" | "camera" | "camera_control" | "GroupControl" | "frame_buffer"
+                    )
+                    && self.warned_objects.insert(layer.clip_type.clone())
+                {
+                    warnings.push(format!(
+                        "object {} is not in the catalog and will not draw",
+                        layer.clip_type
+                    ));
+                }
                 if layer.clip_type == "scene" {
                     self.warn_once(
                         warnings,
@@ -1878,7 +1878,9 @@ mod tests {
             }]
         }));
         let mut planner = PreviewPlanner::new(&document, None);
+        planner.set_known_objects(["rect".to_owned(), "text".to_owned()]);
         let planned = planner.build(&document, 1, 5).expect("scene plans");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
         let layer = &planned.scene.layers[0];
         // The placement is the object's own transform; the script content carries the
         // body and the frame's parameter values.
