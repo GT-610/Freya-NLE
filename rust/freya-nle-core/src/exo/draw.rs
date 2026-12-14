@@ -469,7 +469,7 @@ pub fn evaluate_script_draw(
         .with_memory_cap(MEMORY_CAP)
         .build();
     vm.set_jit_enabled(false);
-    vm.set_loader_input_budget(MAX_LUA_BYTES);
+    vm.set_loader_input_budget(2 * MAX_LUA_BYTES);
     let output = run_frame(&mut vm, body, context, search);
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
@@ -524,13 +524,28 @@ fn run_frame(
     vm.set_global("rand", global_rand)
         .map_err(|error| runtime_error(vm, &error))?;
 
-    // ExEdit sets the dialog values as globals before the script runs; a script that
-    // reads one directly (`spacex`) sees it without any declaration of its own.
-    if let Some(dialog) = context.dialog {
-        set_dialog_globals(vm, dialog).map_err(|error| runtime_error(vm, &error))?;
-    }
+    // The dialog block is Lua that ExEdit prepends to the script body — that is how
+    // its `local` declarations reach the body (`--dialog:…,local P_VIEW=1;…` is how
+    // checkbox defaults are written), and it reproduces every literal form, table
+    // literals included. A block that is not valid Lua degrades to the typed parse
+    // rather than failing the script.
+    let source = match context.dialog.filter(|dialog| !dialog.is_empty()) {
+        Some(dialog) => {
+            charge_source(vm, dialog.len()).map_err(|error| runtime_error(vm, &error))?;
+            if vm
+                .load(dialog.as_bytes(), b"ExEdit dialog values")
+                .is_ok()
+            {
+                Some(format!("{dialog}\n{body}"))
+            } else {
+                set_dialog_globals(vm, dialog).map_err(|error| runtime_error(vm, &error))?;
+                None
+            }
+        }
+        None => None,
+    };
     charge_source(vm, body.len()).map_err(|error| runtime_error(vm, &error))?;
-    vm.eval_chunk(body, "ExEdit custom object")
+    vm.eval_chunk(source.as_deref().unwrap_or(body), "ExEdit custom object")
         .map_err(|error| runtime_error(vm, &error))?;
     Ok(collect_output(vm, state, obj))
 }
@@ -1671,7 +1686,6 @@ fn effect_value(value: Value) -> ScriptEffectValue {
     }
 }
 
-
 /// Parses the dialog block (`name=value;name=value`) and sets each name as a global.
 ///
 /// Values keep the type they carry: `true`/`false` as booleans, decimal and `0x…`
@@ -2045,7 +2059,7 @@ mod tests {
     #[test]
     fn dialog_values_arrive_as_globals_with_their_types() {
         let context = ScriptDrawContext {
-            dialog: Some("spacex=8;color=0xffffff;name=\"四边形\";flag=true;raw=word"),
+            dialog: Some("spacex=8;color=0xffffff;name=\"四边形\";flag=true;bare=unset"),
             ..context()
         };
         evaluate_script_draw(
@@ -2054,7 +2068,9 @@ mod tests {
             assert(color == 0xffffff)
             assert(name == "四边形")
             assert(flag == true)
-            assert(raw == "word")
+            -- The block is Lua: a bare identifier assigns that global — nil here —
+            -- exactly as ExEdit evaluates it.
+            assert(bare == nil)
             assert(pos == nil)
             obj.load("figure", "円", 0xffffff, 10)
             obj.ox = spacex
@@ -2305,6 +2321,68 @@ mod tests {
                 "{body} -> {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn dialog_table_literals_arrive_as_lua_tables() {
+        let context = ScriptDrawContext {
+            dialog: Some(
+                "pos={-100,-100,0, 100,-100,0, 100,100,0, -100,100,0}; size=25",
+            ),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(pos[1] == -100)
+            assert(pos[10] == -100)
+            assert(#pos == 12)
+            assert(size == 25)
+            obj.load("figure", "円", 0xffffff, size)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dialog_locals_reach_the_script_body() {
+        // ExEdit writes checkbox defaults as `local` declarations in the dialog
+        // block (e.g. --dialog:辅助/chk,local P_VIEW=1); the body reads them, so
+        // the block has to run as part of the body, not beside it.
+        let context = ScriptDrawContext {
+            dialog: Some("local P_VIEW=1; local scale={2,4,8}"),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(P_VIEW == 1)
+            assert(scale[2] == 4)
+            obj.load("figure", "円", 0xffffff, scale[P_VIEW])
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_dialog_block_that_is_not_valid_lua_still_sets_its_parseable_values() {
+        let context = ScriptDrawContext {
+            dialog: Some("count=4; broken=?"),
+            ..context()
+        };
+        // `?` fails to compile, so the block falls back to the typed parse and the
+        // plain number still arrives.
+        evaluate_script_draw(
+            r#"
+            assert(count == 4)
+            obj.load("figure", "円", 0xffffff, count)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
     }
 
     #[test]
