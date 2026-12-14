@@ -246,19 +246,15 @@ pub struct ScriptRenderPlan {
 }
 
 impl ScriptRenderPlan {
-    /// Runs the script with the object's pixels supplied, the pixel APIs' retry pass.
-    ///
-    /// `None` means the pixels could not be rasterized (no resource, or one the
-    /// rasterizer cannot draw), and the caller keeps the first pass's error.
+    /// Retry with an owned raster and preserve the actual Lua error, if any.
     pub fn evaluate_with_pixels(
         &self,
         budget: &crate::exo::ScriptDrawBudget,
-        pixels: &crate::exo::ScriptPixels,
-    ) -> Option<crate::exo::ScriptDrawOutput> {
-        // Same context, with the object's pixels in place of the first pass's none.
+        pixels: crate::exo::ScriptPixels,
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
         let mut context = self.context();
-        context.pixels = Some(pixels.clone());
-        crate::exo::evaluate_script_draw(&self.body, &context, budget).ok()
+        context.pixels = Some(pixels);
+        crate::exo::evaluate_script_draw(&self.body, &context, budget)
     }
 
     /// Runs the script for this frame in the shared sandbox.
@@ -2111,11 +2107,6 @@ fn counter_text(
     )
 }
 
-
-/// A script effect's track and check values at this frame: the flat, typed
-/// parameters first — these are what the settings editor writes and what a keyframed
-/// script parameter evaluates through — then any raw `exoTracks`/`exoChecks` entry the
-/// flat form has not replaced.
 /// Samples the transform effect's animated fields into (time, value) curves for
 /// `obj.getvalue`'s time form. Points keep their own keyframe frames; a field without
 /// a track is absent from the map and reads its constant.
@@ -2163,6 +2154,10 @@ fn script_base_curve(effects: &[CachedEffect]) -> BTreeMap<String, Vec<(f64, f64
 
 type ScriptTrackValues = (Vec<(String, f64)>, Vec<(String, bool)>);
 
+/// A script effect's track and check values at this frame: the flat, typed
+/// parameters first — these are what the settings editor writes and what a keyframed
+/// script parameter evaluates through — then any raw `exoTracks`/`exoChecks` entry the
+/// flat form has not replaced.
 fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
     let mut tracks = Vec::new();
     let mut checks = Vec::new();
@@ -2170,9 +2165,13 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
         if name == "exoTracks" || name == "exoChecks" {
             continue;
         }
-        if let Some(number) = value.as_f64() && name.starts_with("track") {
+        if let Some(number) = value.as_f64()
+            && name.starts_with("track")
+        {
             tracks.push((name.clone(), number));
-        } else if let Some(flag) = value.as_bool() && name.starts_with("check") {
+        } else if let Some(flag) = value.as_bool()
+            && name.starts_with("check")
+        {
             checks.push((name.clone(), flag));
         }
     }
@@ -2200,15 +2199,13 @@ fn script_track_values(value: Option<&Value>) -> Vec<(String, f64)> {
     };
     map.iter()
         .filter_map(|(name, value)| {
-            let number = value
-                .as_f64()
-                .or_else(|| {
-                    value.as_str().and_then(|text| {
-                        // The raw form holds `15` or the animated
-                        // `start,end,motion,param`; both carry their leading number.
-                        crate::exo::TrackValue::parse(text).map(|track| track.start)
-                    })
-                });
+            let number = value.as_f64().or_else(|| {
+                value.as_str().and_then(|text| {
+                    // The raw form holds `15` or the animated
+                    // `start,end,motion,param`; both carry their leading number.
+                    crate::exo::TrackValue::parse(text).map(|track| track.start)
+                })
+            });
             number.map(|number| (name.clone(), number))
         })
         .collect()
@@ -2251,8 +2248,8 @@ struct AnimationScriptInputs {
 /// units ExEdit's `obj` fields document.
 ///
 /// The obj table an animation script sees starts at ExEdit's animation state — offsets
-/// zero, zoom and alpha at one — and `obj.getvalue` reads the transform as accumulated
-/// so far, which is what a chained script in ExEdit sees too. An evaluation that fails
+/// zero, zoom and alpha at one — and `obj.getvalue` reads the standard drawing
+/// before the chain. Only mutations accumulate. An evaluation that fails
 /// or emits draws leaves the transform untouched: the effect falls back to not
 /// applying, exactly what a placeholder did.
 fn animation_script_transform(
@@ -2283,7 +2280,10 @@ fn animation_script_transform(
         aspect: f64::from(transform.aspect),
         alpha: f64::from(transform.opacity),
     };
-    for effect in effects.iter().filter(|effect| effect.id == "aviutl_anm_script") {
+    for effect in effects
+        .iter()
+        .filter(|effect| effect.id == "aviutl_anm_script")
+    {
         let value = |name| effect.params.get(name);
         let Some(body) = value("scriptBody").and_then(Value::as_str) else {
             continue;
@@ -2296,10 +2296,16 @@ fn animation_script_transform(
         let context = crate::exo::ScriptDrawContext {
             base: Some(&base),
             camera: inputs.camera,
-            script_name: value("exoScript").and_then(Value::as_str).unwrap_or_default()
+            script_name: value("exoScript")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
                 .to_owned(),
-            module_dir: value("scriptModuleDir").and_then(Value::as_str).map(std::path::Path::new),
-            module_root: value("scriptModuleRoot").and_then(Value::as_str).map(std::path::Path::new),
+            module_dir: value("scriptModuleDir")
+                .and_then(Value::as_str)
+                .map(std::path::Path::new),
+            module_root: value("scriptModuleRoot")
+                .and_then(Value::as_str)
+                .map(std::path::Path::new),
             module_encoding: value("scriptModuleCodePage")
                 .and_then(Value::as_i64)
                 .and_then(crate::exo::TextEncoding::from_legacy_code_page),
@@ -2331,11 +2337,10 @@ fn animation_script_transform(
         transform.rotation_x += mutation.rx as f32;
         transform.rotation_y += mutation.ry as f32;
         transform.rotation_z += mutation.rz as f32;
-        transform.scale_percent = (transform.scale_percent
-            * mutation.zoom.max(0.0) as f32)
-            .clamp(0.0, 1.0e6);
-        transform.opacity = (transform.opacity * mutation.alpha.clamp(0.0, 1.0) as f32)
-            .clamp(0.0, 1.0);
+        transform.scale_percent =
+            (transform.scale_percent * mutation.zoom.max(0.0) as f32).clamp(0.0, 1.0e6);
+        transform.opacity =
+            (transform.opacity * mutation.alpha.clamp(0.0, 1.0) as f32).clamp(0.0, 1.0);
     }
 }
 
@@ -4167,6 +4172,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_nested_script_checks_match_imported_flags() {
+        let values = serde_json::json!({"check0":"100", "check1":"0", "check2":"bad", "check3":-1});
+        assert_eq!(
+            super::script_check_values(Some(&values)),
+            [
+                ("check0".to_owned(), true),
+                ("check1".to_owned(), false),
+                ("check3".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
     fn script_clips_carry_their_body_params_and_frame_timing() {
         let input = serde_json::to_vec(&json!({
             "fps": 30.0,
@@ -4212,7 +4230,10 @@ mod tests {
         assert_eq!(script.module_code_page, Some(932));
         assert_eq!((script.frame, script.totalframe), (10, 60));
         // obj.layer is the 1-based UI layer (the document layer is 0-based here).
-        assert_eq!((script.screen, script.layer, script.object_id), ((640, 360), 4, 7));
+        assert_eq!(
+            (script.screen, script.layer, script.object_id),
+            ((640, 360), 4, 7)
+        );
         // The plan is evaluatable end to end: the body loads a figure, which the
         // end-of-script draw picks up.
         let output = script
