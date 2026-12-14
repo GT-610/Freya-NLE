@@ -240,38 +240,58 @@ pub struct ScriptRenderPlan {
     pub base: Option<crate::exo::ScriptBaseValues>,
     /// The scene camera covering this layer, for `obj.getoption("camera_param")`.
     pub camera: Option<crate::exo::ScriptCamera>,
+    /// The object image's pixels for the pixel APIs' retry pass, set by the rasterizer
+    /// when the first pass asked for them.
+    pub pixels: Option<crate::exo::ScriptPixels>,
 }
 
 impl ScriptRenderPlan {
+    /// Runs the script with the object's pixels supplied, the pixel APIs' retry pass.
+    ///
+    /// `None` means the pixels could not be rasterized (no resource, or one the
+    /// rasterizer cannot draw), and the caller keeps the first pass's error.
+    pub fn evaluate_with_pixels(
+        &self,
+        budget: &crate::exo::ScriptDrawBudget,
+        pixels: &crate::exo::ScriptPixels,
+    ) -> Option<crate::exo::ScriptDrawOutput> {
+        // Same context, with the object's pixels in place of the first pass's none.
+        let mut context = self.context();
+        context.pixels = Some(pixels.clone());
+        crate::exo::evaluate_script_draw(&self.body, &context, budget).ok()
+    }
+
     /// Runs the script for this frame in the shared sandbox.
     pub fn evaluate(
         &self,
         budget: &crate::exo::ScriptDrawBudget,
     ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
-        crate::exo::evaluate_script_draw(
-            &self.body,
-            &crate::exo::ScriptDrawContext {
-                base: self.base.as_ref(),
-                camera: self.camera,
-                script_name: self.script_name.clone(),
-                module_dir: self.module_dir.as_deref().map(std::path::Path::new),
-                module_root: self.module_root.as_deref().map(std::path::Path::new),
-                module_encoding: self
-                    .module_code_page
-                    .and_then(crate::exo::TextEncoding::from_legacy_code_page),
-                tracks: &self.tracks,
-                checks: &self.checks,
-                param: self.param.as_deref(),
-                dialog: self.dialog.as_deref(),
-                frame: self.frame,
-                totalframe: self.totalframe,
-                fps: self.fps,
-                screen: self.screen,
-                layer: self.layer,
-                object_id: self.object_id,
-            },
-            budget,
-        )
+        crate::exo::evaluate_script_draw(&self.body, &self.context(), budget)
+    }
+
+    /// The evaluation context for this frame; `evaluate` and the pixel retry share it.
+    fn context(&self) -> crate::exo::ScriptDrawContext<'_> {
+        crate::exo::ScriptDrawContext {
+            base: self.base.as_ref(),
+            camera: self.camera,
+            script_name: self.script_name.clone(),
+            pixels: self.pixels.clone(),
+            module_dir: self.module_dir.as_deref().map(std::path::Path::new),
+            module_root: self.module_root.as_deref().map(std::path::Path::new),
+            module_encoding: self
+                .module_code_page
+                .and_then(crate::exo::TextEncoding::from_legacy_code_page),
+            tracks: &self.tracks,
+            checks: &self.checks,
+            param: self.param.as_deref(),
+            dialog: self.dialog.as_deref(),
+            frame: self.frame,
+            totalframe: self.totalframe,
+            fps: self.fps,
+            screen: self.screen,
+            layer: self.layer,
+            object_id: self.object_id,
+        }
     }
 }
 
@@ -2275,6 +2295,7 @@ fn animation_script_transform(
             checks: &checks,
             param: value("exoScriptParameter").and_then(Value::as_str),
             dialog,
+            pixels: None,
             frame: inputs.frame,
             totalframe: inputs.duration_frames.max(1),
             fps: inputs.fps,
@@ -2391,6 +2412,7 @@ fn script_render_plan(
             alpha: f64::from(inputs.transform.opacity),
         }),
         camera: inputs.camera,
+        pixels: None,
     })
 }
 

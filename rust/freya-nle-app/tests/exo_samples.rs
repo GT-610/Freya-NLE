@@ -383,6 +383,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             let context = freya_nle_core::exo::ScriptDrawContext {
                 base: None,
                 camera: None,
+                pixels: None,
                 script_name: String::new(),
                 module_dir: directory.as_deref(),
                 module_root: catalog.module_root(),

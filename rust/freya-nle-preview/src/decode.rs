@@ -835,9 +835,20 @@ fn decode_source(
         PreviewContent::Script { plan } => {
             // Each script layer gets its own allowance: a runaway script fails alone
             // instead of silencing every other script object in the scene.
-            let output = plan.as_ref()
+            let output = plan
+                .as_ref()
                 .evaluate(&ScriptDrawBudget::default())
-                .map_err(|error| error.to_string())?;
+                .or_else(|error| {
+                    // A pixel-reading script gets one retry: the request names the
+                    // resource the script had loaded, the rasterizer turns it into
+                    // pixels, and the evaluation serves them. A retry that still
+                    // needs pixels keeps the first error, like any unsupported API.
+                    let pixels = freya_nle_render::pixels_for_plan(&error, text, 0.0)
+                        .ok_or_else(|| error.to_string())?;
+                    plan.evaluate_with_pixels(&ScriptDrawBudget::default(), &pixels)
+                        .ok_or_else(|| error.to_string())
+                })
+                .map_err(|error: String| error)?;
             let screen = (
                 plan.screen.0.clamp(1, 8192) as u32,
                 plan.screen.1.clamp(1, 8192) as u32,
@@ -927,6 +938,7 @@ mod tests {
                             ..freya_nle_core::api::ScriptBaseValues::default()
                         }),
                         camera: None,
+                        pixels: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -982,6 +994,7 @@ mod tests {
                         dialog: None,
                         base: None,
                         camera: None,
+                        pixels: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,
@@ -1026,6 +1039,7 @@ mod tests {
                         dialog: None,
                         base: None,
                         camera: None,
+                        pixels: None,
                         module_dir: None,
                         module_root: None,
                         module_code_page: None,

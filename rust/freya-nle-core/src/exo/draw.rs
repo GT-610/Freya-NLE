@@ -55,8 +55,8 @@ const MAX_OPTIONS: i64 = 64;
 /// this leaves room for loops that place hundreds of draws while still bounding a stuck
 /// script to a bounded slice of the caller's frame budget.
 const DEFAULT_INSTRUCTION_BUDGET: i64 = 2_000_000;
-/// Prefix marking an API this runtime does not carry, so a Lua error can be reported as
-/// [`ScriptDrawError::Unsupported`] rather than a script defect.
+/// Marker asking the caller to rasterize the object image and retry with pixel data.
+const PIXEL_REQUEST_MARKER: &str = "needs-pixels";
 const UNSUPPORTED_MARKER: &str = "unsupported:";
 
 /// Instruction budget shared by every script evaluated in one batch, so a scene of
@@ -100,6 +100,12 @@ pub enum ScriptDrawError {
     InvalidInput,
     /// The script called an API this runtime does not carry; the message names it.
     Unsupported(String),
+    /// The script wants to read or write the current image's pixels. The resource the
+    /// script had loaded rides along, so the caller can rasterize exactly that and
+    /// retry with [`ScriptDrawContext::pixels`].
+    NeedsPixels {
+        resource: Option<ScriptResource>,
+    },
     /// The script raised a Lua error; the message is the error text.
     Runtime(String),
 }
@@ -110,6 +116,9 @@ impl std::fmt::Display for ScriptDrawError {
             Self::Budget => formatter.write_str("script evaluation exceeded its work budget"),
             Self::InvalidInput => formatter.write_str("invalid or oversized script input"),
             Self::Unsupported(api) => write!(formatter, "{api} is not supported yet"),
+            Self::NeedsPixels { .. } => {
+                formatter.write_str("the script needs the object's pixel data")
+            }
             Self::Runtime(message) => formatter.write_str(message),
         }
     }
@@ -190,6 +199,15 @@ impl ScriptBaseValues {
     }
 }
 
+/// The current image's pixels, as the pixel APIs read them: straight RGBA, one row
+/// per stride, with the size `getpixel()` reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPixels {
+    pub width: i64,
+    pub height: i64,
+    pub rgba: Vec<u8>,
+}
+
 /// The scene camera at this frame, as `obj.getoption("camera_param")` reports it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScriptCamera {
@@ -227,6 +245,9 @@ pub struct ScriptDrawContext<'a> {
     /// entry's defaults already folded in by the importer. ExEdit sets each name as a
     /// global before the script runs, so the runtime does the same.
     pub dialog: Option<&'a str>,
+    /// The current image's pixels on the retry pass: straight RGBA at the resource's
+    /// size. None on the first pass, which is what makes the pixel APIs ask for it.
+    pub pixels: Option<ScriptPixels>,
     /// Object-relative frame of the frame being rendered.
     pub frame: i32,
     /// Total frames the object covers.
@@ -497,6 +518,9 @@ pub struct ScriptDrawOutput {
     /// Buffer transfers in emission order: `after_draw` counts the draws that came
     /// before the transfer, so the rasterizer applies it between the right draws.
     pub buffer_ops: Vec<ScriptBufferOp>,
+    /// Bytes `putpixeldata` wrote, as (index, value): the object image, as the script
+    /// left it.
+    pub pixel_writes: Vec<(i64, i64)>,
     /// Final `obj` transform state, for callers that apply a script's mutations.
     pub transform: ScriptTransform,
 }
@@ -547,7 +571,30 @@ pub fn evaluate_script_draw(
         // the edge cannot be trusted to do so on the next frame.
         return Err(ScriptDrawError::Budget);
     }
-    output
+    // A pixel request carries the resource the script had loaded, so the retry
+    // rasterizes the same image rather than guessing. The state table is still
+    // reachable: it went out of scope only as a borrow, and the VM's globals hold
+    // the request marker's source.
+    output.map_err(|error| match error {
+        ScriptDrawError::NeedsPixels { resource: _ } => ScriptDrawError::NeedsPixels {
+            resource: requested_resource(&mut vm),
+        },
+        other => other,
+    })
+}
+
+/// The resource a pixel request was made against, read back from the state the VM
+/// kept alive for exactly this lookup.
+fn requested_resource(vm: &mut Vm) -> Option<ScriptResource> {
+    let state = vm.globals().get(Value::Str(vm.intern_str("__script_state__")));
+    let Value::Table(state) = state else {
+        return None;
+    };
+    let resource = state.get(Value::Str(vm.intern_str("resource")));
+    let Value::Table(resource) = resource else {
+        return None;
+    };
+    read_resource(vm, resource)
 }
 
 fn run_frame(
@@ -573,6 +620,10 @@ fn run_frame(
         .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm);
+    // The state rides as a global too, so a NeedsPixels request can name the
+    // resource after the evaluation unwinds.
+    vm.set_global("__script_state__", Value::Table(state))
+        .map_err(|error| runtime_error(vm, &error))?;
     for (name, directory) in [("module_dir", context.module_dir), ("module_root", context.module_root)] {
         if let Some(directory) = directory
             && let Some(text) = directory.to_str()
@@ -595,7 +646,7 @@ fn run_frame(
         vm.native_with(rand, Box::new([Value::Table(state), Value::Int(context.object_id)]));
     vm.set_global("rand", global_rand)
         .map_err(|error| runtime_error(vm, &error))?;
-    for name in ["load", "draw", "setoption", "effect", "copybuffer", "drawpoly", "mes", "setfont", "getoption", "getvalue", "setanchor"] {
+    for name in ["load", "draw", "setoption", "effect", "copybuffer", "drawpoly", "setfont", "getoption", "getvalue", "setanchor"] {
         let api = obj.get(Value::Str(vm.intern_str(name)));
         vm.set_global(name, api).map_err(|error| runtime_error(vm, &error))?;
     }
@@ -648,6 +699,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
     let effects = Value::Table(vm.new_table().build());
     let options = Value::Table(vm.new_table().build());
     let buffer_ops = Value::Table(vm.new_table().build());
+    let pixel_writes = Value::Table(vm.new_table().build());
     vm.new_table()
         .with("resource", Value::Nil)
         .with("font", Value::Table(font))
@@ -657,6 +709,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
         .with("effects", effects)
         .with("options", options)
         .with("buffer_ops", buffer_ops)
+        .with("pixel_writes", pixel_writes)
         .build()
 }
 
@@ -694,9 +747,8 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     // evaluation when called, so a script that needs it falls back instead of
     // silently drawing with invented values.
     let stubs = [
-        "getpixel",
-        "putpixel", "getpixeldata", "putpixeldata", "copypixel", "pixeloption", "getaudio",
-        "getinfo", "mes", "getfont", "multiobject", "setregion", "setcolor",
+        "putpixel", "copypixel", "mes", "getaudio",
+        "getinfo", "getfont", "multiobject", "setregion", "setcolor",
     ]
     .map(|name| {
         let stub_name = Value::Str(vm.intern_str(name));
@@ -741,6 +793,15 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let curve_table = build_curve_table(vm, context.base);
     let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
     let getoption = vm.native_with(getoption, Box::new([state_arg, Value::Table(camera)]));
+    let pixel_arg = match context.pixels {
+        Some(ref pixels) => Value::Table(build_pixel_table(vm, pixels)),
+        None => Value::Nil,
+    };
+    let pixel_natives: [(&'static str, Value); 4] =
+        ["getpixel", "getpixeldata", "putpixeldata", "pixeloption"].map(|name| {
+            let name_value = Value::Str(vm.intern_str(name));
+            (name, vm.native_with(pixel_api, Box::new([state_arg, name_value, pixel_arg])))
+        });
 
     let mut builder = vm
         .new_table()
@@ -791,6 +852,9 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     }
     for (name, stub) in stubs {
         builder = builder.with(name, stub);
+    }
+    for (name, native) in pixel_natives {
+        builder = builder.with(name, native);
     }
     builder.build()
 }
@@ -898,6 +962,19 @@ fn collect_output(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> ScriptDrawOu
                     resource,
                 },
             });
+        }
+    }
+    if let Value::Table(writes) = field(vm, state, "pixel_writes") {
+        let count = writes.len().min(MAX_EFFECTS * 4) / 2;
+        for index in 0..count {
+            let slot = index * 2 + 1;
+            let (offset, value) = (writes.get_int(slot), writes.get_int(slot + 1));
+            // The script wrote Lua numbers, which arrive as floats as often as
+            // integers; both carry a byte.
+            let (Some(offset), Some(value)) = (numeric_byte(offset), numeric_byte(value)) else {
+                continue;
+            };
+            output.pixel_writes.push((offset, value));
         }
     }
     if let Value::Table(options) = field(vm, state, "options") {
@@ -1285,6 +1362,204 @@ fn buffer_resource(vm: &mut Vm, name: &str) -> Result<Value, LuaError> {
     Ok(Value::Table(resource))
 }
 
+/// The pixel API family: `obj.getpixel`, `getpixeldata`, `putpixeldata`, and
+/// `pixeloption`.
+///
+/// Classic ExEdit reads the **current image** — the resource the script loaded or
+/// drew into its buffer — which is CPU-rasterizable. Without pixel data the call
+/// fails with [`ScriptDrawError::NeedsPixels`]: the caller rasterizes the resource,
+/// supplies `ScriptDrawContext::pixels`, and retries.
+fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let name = match vm.nat_upval(function, 1) {
+        Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    if let Value::Table(pixels) = vm.nat_upval(function, 2) {
+        return serve_pixel_api(vm, function, arguments, &name, pixels);
+    }
+    // The state's "resource" rides along: run_frame turns the marker into a
+    // NeedsPixels error carrying it, so the retry rasterizes the same image.
+    Err(LuaError(Value::Str(vm.intern_str(PIXEL_REQUEST_MARKER))))
+}
+
+/// Builds the Lua-side pixel table: width, height, a flat RGBA array, and the
+/// `writes` list putpixeldata fills.
+fn build_pixel_table(vm: &mut Vm, pixels: &ScriptPixels) -> Gc<Table> {
+    // Build the byte array before the outer table borrows the VM.
+    let mut data = vm.new_table();
+    for (index, byte) in pixels.rgba.iter().enumerate() {
+        let key = i64::try_from(index).expect("image bytes are bounded") + 1;
+        data = data.with(key, Value::Int(i64::from(*byte)));
+    }
+    let data = data.build();
+    vm.new_table()
+        .with("width", Value::Int(pixels.width))
+        .with("height", Value::Int(pixels.height))
+        .with("data", Value::Table(data))
+        .build()
+}
+
+/// Value equality for the byte comparison putpixeldata needs: integers and floats
+/// compare numerically, anything else by kind.
+fn values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Int(left), Value::Int(right)) => left == right,
+        (Value::Int(left), Value::Float(right)) | (Value::Float(right), Value::Int(left)) => {
+            *left as f64 == *right
+        }
+        (Value::Float(left), Value::Float(right)) => left == right,
+        (Value::Nil, Value::Nil) => true,
+        (Value::Bool(left), Value::Bool(right)) => left == right,
+        (Value::Str(left), Value::Str(right)) => left.as_bytes() == right.as_bytes(),
+        _ => false,
+    }
+}
+
+/// Serves a pixel API call against the supplied pixels.
+///
+/// `getpixel()` reports the image size; `getpixel(x, y[, type])` one pixel as
+/// colour and alpha, or four 8-bit channels; `getpixeldata()` the width, height,
+/// and a table of RGBA bytes; `putpixeldata(data)` writes the bytes back (the
+/// rasterizer keeps the written pixels as the object image); `pixeloption` is
+/// accepted and recorded. Coordinates are in image pixels, out-of-range reads are
+/// transparent, and an out-of-range write is dropped.
+#[allow(clippy::too_many_lines)]
+fn serve_pixel_api(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    name: &str,
+    pixels: Gc<Table>,
+) -> Result<u32, LuaError> {
+    let dimension = |vm: &mut Vm, field: &str| -> i64 {
+        match pixels.get(Value::Str(vm.intern_str(field))) {
+            Value::Int(value) => value,
+            _ => 0,
+        }
+    };
+    let data_table = match pixels.get(Value::Str(vm.intern_str("data"))) {
+        Value::Table(data) => data,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    match name {
+        "getpixel" => {
+            if arguments == 0 {
+                let (width, height) = (dimension(vm, "width"), dimension(vm, "height"));
+                return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
+            }
+            let x = number_arg(vm, function, arguments, 0).unwrap_or(0.0) as i64;
+            let y = number_arg(vm, function, arguments, 1).unwrap_or(0.0) as i64;
+            let kind = string_arg(vm, function, arguments, 2).unwrap_or_else(|| "col".to_owned());
+            let (width, height) = (dimension(vm, "width"), dimension(vm, "height"));
+            let (r, g, b, a) = if x < 0 || y < 0 || x >= width || y >= height {
+                (0, 0, 0, 0)
+            } else {
+                let offset = (y * width + x) * 4;
+                let channel = |offset: i64| match data_table.get_int(offset + 1) {
+                    Value::Int(value) => value.clamp(0, 255) as u8,
+                    _ => 0,
+                };
+                (
+                    channel(offset),
+                    channel(offset + 1),
+                    channel(offset + 2),
+                    channel(offset + 3),
+                )
+            };
+            match kind.as_bytes() {
+                b"col" => Ok(vm.nat_return(
+                    function,
+                    &[
+                        Value::Int(i64::from(r) << 16 | i64::from(g) << 8 | i64::from(b)),
+                        Value::Float(f64::from(a) / 255.0),
+                    ],
+                )),
+                b"rgb" => Ok(vm.nat_return(
+                    function,
+                    &[
+                        Value::Int(i64::from(r)),
+                        Value::Int(i64::from(g)),
+                        Value::Int(i64::from(b)),
+                        Value::Int(i64::from(a)),
+                    ],
+                )),
+                _ => Err(unsupported_error(vm, &format!("obj.getpixel(x, y, \"{kind}\")"))),
+            }
+        }
+        "getpixeldata" => {
+            // A copy, not the store: the script mutates its copy (the DLL
+            // ecosystems write into it) and putpixeldata diffs it back.
+            let values: Vec<(i64, Value)> = (0..data_table.len().max(0))
+                .map(|index| (index + 1, data_table.get_int(index + 1)))
+                .collect();
+            let (width, height) = (dimension(vm, "width"), dimension(vm, "height"));
+            let mut copy = vm.new_table();
+            for (index, value) in values {
+                copy = copy.with(index, value);
+            }
+            let built = copy.build();
+            Ok(vm.nat_return(
+                function,
+                &[
+                    Value::Table(built),
+                    Value::Int(width),
+                    Value::Int(height),
+                ],
+            ))
+        }
+        "putpixeldata" => {
+            // The written bytes land in the pixel table's `writes` list; the
+            // rasterizer turns them into the object image.
+            let data_argument = vm.nat_arg(function, arguments, 0);
+            let Value::Table(data) = data_argument else {
+                return Err(host_error(vm, "obj.putpixeldata expects the pixel table"));
+            };
+            let state = host_state(vm, function)?;
+            let writes = match field(vm, state, "pixel_writes") {
+                Value::Table(writes) => writes,
+                _ => return Err(host_error(vm, "script host state lost")),
+            };
+            // Only the bytes the script actually changed: getpixeldata handed the
+            // script the object's own data table, so an unchanged byte is the same
+            // value under the same key on both sides.
+            let byte_count = data.len().min(data_table.len().max(0));
+            let base_slot = writes.len();
+            let mut changes: Vec<(i64, Value)> = Vec::new();
+            for index in 0..byte_count {
+                let key = Value::Int(index + 1);
+                let written = data.get(key);
+                let original = data_table.get(key);
+                if !values_equal(&written, &original) {
+                    changes.push((index, written));
+                }
+            }
+            for (pair, (index, value)) in changes.into_iter().enumerate() {
+                let slot = base_slot + i64::try_from(pair).expect("bounded") * 2 + 1;
+                table_set(vm, writes, Value::Int(slot), Value::Int(index))?;
+                table_set(vm, writes, Value::Int(slot + 1), value)?;
+            }
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        "pixeloption" => {
+            // Accepted and recorded; drawing does not act on the pixel options yet.
+            let state = host_state(vm, function)?;
+            let options = match field(vm, state, "options") {
+                Value::Table(options) => options,
+                _ => return Err(host_error(vm, "script host state lost")),
+            };
+            if arguments > 0 && options.len() < MAX_OPTIONS * 2 {
+                let index = options.len() + 1;
+                let label = Value::Str(vm.intern_str("pixeloption"));
+                let value = vm.nat_arg(function, arguments, 0);
+                table_set(vm, options, Value::Int(index), label)?;
+                table_set(vm, options, Value::Int(index + 1), value)?;
+            }
+            Ok(vm.nat_return(function, &[]))
+        }
+        other => Err(unsupported_error(vm, &format!("obj.{other}"))),
+    }
+}
+
 /// `obj.getoption(name)`: reads the object's runtime options.
 ///
 /// `camera_param` reports the scene camera covering this layer as a table — the
@@ -1511,6 +1786,11 @@ fn read_base_value(vm: &mut Vm, function: u32, name: &str) -> Result<u32, LuaErr
         return Ok(vm.nat_return(function, &[Value::Nil]));
     }
     Ok(vm.nat_return(function, &[value]))
+}
+
+/// A byte written by a script: an integer or a float, clamped to 0..=255.
+fn numeric_byte(value: Value) -> Option<i64> {
+    number_of(value).map(|value| value.round().clamp(0.0, 255.0) as i64)
 }
 
 /// A numeric Lua value, accepting integers and finite floats.
@@ -2009,6 +2289,11 @@ fn set_dialog_globals(vm: &mut Vm, dialog: &str) -> Result<(), LuaError> {
 
 fn runtime_error(vm: &mut Vm, error: &LuaError) -> ScriptDrawError {
     let message = vm.error_text(error);
+    if message == PIXEL_REQUEST_MARKER {
+        // The resource is read back from the state in evaluate_script_draw, once the
+        // VM borrow allows; here the request is only identified.
+        return ScriptDrawError::NeedsPixels { resource: None };
+    }
     if let Some(api) = message.strip_prefix(UNSUPPORTED_MARKER) {
         return ScriptDrawError::Unsupported(api.to_owned());
     }
@@ -2039,6 +2324,7 @@ mod tests {
             module_encoding: None,
             base: None,
             camera: None,
+            pixels: None,
             script_name: "test@sample".to_owned(),
             tracks: &[],
             checks: &[],
@@ -2757,6 +3043,69 @@ mod tests {
     }
 
     #[test]
+    fn pixel_apis_ask_for_pixels_then_serve_them_on_the_retry() {
+        // First pass without pixels: the marker error the rasterizer turns into a
+        // retry with the object image rasterized.
+        let error = evaluate("obj.getpixel()").unwrap_err();
+        assert!(matches!(error, ScriptDrawError::NeedsPixels { .. }));
+
+        // Retry with a 2x2 image: a red pixel at (1,0), transparent elsewhere.
+        let pixels = super::ScriptPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 0, 255, 0, 0, 255,
+                0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        };
+        let context = ScriptDrawContext {
+            pixels: Some(pixels),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            local w, h = obj.getpixel()
+            assert(w == 2 and h == 2)
+            local col, a = obj.getpixel(1, 0)
+            assert(col == 0xff0000 and a == 1.0)
+            local r, g, b, al = obj.getpixel(1, 0, "rgb")
+            assert(r == 255 and g == 0 and b == 0 and al == 255)
+            -- Out of range reads transparent.
+            local c2, a2 = obj.getpixel(9, 9)
+            assert(c2 == 0 and a2 == 0)
+            local data, dw, dh = obj.getpixeldata()
+            assert(dw == 2 and dh == 2)
+            assert(data[5] == 255 and data[8] == 255)
+            obj.load("figure", "円", 0xffffff, 10)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn putpixeldata_writes_record_for_the_rasterizer() {
+        let pixels = super::ScriptPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        let context = ScriptDrawContext {
+            pixels: Some(pixels),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            "local data = obj.getpixeldata()\nfor i = 1, 3 do data[i] = 255 end\nobj.putpixeldata(data)",
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        // The three written bytes reached the state's write list, in order.
+        assert_eq!(output.pixel_writes, vec![(0, 255), (1, 255), (2, 255)]);
+    }
+
+    #[test]
     fn a_dialog_block_that_is_not_valid_lua_still_sets_its_parseable_values() {
         let context = ScriptDrawContext {
             dialog: Some("count=4; broken=?"),
@@ -2778,7 +3127,6 @@ mod tests {
     #[test]
     fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
         for body in [
-            "obj.getpixel(0, 0)",
             "obj.load(\"text.layout\",\"x\")",
             "obj.mes(\"hello\")",
         ] {

@@ -14,9 +14,11 @@
 //! its fallback rather than drawing a horizontal guess.
 
 use freya_nle_core::api::TextRenderPlan;
+use freya_nle_core::api::ScriptRenderPlan;
 use freya_nle_core::exo::{
-    ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawOutput,
-    ScriptDrawTarget, ScriptFont, ScriptQuad, ScriptResource, ScriptTransform,
+    ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
+    ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptQuad,
+    ScriptResource, ScriptTransform,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -200,6 +202,85 @@ fn figure_pixmap_resource(resource: Option<&ScriptResource>) -> Pixmap {
 ///
 /// `timestamp_seconds` only feeds animated text runs; script timing already happened in
 /// the evaluation.
+/// Evaluates a script layer once, rasterizing nothing.
+///
+/// `Ok(output)` means the draws are ready to rasterize. `Err(NeedsPixels)` means the
+/// script wants to read its own image first: the caller rasterizes the object image
+/// with [`pixels_for_plan`], retries the evaluation, and the pixel APIs serve.
+pub fn evaluate_script_layer(
+    plan: &ScriptRenderPlan,
+    budget: &ScriptDrawBudget,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    plan.evaluate(budget)
+}
+
+/// The object image a pixel-reading script sees: its current resource, rasterized
+/// whole at the resource's own size, in straight RGBA.
+///
+/// A resource that cannot rasterize yields no pixels, and the retry sees the same
+/// `NeedsPixels` the first pass did — the layer reports the script's need rather
+/// than drawing an empty guess.
+pub fn pixels_for_plan(
+    error: &ScriptDrawError,
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+) -> Option<freya_nle_core::exo::ScriptPixels> {
+    let ScriptDrawError::NeedsPixels { resource } = error else {
+        return None;
+    };
+    let resource = resource.as_ref()?;
+    let frame = resource_frame(resource, text, timestamp_seconds)?;
+    if frame.width == 0 || frame.height == 0 || frame.rgba.len() % 4 != 0 {
+        return None;
+    }
+    Some(freya_nle_core::exo::ScriptPixels {
+        width: frame.width as i64,
+        height: frame.height as i64,
+        rgba: frame.rgba,
+    })
+}
+
+/// Rasterizes one resource whole at its own size.
+fn resource_frame(
+    resource: &ScriptResource,
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+) -> Option<VideoFrame> {
+    match resource {
+        ScriptResource::Figure { .. } => {
+            let draw = ScriptDraw {
+                transform: ScriptTransform::default(),
+                font: ScriptFont::default(),
+                resource: Some(resource.clone()),
+                quad: None,
+                blend: ScriptBlend::Normal,
+                target: ScriptDrawTarget::Frame,
+            };
+            let pixmap = figure_pixmap(&draw);
+            Some(VideoFrame {
+                width: pixmap.width(),
+                height: pixmap.height(),
+                rgba: straight_alpha_rgba(pixmap.data()),
+                timestamp_seconds,
+            })
+        }
+        ScriptResource::Image { path } => freya_nle_media::decode_image(Path::new(path)).ok(),
+        ScriptResource::Text { .. } => {
+            let draw = ScriptDraw {
+                transform: ScriptTransform::default(),
+                font: ScriptFont::default(),
+                resource: Some(resource.clone()),
+                quad: None,
+                blend: ScriptBlend::Normal,
+                target: ScriptDrawTarget::Frame,
+            };
+            let frame = text_frame(&draw, text, timestamp_seconds).ok()?;
+            Some(frame)
+        }
+        ScriptResource::Buffer { .. } => None,
+    }
+}
+
 pub fn rasterize_script_object(
     output: &ScriptDrawOutput,
     screen: (u32, u32),
@@ -855,6 +936,7 @@ mod tests {
             effects: Vec::new(),
             options: Vec::new(),
             buffer_ops: Vec::new(),
+            pixel_writes: Vec::new(),
             transform: ScriptTransform::default(),
         }
     }
