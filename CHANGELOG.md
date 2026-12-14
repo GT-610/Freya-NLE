@@ -12,25 +12,20 @@ All notable changes to Freya NLE are documented in this file.
   sandbox (the contract the `.tra` motion runtime proved), and the draws
   rasterize to a scene-sized texture under the object's own transform and effect
   stack.
-  - The carried API: all `obj` fields; `obj.load` of figures (both packs'
-    spellings), text through `obj.setfont`, and images resolved against the
-    script's directory; multiple `obj.draw`s with per-draw blend modes;
-    `obj.drawpoly` quads with optional texture coordinates; the virtual buffer and
-    named caches (`copybuffer`, `obj.load("tempbuffer")`); `obj.getvalue`
-    current-value and time-interpolated forms; `obj.getoption` (camera, script
-    identity, sections); the pixel family (`getpixel`, `getpixeldata`,
-    `putpixeldata`) via a two-pass evaluation that rasterizes the object's own
-    image; `--dialog` values, including table literals and `local` declarations,
-    prepended to the body the way ExEdit runs them; every drawing API registered
-    as a bare global as well as on `obj`; and deterministic `obj.rand`.
-  - A running script's trackbars and checkboxes are ordinary editable parameters:
-    edits and undo work, and keyframing a trackbar animates the script's input.
-  - Animated animation effects fold into the layer transform: offsets add, zoom
-    and alpha multiply, and chained scripts accumulate on the same base. A script
-    that fails or draws leaves the transform untouched.
-  - Still unsupported, each failing the layer by name instead of guessing:
-    `obj.getaudio`, the frame buffer, `obj.load("movie")`, ExEdit2 `*2` scripts,
-    and cross-entry global sharing within one script file.
+  - Imported trackbars retain their motion as editable keyframes. Nonzero
+    integer checkboxes, including `100`, also work in older saved projects.
+  - Scripts can read base coordinates, camera parameters, current trackbars
+    and time-sampled transforms. Supported drawing calls work with or without
+    the `obj.` prefix. Preview reports image load success to Lua and accepts
+    Windows-style relative paths. Text alignment 0–8 uses both axes.
+  - `getpixeldata` returns compact RGBA userdata. `putpixeldata` updates the
+    current image for subsequent reads, draws, textured quads and buffer copies
+    without changing earlier draws. Figure and text reads share one raster
+    retry and the layer's instruction budget.
+  - Animation effects add offsets and multiply zoom and alpha. Scripts that
+    fail or draw leave the layer transform untouched. ExEdit2 scripts remain
+    placeholders. Timed trackbar queries, frame-buffer access, movie loading,
+    audio reads and native DLL calls are not supported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and
