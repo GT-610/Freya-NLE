@@ -4431,7 +4431,11 @@ mod tests {
                 "id":id, "known":true,
                 "params":{"scriptBody":"obj.ox = obj.check0 and 8 or 3", "check0":true,
                           "exoChecks":{"check0":"1"}},
-                "keyframes":{"check0":[{"frame":0,"value":false},{"frame":10,"value":true}]}
+                "keyframes":{"check0":[
+                    {"frame":0,"value":false,"interp":"linear"},
+                    {"frame":10,"value":true,"interp":"linear"},
+                    {"frame":20,"value":false}
+                ]}
             })
         };
         let input = serde_json::to_vec(&json!({"fps":30.0, "clips":[{
@@ -4440,7 +4444,13 @@ mod tests {
         }]}))
         .unwrap();
         let mut plan = BakePlan::parse(&input).unwrap();
-        for (current_frame, checked, offset) in [(0, false, 3.0), (10, true, 8.0)] {
+        for (current_frame, checked, offset) in [
+            (0, false, 3.0),
+            (9, false, 3.0),
+            (10, true, 8.0),
+            (11, true, 8.0),
+            (20, false, 3.0),
+        ] {
             let frame = plan.compute_frame(EvaluationKey { current_frame });
             let layer = &frame.layers[0];
             let script = layer.script.as_ref().unwrap();

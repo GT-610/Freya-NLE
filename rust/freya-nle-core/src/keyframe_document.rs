@@ -297,12 +297,6 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
             second_value
         };
     }
-    // An interior keyframe is an authored value, not the preceding segment's
-    // fallback. This matters for nonnumeric controls such as checkboxes, for
-    // which interpolation cannot produce a value at the exact endpoint.
-    if frame == second_frame {
-        return second_value;
-    }
     if let (Some(first_number), Some(second_number)) = (
         payload(&first_value).as_f64(),
         payload(&second_value).as_f64(),
@@ -344,7 +338,12 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
             return color;
         }
     }
-    first_value
+    // Discrete values hold until the next keyframe, not through it.
+    if frame == second_frame {
+        second_value
+    } else {
+        first_value
+    }
 }
 
 pub(crate) fn resolve_track(track: &Value, fallback: &Value, duration: i32) -> Vec<Value> {
@@ -1299,6 +1298,25 @@ mod tests {
             5,
         );
         assert_eq!(color, "#ff7f007f");
+    }
+
+    #[test]
+    fn interior_keys_still_use_numeric_and_color_interpolation() {
+        // At an even step, alternate selects the first value of the segment.
+        for (first, second, expected) in [
+            (json!(3), json!(8), json!(3.0)),
+            (json!("#ff0000"), json!("#0000ff"), json!("#ffff0000")),
+        ] {
+            let track = json!([
+                {"frame": 0, "value": first, "interp": "alternate"},
+                {"frame": 10, "value": second},
+                {"frame": 20, "value": first}
+            ]);
+            assert_eq!(
+                evaluate_document_track(&track, &Value::Null, 30, 10),
+                expected
+            );
+        }
     }
 
     #[test]
