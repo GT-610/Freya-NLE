@@ -15,7 +15,7 @@ All notable changes to Freya NLE are documented in this file.
   - Imported controls keep declared defaults and editable keyframe ranges. Nonzero
     integer checkboxes, including `100`, also work in older saved projects.
   - Scripts can read base coordinates, camera parameters, current trackbars
-    and time-sampled transforms. Supported drawing calls work with or without
+    and time-sampled transforms including expressions. Supported drawing calls work with or without
     the `obj.` prefix. Preview reports image load success to Lua and accepts
     Windows-style relative paths. Text alignment 0–8 uses both axes.
   - `getpixeldata` returns compact RGBA userdata. `putpixeldata` updates the
@@ -26,7 +26,7 @@ All notable changes to Freya NLE are documented in this file.
   - Animation effects add offsets and multiply zoom and alpha. Scripts that
     fail, draw or produce non-finite transforms leave the layer untouched.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
-    Named effects, non-affine quads, timed trackbar queries, frame-buffer
+    Named effects, non-affine or nonzero-depth quads, timed trackbar queries, frame-buffer
     access, movie loading, audio reads and native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script

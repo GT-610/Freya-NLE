@@ -69,7 +69,9 @@ impl Display for ScriptRasterError {
             Self::UnsupportedFigure(name) => {
                 return write!(formatter, "unsupported script figure: {name}");
             }
-            Self::UnsupportedQuad => "obj.drawpoly requires an affine texture mapping",
+            Self::UnsupportedQuad => {
+                "obj.drawpoly requires zero depth and an affine texture mapping"
+            }
             Self::UnsupportedText => "a script drew vertical text, which is not rasterized",
             Self::ImageDecode(path) => {
                 return write!(formatter, "could not decode script image: {path}");
@@ -95,6 +97,9 @@ fn stamp_draw(
     buffers: &BTreeMap<Arc<str>, Pixmap>,
 ) -> Result<(), ScriptRasterError> {
     if let Some(quad) = draw.quad {
+        if quad.points.iter().any(|point| point[2] != 0.0) {
+            return Err(ScriptRasterError::UnsupportedQuad);
+        }
         // A single affine pattern must agree at all four corners. Reject a
         // distorted destination or UV rectangle instead of ignoring corner 2.
         let parallelogram = |a: f64, b: f64, c: f64, d: f64| {
@@ -137,12 +142,29 @@ fn stamp_draw(
     Ok(())
 }
 
+/// A replacement frees live space, but never refunds the work of a snapshot.
+struct BufferBudget {
+    live_limit: usize,
+    copy_remaining: usize,
+}
+
+impl BufferBudget {
+    fn snapshot(&mut self, source: &Pixmap, available: usize) -> Result<Pixmap, ScriptRasterError> {
+        let bytes = source.data().len();
+        if bytes > available || bytes > self.copy_remaining {
+            return Err(ScriptRasterError::BufferBudget);
+        }
+        self.copy_remaining -= bytes;
+        Ok(source.clone())
+    }
+}
+
 /// Applies one buffer transfer: the named buffer takes the source content. An object
 /// source renders into a buffer sized to the resource; a buffer source copies it.
 fn apply_buffer_transfer(
     buffers: &mut BTreeMap<Arc<str>, Pixmap>,
     op: &ScriptBufferOp,
-    limit: usize,
+    budget: &mut BufferBudget,
     text: &TextRasterizer,
     timestamp_seconds: f64,
 ) -> Result<(), ScriptRasterError> {
@@ -158,15 +180,12 @@ fn apply_buffer_transfer(
     let previous_size = buffers
         .remove(destination)
         .map(|old| (old.width(), old.height()));
-    let available = buffer_space(buffers, limit);
+    let available = buffer_space(buffers, budget.live_limit);
     let source = match resource {
-        Some(ScriptResource::Buffer { name }) => {
-            let source = buffers.get(name);
-            if source.is_some_and(|map| map.data().len() > available) {
-                return Err(ScriptRasterError::BufferBudget);
-            }
-            source.cloned()
-        }
+        Some(ScriptResource::Buffer { name }) => buffers
+            .get(name)
+            .map(|source| budget.snapshot(source, available))
+            .transpose()?,
         Some(resource) => resource_pixmap(resource, text, timestamp_seconds, &op.font, available)?,
         None => None,
     };
@@ -370,11 +389,15 @@ fn render_sequence(
     // The buffers a script draws into or copies: the virtual buffer under "tmp", named
     // caches under "cache:…", and the current `copybuffer("obj", …)` snapshot.
     let mut buffers: BTreeMap<Arc<str>, Pixmap> = BTreeMap::new();
+    let mut budget = BufferBudget {
+        live_limit: limit,
+        copy_remaining: limit,
+    };
     let mut ops = buffer_ops.iter().peekable();
     for (index, draw) in draws.iter().enumerate() {
         while ops.peek().is_some_and(|op| op.after_draw <= index) {
             let op = ops.next().expect("peeked");
-            apply_buffer_transfer(&mut buffers, op, limit, text, timestamp_seconds)?;
+            apply_buffer_transfer(&mut buffers, op, &mut budget, text, timestamp_seconds)?;
         }
         // A draw aimed at the virtual buffer lands there, not on the frame.
         if draw.target == ScriptDrawTarget::Temp {
@@ -387,10 +410,8 @@ fn render_sequence(
             };
             if matches!(&draw.resource, Some(ScriptResource::Buffer { name }) if name.as_ref() == "tmp")
             {
-                if buffer.data().len().saturating_mul(2) > buffer_space(&buffers, limit) {
-                    return Err(ScriptRasterError::BufferBudget);
-                }
-                buffers.insert("tmp".into(), buffer.clone());
+                let available = buffer_space(&buffers, limit).saturating_sub(buffer.data().len());
+                buffers.insert("tmp".into(), budget.snapshot(&buffer, available)?);
             }
             let midpoint =
                 Point::from_xy(buffer.width() as f32 / 2.0, buffer.height() as f32 / 2.0);
@@ -408,7 +429,7 @@ fn render_sequence(
         stamp_draw(&mut canvas, draw, center, text, timestamp_seconds, &buffers)?;
     }
     for op in ops {
-        apply_buffer_transfer(&mut buffers, op, limit, text, timestamp_seconds)?;
+        apply_buffer_transfer(&mut buffers, op, &mut budget, text, timestamp_seconds)?;
     }
     Ok(RenderedScript { canvas, buffers })
 }
@@ -1138,6 +1159,16 @@ mod tests {
             Err(ScriptRasterError::BufferBudget)
         ));
         temp.resource = Some(ScriptResource::Buffer { name: "tmp".into() });
+        assert!(render(std::slice::from_ref(&temp), &[], 2 * bytes).is_ok());
+        // These fit the live limit, but not the cumulative copy allowance.
+        assert!(matches!(
+            render(&vec![temp.clone(); 3], &[], 2 * bytes),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        assert!(matches!(
+            render(std::slice::from_ref(&temp), &copies, 2 * bytes),
+            Err(ScriptRasterError::BufferBudget)
+        ));
         assert!(matches!(
             render(&[temp], &[], bytes),
             Err(ScriptRasterError::BufferBudget)
@@ -1344,6 +1375,17 @@ mod tests {
             ],
             uv: None,
         });
+        let mut with_depth = quad_draw.clone();
+        with_depth.quad.as_mut().unwrap().points[2][2] = 1.0;
+        assert!(matches!(
+            rasterize_script_object(
+                &output(vec![with_depth]),
+                (200, 200),
+                &text_rasterizer(),
+                0.0
+            ),
+            Err(ScriptRasterError::UnsupportedQuad)
+        ));
         let output = output(vec![quad_draw]);
         let frame = rasterize_script_object(&output, (200, 200), &text_rasterizer(), 0.0).unwrap();
         // The 80x80 quad centred on screen: ink inside, none past its edge.
