@@ -1,0 +1,3508 @@
+//! Bounded Lua 5.1 evaluation of ExEdit custom-object scripts.
+//!
+//! A custom object (`カスタムオブジェクト` / 自定义物件) is a Lua program that builds its
+//! picture through the `obj` table: it reads trackbar and checkbox values, loads a figure
+//! or a line of text with `obj.load`, mutates `obj.ox`/`obj.rz`/`obj.zoom`/`obj.alpha`,
+//! and emits draws with `obj.draw`. This module runs such a script once, for one frame,
+//! and returns the draw list it produced instead of drawing anything itself.
+//!
+//! The evaluation follows the sandbox contract proven by the motion runtime: a fresh VM
+//! per call, an instruction budget shared across a batch, `require` restricted to the
+//! script's own directory and the package's script root (the two roots ExEdit's own
+//! `package.path` template searches), and `pcall`/`load`/`math.random` removed so a
+//! budget exhaustion cannot be caught and no nondeterminism can enter the render.
+//!
+//! Fidelity notes, kept honest rather than silent:
+//!
+//! - `obj.load("text", …)` cannot report the text's pixel size: fonts are rasterized in
+//!   the render crate, not here, so `obj.w`/`obj.h` read as 0 after a text load. Figure
+//!   loads report the size ExEdit's figure dialog uses (`size` is the drawn half-extent,
+//!   so a figure of size 100 covers 200 px). Of the shipped package's scripts that load
+//!   text, three in eight read `obj.w`/`obj.h` afterwards; those position differently.
+//! - `obj.rand` is deterministic per object, frame, and seed — the property ExEdit
+//!   documents — but the sequence itself is this module's own, so noise textures differ
+//!   from AviUtl's exact output.
+//! - Pixel reads ask the caller for one current-image raster. Writes snapshot
+//!   that raster for subsequent draws; frame-buffer access, other layers and
+//!   movie loads return [`ScriptDrawError::Unsupported`].
+//!
+//! The obj field set and units come from ExEdit's Lua reference (`lua.txt`): rotations
+//! are degrees where 360 is one turn, `obj.alpha` is 0.0–1.0, `obj.aspect` is -1.0–1.0
+//! with positive squeezing horizontally, and `obj.frame`/`obj.time` are object-relative.
+
+use super::encoding::TextEncoding;
+use super::motion::{MODULE_LOADER, charge_source, read_module};
+use luna_core::runtime::heap::GcHeader;
+use luna_core::runtime::{Gc, Table, Value};
+use luna_core::version::LuaVersion;
+use luna_core::vm::{LuaError, LuaUserdata, MetaMethod, UserdataMethods, Vm};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const MEMORY_CAP: usize = 16 * 1024 * 1024;
+/// Largest Lua body one evaluation accepts. The importer applies the same limit
+/// before it decides a script can run, so an oversized body is preserved as a
+/// placeholder instead of failing every frame.
+pub const MAX_SCRIPT_BODY_BYTES: usize = 256 * 1024;
+/// Draw calls one script may emit; more is a runaway loop, not a picture.
+const MAX_DRAWS: i64 = 1024;
+/// Effect invocations one script may record.
+const MAX_EFFECTS: i64 = 128;
+/// Native strings retained by one output, independently of the VM heap.
+const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
+/// Extra `obj.setoption` pairs recorded for one evaluation.
+const MAX_OPTIONS: i64 = 64;
+/// Cumulative host-side pixel copies per evaluation. Lua's heap budget does
+/// not account for native byte vectors, including copy-on-write snapshots.
+const MAX_PIXEL_BYTES: usize = 8192 * 8192 * 4;
+/// Buffer transfers one evaluation may sequence. Matches the draw cap: a transfer
+/// rides between draws, so exceeding it is a runaway, not a big scene.
+const MAX_BUFFER_OPS: i64 = MAX_DRAWS;
+/// Instruction allowance for one frame of one script. A typical script spends thousands;
+/// this leaves room for loops that place hundreds of draws while still bounding a stuck
+/// script to a bounded slice of the caller's frame budget.
+const DEFAULT_INSTRUCTION_BUDGET: i64 = 2_000_000;
+/// Marker asking the caller to rasterize the object image and retry with pixel data.
+const PIXEL_REQUEST_MARKER: &str = "needs-pixels";
+const UNSUPPORTED_MARKER: &str = "unsupported:";
+
+/// Instruction budget shared by every script evaluated in one batch, so a scene of
+/// script objects cannot each spend the full per-script allowance.
+#[derive(Debug)]
+pub struct ScriptDrawBudget {
+    instructions: Cell<i64>,
+    image_decoder: Option<ImageDecoder>,
+}
+
+impl Default for ScriptDrawBudget {
+    fn default() -> Self {
+        Self {
+            instructions: Cell::new(DEFAULT_INSTRUCTION_BUDGET),
+            image_decoder: None,
+        }
+    }
+}
+
+impl ScriptDrawBudget {
+    /// One batch's total instruction allowance.
+    pub fn new(instructions: i64) -> Self {
+        Self {
+            instructions: Cell::new(instructions),
+            image_decoder: None,
+        }
+    }
+
+    /// Let the preview supply its media decoder. Plan-only evaluation can
+    /// still resolve paths without depending on the media crate.
+    pub fn with_image_decoder(mut self, decoder: fn(&Path) -> Option<ScriptPixels>) -> Self {
+        self.image_decoder = Some(ImageDecoder(decoder));
+        self
+    }
+
+    fn remaining(&self) -> i64 {
+        self.instructions.get()
+    }
+
+    fn charge(&self, spent: i64) {
+        self.instructions.set(self.remaining() - spent.max(0));
+    }
+}
+
+/// Why a custom-object script could not be evaluated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptDrawError {
+    /// The instruction budget ran out.
+    Budget,
+    /// The script or its context is invalid or oversized.
+    InvalidInput,
+    /// The script called an API this runtime does not carry; the message names it.
+    Unsupported(String),
+    /// The script wants to read or write the current image's pixels. The resource the
+    /// script had loaded rides along, so the caller can rasterize exactly that and
+    /// retry with [`ScriptDrawContext::pixels`].
+    NeedsPixels {
+        resource: Option<ScriptResource>,
+        font: Box<ScriptFont>,
+        /// Present when the object image is a script buffer: the caller rebuilds it
+        /// from these ordered operations instead of rasterizing a single resource.
+        buffer: Option<Box<ScriptBufferRequest>>,
+    },
+    /// The script raised a Lua error; the message is the error text.
+    Runtime(String),
+}
+
+impl std::fmt::Display for ScriptDrawError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Budget => formatter.write_str("script evaluation exceeded its work budget"),
+            Self::InvalidInput => formatter.write_str("invalid or oversized script input"),
+            Self::Unsupported(api) => write!(formatter, "{api} is not supported yet"),
+            Self::NeedsPixels { .. } => {
+                formatter.write_str("the script needs the object's pixel data")
+            }
+            Self::Runtime(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ScriptDrawError {}
+
+/// The object's own standard-drawing outputs, the values `obj.getvalue` reads. The
+/// zoom keeps `obj.getvalue`'s documented unit (100 is unscaled), which differs from
+/// `obj.zoom`'s 1.0.
+///
+/// The `curve` carries the animated fields' keyframes so the time form
+/// `obj.getvalue("x", t)` samples the same interpolation the picture uses; a field
+/// that never animates reads its constant.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScriptBaseValues {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub rz: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub cz: f64,
+    /// 100 is unscaled.
+    pub zoom: f64,
+    /// -1.0..=1.0.
+    pub aspect: f64,
+    /// 0.0..=1.0.
+    pub alpha: f64,
+    /// Keyframed curves for the animated fields, by the base value names.
+    pub curve: Arc<BTreeMap<String, ScriptCurve>>,
+}
+
+/// One animated field's keyframes, kept in document frames with the interpolation
+/// each segment stores, so a timed `obj.getvalue` samples what the picture shows.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScriptCurve {
+    pub fps: f64,
+    pub points: Arc<[serde_json::Value]>,
+    pub(crate) expression: Option<crate::bake_plan::TimedExpression>,
+}
+
+impl ScriptCurve {
+    /// Expression source participates in preview cache identity alongside the track.
+    pub fn expression_source(&self) -> Option<&str> {
+        self.expression.as_ref()?.source()
+    }
+
+    fn frame_at(&self, time_seconds: f64) -> Option<i32> {
+        use crate::keyframe_document::point_frame;
+        if !time_seconds.is_finite() || !self.fps.is_finite() || self.fps <= 0.0 {
+            return None;
+        }
+        // A held keyframe stops changing the input, not the expression clock.
+        let (first, last) = if let Some(expression) = &self.expression {
+            (0, expression.last_frame())
+        } else {
+            (
+                point_frame(self.points.first()?),
+                point_frame(self.points.last()?),
+            )
+        };
+        // Even finite seconds may overflow when scaled by the frame rate.
+        Some(
+            (time_seconds * self.fps)
+                .round()
+                .max(f64::from(first))
+                .min(f64::from(last)) as i32,
+        )
+    }
+
+    fn sample_frame(&self, name: &str, frame: i32, remaining: &Cell<i64>) -> Option<f64> {
+        use crate::bake_plan::MAX_EVALUATED_VALUE;
+        let value = if let Some(expression) = &self.expression {
+            let value = expression.sample(frame, remaining);
+            if remaining.get() <= 0 {
+                return None;
+            }
+            value
+        } else {
+            let sampled = crate::keyframe_document::evaluate_resolved_track(
+                &self.points,
+                frame,
+                &serde_json::Value::Null,
+            );
+            crate::bake_plan::numeric_value(&sampled).or_else(|| sampled.as_str()?.parse().ok())?
+        };
+        let limit = if name == "aspect" {
+            1.0
+        } else {
+            MAX_EVALUATED_VALUE
+        };
+        Some(value.clamp(-limit, limit))
+    }
+}
+
+impl ScriptBaseValues {
+    /// The value at a time in seconds, sampled with the keyframes' own interpolation
+    /// and clamped at the ends. A field without a curve is its constant.
+    pub fn value_at(&self, name: &str, time_seconds: f64) -> Option<f64> {
+        let Some(curve) = self.curve.get(name) else {
+            return self.constant(name);
+        };
+        curve.sample_frame(
+            name,
+            curve.frame_at(time_seconds)?,
+            &Cell::new(DEFAULT_INSTRUCTION_BUDGET),
+        )
+    }
+
+    /// The unanimated value of a base field.
+    pub fn constant(&self, name: &str) -> Option<f64> {
+        match name {
+            "x" => Some(self.x),
+            "y" => Some(self.y),
+            "z" => Some(self.z),
+            "rx" => Some(self.rx),
+            "ry" => Some(self.ry),
+            "rz" => Some(self.rz),
+            "cx" => Some(self.cx),
+            "cy" => Some(self.cy),
+            "cz" => Some(self.cz),
+            "zoom" => Some(self.zoom),
+            "aspect" => Some(self.aspect),
+            "alpha" => Some(self.alpha),
+            _ => None,
+        }
+    }
+}
+
+/// The current image's pixels, as the pixel APIs read them: straight RGBA, one row
+/// per stride, with the size `getpixel()` reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPixels {
+    pub width: i64,
+    pub height: i64,
+    pub rgba: Vec<u8>,
+}
+
+impl ScriptPixels {
+    fn valid(&self) -> bool {
+        (1..=8192).contains(&self.width)
+            && (1..=8192).contains(&self.height)
+            && self.rgba.len() == (self.width * self.height * 4) as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ImageDecoder(fn(&Path) -> Option<ScriptPixels>);
+impl LuaUserdata for ImageDecoder {}
+
+/// The scene camera at this frame, as `obj.getoption("camera_param")` reports it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptCamera {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub tx: f64,
+    pub ty: f64,
+    pub tz: f64,
+    pub roll: f64,
+    pub fov: f64,
+}
+
+impl ScriptCamera {
+    // ExEdit screen coordinates have positive Y down. Rotate the unrolled
+    // up vector around the viewing axis; choose a stable right axis at a pole.
+    fn up(self) -> [f64; 3] {
+        let (x, y, z) = (self.tx - self.x, self.ty - self.y, self.tz - self.z);
+        let horizontal = x.hypot(z);
+        let length = horizontal.hypot(y);
+        let (rx, rz) = if horizontal > 0.0 {
+            (-z / horizontal, x / horizontal)
+        } else {
+            (1.0, 0.0)
+        };
+        let (pitch, flat) = if length > 0.0 {
+            (y / length, horizontal / length)
+        } else {
+            (0.0, 1.0)
+        };
+        let (sin, cos) = self.roll.to_radians().sin_cos();
+        [
+            rz * pitch * cos + rx * sin,
+            -flat * cos,
+            -rx * pitch * cos + rz * sin,
+        ]
+    }
+}
+
+/// Inputs for one frame of one custom object.
+#[derive(Debug)]
+pub struct ScriptDrawContext<'a> {
+    /// The scene camera covering this layer, if one is active.
+    pub camera: Option<ScriptCamera>,
+    /// The script entry's own identifier (`設定@uf_easing`), as `script_name` reads.
+    pub script_name: String,
+    /// The evaluated standard-drawing outputs, for `obj.getvalue`'s current-value form.
+    pub base: Option<&'a ScriptBaseValues>,
+    /// Search the selected script's directory first, then the package's script root.
+    pub module_dir: Option<&'a Path>,
+    pub module_root: Option<&'a Path>,
+    /// Breaks ties between legacy code pages for non-UTF-8 modules.
+    pub module_encoding: Option<TextEncoding>,
+    /// Trackbar values in declaration order, keyed by Lua name (`track0` or a group's).
+    pub tracks: &'a [(String, f64)],
+    /// Checkbox values in declaration order, keyed by Lua name (`check0` or a group's).
+    pub checks: &'a [(String, bool)],
+    /// The `--param` block, verbatim.
+    pub param: Option<&'a str>,
+    /// The `--dialog` values as ExEdit stores them: `name=value;name=value`, with the
+    /// entry's defaults already folded in by the importer. ExEdit sets each name as a
+    /// global before the script runs, so the runtime does the same.
+    pub dialog: Option<&'a str>,
+    /// The current image's pixels on the retry pass: straight RGBA at the resource's
+    /// size. None on the first pass, which is what makes the pixel APIs ask for it.
+    pub pixels: Option<ScriptPixels>,
+    /// Object-relative frame of the frame being rendered.
+    pub frame: i32,
+    /// Total frames the object covers.
+    pub totalframe: i32,
+    /// Frames per second of the owning scene.
+    pub fps: f64,
+    /// Scene size in pixels, as `obj.screen_w`/`obj.screen_h`.
+    pub screen: (i32, i32),
+    /// Timeline layer the object sits on, as `obj.layer`.
+    pub layer: i32,
+    /// Stable per-clip identifier seeding `obj.rand`.
+    pub object_id: i64,
+}
+
+impl ScriptDrawContext<'_> {
+    fn time(&self) -> f64 {
+        f64::from(self.frame) / self.fps
+    }
+
+    fn totaltime(&self) -> f64 {
+        f64::from(self.totalframe) / self.fps
+    }
+}
+
+/// Transform state a script reads and writes, mirroring the `obj` fields of the same
+/// names. `obj.draw` snapshots it; the output reports the final state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptTransform {
+    pub ox: f64,
+    pub oy: f64,
+    pub oz: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub cz: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub rz: f64,
+    /// 1.0 is unscaled, the unit ExEdit's `obj.zoom` uses.
+    pub zoom: f64,
+    /// -1.0..=1.0; positive squeezes horizontally, negative vertically.
+    pub aspect: f64,
+    /// 0.0..=1.0.
+    pub alpha: f64,
+}
+
+impl Default for ScriptTransform {
+    /// ExEdit's documented defaults: unscaled and fully opaque, everything else zero.
+    fn default() -> Self {
+        Self {
+            ox: 0.0,
+            oy: 0.0,
+            oz: 0.0,
+            cx: 0.0,
+            cy: 0.0,
+            cz: 0.0,
+            rx: 0.0,
+            ry: 0.0,
+            rz: 0.0,
+            zoom: 1.0,
+            aspect: 0.0,
+            alpha: 1.0,
+        }
+    }
+}
+
+impl ScriptTransform {
+    fn read(vm: &mut Vm, table: Gc<Table>) -> Self {
+        let read = |vm: &mut Vm, name: &str| -> f64 {
+            match field(vm, table, name) {
+                Value::Int(value) => value as f64,
+                Value::Float(value) => value,
+                _ => 0.0,
+            }
+        };
+        Self {
+            ox: read(vm, "ox"),
+            oy: read(vm, "oy"),
+            oz: read(vm, "oz"),
+            cx: read(vm, "cx"),
+            cy: read(vm, "cy"),
+            cz: read(vm, "cz"),
+            rx: read(vm, "rx"),
+            ry: read(vm, "ry"),
+            rz: read(vm, "rz"),
+            zoom: read(vm, "zoom"),
+            aspect: read(vm, "aspect"),
+            alpha: read(vm, "alpha"),
+        }
+    }
+}
+
+/// Font state for `obj.load("text", …)` as left by the most recent `obj.setfont`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptFont {
+    /// Empty selects the environment's default font, as in ExEdit.
+    pub name: Arc<str>,
+    pub size: f64,
+    /// 0–6: plain, shadow, faint shadow, outline, thin outline, bold outline, square.
+    pub deco: i64,
+    /// Text colour, 0xRRGGBB.
+    pub color: Option<i64>,
+    /// Shadow or outline colour, 0xRRGGBB.
+    pub outline_color: Option<i64>,
+    pub bold: bool,
+    pub italic: bool,
+    pub char_spacing: f64,
+    pub line_spacing: f64,
+}
+
+impl Default for ScriptFont {
+    fn default() -> Self {
+        Self {
+            name: Arc::default(),
+            size: 30.0,
+            deco: 0,
+            color: None,
+            outline_color: None,
+            bold: false,
+            italic: false,
+            char_spacing: 0.0,
+            line_spacing: 0.0,
+        }
+    }
+}
+
+/// A resource loaded by `obj.load` and drawn by `obj.draw`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptResource {
+    /// `obj.load("figure", name, color, size, line, round, aspect)`.
+    Figure {
+        /// Localized built-in figure name as written by the script.
+        name: Arc<str>,
+        /// 0xRRGGBB.
+        color: Option<i64>,
+        /// Drawn half-extent: a figure of size 100 covers 200 px.
+        size: f64,
+        /// Stroke width in pixels; 0 draws no stroke.
+        line: f64,
+        round: bool,
+        /// -1.0..=1.0.
+        aspect: f64,
+    },
+    /// `obj.load("text", text, speed, time, align)`. The string is shared: a frame
+    /// that draws one long text many times must not copy it per draw.
+    Text {
+        text: Arc<str>,
+        /// Characters per second; 0 shows the whole string.
+        speed: f64,
+        /// Elapsed seconds against `speed`.
+        time: f64,
+        /// ExEdit's alignment index; 9 and above are vertical writing.
+        align: i64,
+    },
+    /// `obj.load("image", path)`, resolved against the script's directory when the
+    /// script wrote a relative path.
+    Image { path: Arc<str> },
+    /// Immutable object image at the time of a draw or buffer copy.
+    Pixels(Arc<ScriptPixels>),
+    /// A buffer the script drew into or copied: `obj.load("tempbuffer")` or
+    /// `obj.copybuffer("obj", …)`. The name is the canonical buffer key ("tmp" for
+    /// the virtual buffer, "cache:…" for a named cache); the rasterizer owns the
+    /// pixels and stamps whatever the buffer held at this point in the sequence.
+    Buffer { name: Arc<str> },
+}
+
+/// Blend mode selected by `obj.setoption("blend", …)` for subsequent draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptBlend {
+    #[default]
+    Normal,
+    Add,
+    Subtract,
+    Multiply,
+    Screen,
+}
+
+/// Where `obj.setoption("drawtarget", …)` asked a draw to land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptDrawTarget {
+    /// The frame being composed.
+    #[default]
+    Frame,
+    /// The object's private virtual buffer.
+    Temp,
+}
+
+/// One `obj.draw` call: what to draw and how.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptDraw {
+    pub transform: ScriptTransform,
+    pub font: ScriptFont,
+    pub resource: Option<ScriptResource>,
+    /// The quad `obj.drawpoly` mapped the resource onto; `obj.draw` leaves it None and
+    /// the resource draws whole under the transform.
+    pub quad: Option<ScriptQuad>,
+    pub blend: ScriptBlend,
+    pub target: ScriptDrawTarget,
+}
+
+/// One `obj.drawpoly` call: a quad in object coordinates with optional texture
+/// coordinates into the current resource.
+///
+/// The z coordinates are recorded but a 2D raster maps the quad by its x and y; the
+/// corners are clockwise from vertex 0, the winding ExEdit documents as the front
+/// face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptQuad {
+    /// x, y, z for each of the four corners.
+    pub points: [[f64; 3]; 4],
+    /// u0, v0, u1, v1, u2, v2, u3, v3 in resource pixels; None maps the whole
+    /// resource.
+    pub uv: Option<[f64; 8]>,
+}
+
+/// One ordered buffer copy, including private snapshots for object destinations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptBufferOp {
+    /// Draws emitted before this transfer.
+    pub after_draw: usize,
+    pub transfer: ScriptBufferTransfer,
+    /// The font a text resource captured, so the cached image rasterizes with the
+    /// typeface the script had chosen when it copied.
+    pub font: ScriptFont,
+}
+
+/// What a buffer transfer copies.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptBufferTransfer {
+    /// `copybuffer("tmp"/"cache:…", "obj")` and buffer-to-buffer copies: the named
+    /// buffer takes this content. `None` clears it, as copying an object with no
+    /// image does.
+    BufferFromResource {
+        destination: Arc<str>,
+        resource: Option<ScriptResource>,
+    },
+}
+
+/// A request to continue the object’s own filter stack. Named effects are unsupported.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptEffectCall {
+    /// `obj.effect()` with no arguments: continue with the object's own filter stack.
+    ContinueStack,
+}
+
+/// An option value kept as the script wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptEffectValue {
+    Number(f64),
+    Str(Arc<str>),
+    Bool(bool),
+}
+
+/// The operations that built a script buffer at the point of a pixel read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptBufferRequest {
+    /// Canonical buffer key: `tmp` for the virtual buffer, `cache:…`, or a copy's own.
+    pub name: Arc<str>,
+    /// Draws emitted before the request, in order.
+    pub draws: Vec<ScriptDraw>,
+    /// Transfers sequenced among those draws.
+    pub ops: Vec<ScriptBufferOp>,
+}
+
+/// What one evaluation produced.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScriptDrawOutput {
+    /// Draws in emission order. ExEdit draws an object that called `obj.draw` at least
+    /// once only through those calls, so this list is the whole picture.
+    pub draws: Vec<ScriptDraw>,
+    /// Effect invocations in call order.
+    pub effects: Vec<ScriptEffectCall>,
+    /// Extra `obj.setoption` pairs that drawing does not act on yet, recorded verbatim.
+    pub options: Vec<(Arc<str>, ScriptEffectValue)>,
+    /// Buffer transfers in emission order: `after_draw` counts the draws that came
+    /// before the transfer, so the rasterizer applies it between the right draws.
+    pub buffer_ops: Vec<ScriptBufferOp>,
+    /// Final `obj` transform state, for callers that apply a script's mutations.
+    pub transform: ScriptTransform,
+}
+
+/// Runs one frame of one custom-object script.
+///
+/// A fresh VM is built per call: ExEdit scripts hold no state between frames either
+/// (`setfont`/`setoption` are documented as needing to be re-specified per call), and a
+/// throwaway VM bounds what one evaluation can leave behind.
+pub fn evaluate_script_draw(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    if context.pixels.as_ref().is_some_and(|p| !p.valid())
+        || body.len() > MAX_SCRIPT_BODY_BYTES
+        || !context.fps.is_finite()
+        || context.fps <= 0.0
+        || context.totalframe < 1
+        || context.screen.0 < 1
+        || context.screen.1 < 1
+    {
+        return Err(ScriptDrawError::InvalidInput);
+    }
+    let directories = [context.module_dir, context.module_root]
+        .map(|directory| directory.and_then(|path| path.canonicalize().ok()));
+    let [local, root] = directories.each_ref().map(Option::as_deref);
+    let search = [local, root.filter(|&root| Some(root) != local)];
+
+    let allowance = budget.remaining().min(DEFAULT_INSTRUCTION_BUDGET);
+    if allowance <= 0 {
+        return Err(ScriptDrawError::Budget);
+    }
+    let mut vm = Vm::sandbox(LuaVersion::Lua51)
+        .open_base()
+        .open_math()
+        .open_string()
+        .open_table()
+        .with_instr_budget(allowance)
+        .with_memory_cap(MEMORY_CAP)
+        .build();
+    vm.set_jit_enabled(false);
+    vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
+    let output = run_frame(&mut vm, body, context, search, budget.image_decoder);
+    let left = vm.instr_budget_remaining().unwrap_or(0);
+    budget.charge(allowance - left.max(0));
+    if left <= 0 {
+        // A spent budget is the dominant fact: even a script that "finished" right at
+        // the edge cannot be trusted to do so on the next frame.
+        return Err(ScriptDrawError::Budget);
+    }
+    output
+}
+
+fn run_frame(
+    vm: &mut Vm,
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    search: [Option<&Path>; 2],
+    decoder: Option<ImageDecoder>,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    let search = search.map(|directory| {
+        directory
+            .and_then(Path::to_str)
+            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
+    });
+    let [local, root] = search;
+    let code_page = context
+        .module_encoding
+        .and_then(TextEncoding::legacy_code_page)
+        .map_or(Value::Nil, Value::Int);
+    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
+    vm.set_global("_read_motion_module", loader)
+        .map_err(|error| runtime_error(vm, &error))?;
+    vm.eval_chunk(MODULE_LOADER, "ExEdit script setup")
+        .map_err(|error| runtime_error(vm, &error))?;
+
+    let state = build_state_table(vm);
+    let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
+    set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
+    if let Some(decoder) = decoder {
+        let value = vm.create_userdata(decoder);
+        set_table_field(vm, state, "decoder", value).map_err(|e| runtime_error(vm, &e))?;
+    }
+    // Keep the state alive even if a script overwrites the global obj table.
+    // The VM owns the root and is dropped at the end of this evaluation.
+    let _state_root = vm.pin_host(Value::Table(state));
+    for (name, directory) in [
+        ("module_dir", context.module_dir),
+        ("module_root", context.module_root),
+    ] {
+        if let Some(directory) = directory
+            && let Some(text) = directory.to_str()
+        {
+            let value = Value::Str(vm.intern_str(text));
+            set_table_field(vm, state, name, value).map_err(|error| runtime_error(vm, &error))?;
+        }
+    }
+    let obj = build_obj_table(vm, context, state);
+    set_table_field(vm, state, "obj", Value::Table(obj))
+        .map_err(|error| runtime_error(vm, &error))?;
+    vm.set_global("obj", Value::Table(obj))
+        .map_err(|error| runtime_error(vm, &error))?;
+    // ExEdit registers every drawing API both on `obj` and as a bare global — lua.txt
+    // documents "obj. can be omitted" for each one — and the corpus takes the offer:
+    // load, draw, setoption, effect, copybuffer, and drawpoly all appear bare. The
+    // globals share the host state with the prefixed forms.
+    for name in [
+        "load",
+        "draw",
+        "setoption",
+        "effect",
+        "copybuffer",
+        "drawpoly",
+        "setfont",
+        "getoption",
+        "getvalue",
+        "setanchor",
+        "getpixel",
+        "getpixeldata",
+        "putpixeldata",
+        "pixeloption",
+        "rand",
+    ]
+    .into_iter()
+    .chain(STUBS)
+    {
+        let api = obj.get(Value::Str(vm.intern_str(name)));
+        vm.set_global(name, api)
+            .map_err(|error| runtime_error(vm, &error))?;
+    }
+
+    // The dialog block is Lua that ExEdit prepends to the script body — that is how
+    // its `local` declarations reach the body (`--dialog:…,local P_VIEW=1;…` is how
+    // checkbox defaults are written), and it reproduces every literal form, table
+    // literals included. A block that is not valid Lua degrades to the typed parse
+    // rather than failing the script.
+    let source = match context.dialog.filter(|dialog| !dialog.is_empty()) {
+        Some(dialog) => {
+            charge_source(vm, dialog.len()).map_err(|error| runtime_error(vm, &error))?;
+            if vm.load(dialog.as_bytes(), b"ExEdit dialog values").is_ok() {
+                Some(format!("{dialog}\n{body}"))
+            } else {
+                set_dialog_globals(vm, dialog).map_err(|error| runtime_error(vm, &error))?;
+                None
+            }
+        }
+        None => None,
+    };
+    charge_source(vm, body.len()).map_err(|error| runtime_error(vm, &error))?;
+    if let Err(error) = vm.eval_chunk(source.as_deref().unwrap_or(body), "ExEdit custom object") {
+        if vm.error_text(&error) == PIXEL_REQUEST_MARKER {
+            let mut pool = OutputPool::default();
+            let resource = match field(vm, state, "resource") {
+                Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
+                _ => None,
+            };
+            let font = match field(vm, state, "font") {
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
+                _ => ScriptFont::default(),
+            };
+            // A buffer's image only exists in the rasterizer, and it depends on every
+            // draw and transfer before the read. Hand those over so the caller can
+            // rebuild exactly the buffer the script is looking at.
+            let buffer = match &resource {
+                Some(ScriptResource::Buffer { name }) => {
+                    let prefix = collect_output(vm, state, obj, false)?;
+                    Some(Box::new(ScriptBufferRequest {
+                        name: name.clone(),
+                        draws: prefix.draws,
+                        ops: prefix.buffer_ops,
+                    }))
+                }
+                _ => None,
+            };
+            return Err(ScriptDrawError::NeedsPixels {
+                resource,
+                font: Box::new(font),
+                buffer,
+            });
+        }
+        return Err(runtime_error(vm, &error));
+    }
+    collect_output(vm, state, obj, true)
+}
+
+/// Host state the natives share: `resource`, `font`, `blend`, `drawtarget`, `draws`,
+/// `effects`, `options`, and the `obj` table itself. Only the natives hold it.
+fn build_state_table(vm: &mut Vm) -> Gc<Table> {
+    let empty_name = Value::Str(vm.intern_str(""));
+    let font = vm
+        .new_table()
+        .with("name", empty_name)
+        .with("size", Value::Float(30.0))
+        .with("deco", Value::Int(0))
+        .with("color", Value::Nil)
+        .with("outline", Value::Nil)
+        .with("bold", Value::Bool(false))
+        .with("italic", Value::Bool(false))
+        .with("charspacing", Value::Float(0.0))
+        .with("linespacing", Value::Float(0.0))
+        .build();
+    let blend = Value::Str(vm.intern_str("normal"));
+    let drawtarget = Value::Str(vm.intern_str("frame"));
+    let draws = Value::Table(vm.new_table().build());
+    let options = Value::Table(vm.new_table().build());
+    let buffer_ops = Value::Table(vm.new_table().build());
+    vm.new_table()
+        .with("resource", Value::Nil)
+        .with("font", Value::Table(font))
+        .with("blend", blend)
+        .with("drawtarget", drawtarget)
+        .with("draws", draws)
+        .with("effects", Value::Int(0))
+        .with("options", options)
+        .with("buffer_ops", buffer_ops)
+        .build()
+}
+
+const STUBS: [&str; 10] = [
+    "putpixel",
+    "copypixel",
+    "mes",
+    "getaudio",
+    "getinfo",
+    "getfont",
+    "multiobject",
+    "setregion",
+    "setcolor",
+    "filter",
+];
+
+/// The `obj` table the script sees: context fields, mutable transform fields, and the
+/// API functions. Writable fields start at ExEdit's documented defaults.
+fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table>) -> Gc<Table> {
+    let state_arg = Value::Table(state);
+    let load = vm.native_with(load, Box::new([state_arg]));
+    let draw = vm.native_with(draw, Box::new([state_arg]));
+    let effect = vm.native_with(effect, Box::new([state_arg]));
+    let setoption = vm.native_with(setoption, Box::new([state_arg]));
+    let setfont = vm.native_with(setfont, Box::new([state_arg]));
+    let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
+    let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
+    let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
+    let rand = vm.native_with(rand, Box::new([state_arg, Value::Int(context.object_id)]));
+
+    // Collect every non-constant entry before the builder borrows the VM.
+    let param = context.param.map(|param| Value::Str(vm.intern_str(param)));
+    let script_name = Value::Str(vm.intern_str(&context.script_name));
+    let entries = context
+        .tracks
+        .iter()
+        .map(|(name, value)| (name.as_str(), Value::Float(*value)))
+        .chain(
+            context
+                .checks
+                .iter()
+                .map(|(name, value)| (name.as_str(), Value::Bool(*value))),
+        )
+        .collect::<Vec<_>>();
+    // Everything else in ExEdit's registered surface is present but fails the
+    // evaluation when called, so a script that needs it falls back instead of
+    // silently drawing with invented values.
+    let stubs = STUBS.map(|name| {
+        let stub_name = Value::Str(vm.intern_str(name));
+        (name, vm.native_with(unsupported, Box::new([stub_name])))
+    });
+
+    let camera = context
+        .camera
+        .map(|camera| {
+            let [ux, uy, uz] = camera.up();
+            let distance = f64::from(context.screen.1) * 0.5
+                / (camera.fov.clamp(0.01, 179.99).to_radians() * 0.5).tan();
+            vm.new_table()
+                .with("rz", Value::Float(camera.roll))
+                .with("ux", Value::Float(ux))
+                .with("uy", Value::Float(uy))
+                .with("uz", Value::Float(uz))
+                .with("d", Value::Float(distance))
+                .with("x", Value::Float(camera.x))
+                .with("y", Value::Float(camera.y))
+                .with("z", Value::Float(camera.z))
+                .with("tx", Value::Float(camera.tx))
+                .with("ty", Value::Float(camera.ty))
+                .with("tz", Value::Float(camera.tz))
+                .with("roll", Value::Float(camera.roll))
+                .with("fov", Value::Float(camera.fov))
+                .build()
+        })
+        .unwrap_or_else(|| vm.new_table().build());
+    let base_values = context
+        .base
+        .map(|base| {
+            vm.new_table()
+                .with("x", Value::Float(base.x))
+                .with("y", Value::Float(base.y))
+                .with("z", Value::Float(base.z))
+                .with("rx", Value::Float(base.rx))
+                .with("ry", Value::Float(base.ry))
+                .with("rz", Value::Float(base.rz))
+                .with("cx", Value::Float(base.cx))
+                .with("cy", Value::Float(base.cy))
+                .with("cz", Value::Float(base.cz))
+                .with("zoom", Value::Float(base.zoom))
+                .with("aspect", Value::Float(base.aspect))
+                .with("alpha", Value::Float(base.alpha))
+                .build()
+        })
+        .map_or(Value::Nil, Value::Table);
+    let curve_table = build_curve_host(vm, context.base);
+    let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
+    let getoption = vm.native_with(getoption, Box::new([state_arg, Value::Table(camera)]));
+    let pixel_arg = match context.pixels {
+        Some(ref pixels) => {
+            let data = PixelData::new(vm, state, pixels.clone());
+            vm.create_userdata(data)
+        }
+        None => Value::Nil,
+    };
+    let pixel_natives: [(&'static str, Value); 4] =
+        ["getpixel", "getpixeldata", "putpixeldata", "pixeloption"].map(|name| {
+            let name_value = Value::Str(vm.intern_str(name));
+            (
+                name,
+                vm.native_with(pixel_api, Box::new([state_arg, name_value, pixel_arg])),
+            )
+        });
+
+    let mut builder = vm
+        .new_table()
+        .with("ox", Value::Float(0.0))
+        .with("oy", Value::Float(0.0))
+        .with("oz", Value::Float(0.0))
+        .with("cx", Value::Float(0.0))
+        .with("cy", Value::Float(0.0))
+        .with("cz", Value::Float(0.0))
+        .with("rx", Value::Float(0.0))
+        .with("ry", Value::Float(0.0))
+        .with("rz", Value::Float(0.0))
+        .with("zoom", Value::Float(1.0))
+        .with("aspect", Value::Float(0.0))
+        .with("alpha", Value::Float(1.0))
+        .with("x", Value::Float(context.base.map_or(0.0, |b| b.x)))
+        .with("y", Value::Float(context.base.map_or(0.0, |b| b.y)))
+        .with("z", Value::Float(context.base.map_or(0.0, |b| b.z)))
+        .with("w", Value::Int(0))
+        .with("h", Value::Int(0))
+        .with("index", Value::Int(0))
+        .with("num", Value::Int(1))
+        .with("layer", Value::Int(i64::from(context.layer)))
+        .with("frame", Value::Int(i64::from(context.frame)))
+        .with("time", Value::Float(context.time()))
+        .with("totalframe", Value::Int(i64::from(context.totalframe)))
+        .with("totaltime", Value::Float(context.totaltime()))
+        .with("framerate", Value::Float(context.fps))
+        .with("screen_w", Value::Int(i64::from(context.screen.0)))
+        .with("screen_h", Value::Int(i64::from(context.screen.1)))
+        .with("load", load)
+        .with("draw", draw)
+        .with("effect", effect)
+        .with("setoption", setoption)
+        .with("setfont", setfont)
+        .with("drawpoly", drawpoly)
+        .with("copybuffer", copybuffer)
+        .with("setanchor", setanchor)
+        .with("getvalue", getvalue)
+        .with("getoption", getoption)
+        .with("rand", rand);
+    if let Some(param) = param {
+        builder = builder.with("param", param);
+    }
+    builder = builder.with("script_name", script_name);
+    for (name, value) in entries {
+        builder = builder.with(name, value);
+    }
+    for (name, stub) in stubs {
+        builder = builder.with(name, stub);
+    }
+    for (name, native) in pixel_natives {
+        builder = builder.with(name, native);
+    }
+    builder.build()
+}
+
+/// Every string remains rooted by the host tables throughout collection. Use its
+/// VM byte slice identity so repeated snapshots need neither a copy nor a rescan.
+#[derive(Default)]
+struct OutputPool {
+    strings: BTreeMap<(*const u8, usize), Arc<str>>,
+    pixels: std::collections::BTreeSet<*const ScriptPixels>,
+    string_bytes: usize,
+    pixel_bytes: usize,
+}
+
+impl OutputPool {
+    fn string(&mut self, value: Value) -> Result<Arc<str>, ScriptDrawError> {
+        let Value::Str(value) = value else {
+            return Ok(Arc::default());
+        };
+        let bytes = value.as_bytes();
+        let key = (bytes.as_ptr(), bytes.len());
+        if let Some(shared) = self.strings.get(&key) {
+            return Ok(Arc::clone(shared));
+        }
+        let text = String::from_utf8_lossy(bytes);
+        self.string_bytes = self.string_bytes.saturating_add(text.len());
+        if self.string_bytes > MAX_OUTPUT_STRING_BYTES {
+            return Err(ScriptDrawError::Runtime(
+                "script output string budget exceeded".into(),
+            ));
+        }
+        let shared: Arc<str> = Arc::from(text.as_ref());
+        self.strings.insert(key, Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    fn pixels(&mut self, image: &Arc<ScriptPixels>) -> Result<(), ScriptDrawError> {
+        if self.pixels.insert(Arc::as_ptr(image)) {
+            self.pixel_bytes = self.pixel_bytes.saturating_add(image.rgba.len());
+            if self.pixel_bytes > MAX_PIXEL_BYTES {
+                return Err(ScriptDrawError::Runtime(
+                    "script output pixel budget exceeded".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn collect_output(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    obj: Gc<Table>,
+    finished: bool,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    let mut pool = OutputPool::default();
+    let mut output = ScriptDrawOutput {
+        transform: ScriptTransform::read(vm, obj),
+        ..ScriptDrawOutput::default()
+    };
+    if let Value::Table(draws) = field(vm, state, "draws") {
+        for index in 1..=draws.len().min(MAX_DRAWS) {
+            let Value::Table(record) = draws.get_int(index) else {
+                continue;
+            };
+            let resource = match field(vm, record, "resource") {
+                Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
+                _ => None,
+            };
+            let blend = read_blend(vm, record);
+            let target = read_target(vm, record);
+            let font = match field(vm, record, "font") {
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
+                _ => ScriptFont::default(),
+            };
+            output.draws.push(ScriptDraw {
+                transform: ScriptTransform::read(vm, record),
+                font,
+                resource,
+                quad: read_quad(vm, record),
+                blend,
+                target,
+            });
+        }
+    }
+    // ExEdit draws an object that never called `obj.draw` through the same state at the
+    // end; a script that loaded nothing renders nothing.
+    if finished && output.draws.is_empty() {
+        let resource = match field(vm, state, "resource") {
+            Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
+            _ => None,
+        };
+        if let Some(resource) = resource {
+            let font = match field(vm, state, "font") {
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
+                _ => ScriptFont::default(),
+            };
+            output.draws.push(ScriptDraw {
+                transform: ScriptTransform::read(vm, obj),
+                font,
+                resource: Some(resource),
+                quad: None,
+                blend: read_blend(vm, state),
+                target: read_target(vm, state),
+            });
+        }
+    }
+    if let Value::Int(count) = field(vm, state, "effects") {
+        output.effects = vec![ScriptEffectCall::ContinueStack; count as usize];
+    }
+    if let Value::Table(ops) = field(vm, state, "buffer_ops") {
+        for index in 1..=ops.len().min(MAX_BUFFER_OPS) {
+            let Value::Table(record) = ops.get_int(index) else {
+                continue;
+            };
+            let after_draw = match field(vm, record, "after") {
+                Value::Int(count) => count.max(0) as usize,
+                _ => continue,
+            };
+            let destination = pool.string(field(vm, record, "destination"))?;
+            if destination.is_empty() {
+                continue;
+            }
+            let resource = match field(vm, record, "resource") {
+                Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
+                _ => None,
+            };
+            let font = match field(vm, record, "font") {
+                Value::Table(font) => read_font(vm, font, &mut pool)?,
+                _ => ScriptFont::default(),
+            };
+            output.buffer_ops.push(ScriptBufferOp {
+                after_draw,
+                transfer: ScriptBufferTransfer::BufferFromResource {
+                    destination,
+                    resource,
+                },
+                font,
+            });
+        }
+    }
+    if let Value::Table(options) = field(vm, state, "options") {
+        // The state stores (name, value) pairs; the stride keeps a string VALUE from
+        // being read as the next pair's name.
+        let pair_count = options.len() / 2;
+        for pair in 0..pair_count.min(MAX_OPTIONS) {
+            let key = options.get_int(pair * 2 + 1);
+            let value = options.get_int(pair * 2 + 2);
+            if matches!(key, Value::Str(_)) {
+                output
+                    .options
+                    .push((pool.string(key)?, effect_value(value, &mut pool)?));
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// `obj.load([type], …)`: selects the resource subsequent draws place.
+fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let kind = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.load expects a resource kind"))?;
+    match kind.as_bytes() {
+        b"figure" => {
+            let name = string_arg(vm, function, arguments, 1)
+                .ok_or_else(|| host_error(vm, "obj.load expects a figure name"))?;
+            let color = number_arg(vm, function, arguments, 2).map(|value| value as i64);
+            // The figure dialog's default size, and the unit the object-file import
+            // already uses: the value is the drawn half-extent.
+            let size = number_arg(vm, function, arguments, 3)
+                .unwrap_or(30.0)
+                .max(0.0);
+            let line = number_arg(vm, function, arguments, 4)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let round = bool_arg(vm, function, arguments, 5).unwrap_or(false);
+            let aspect = number_arg(vm, function, arguments, 6)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0);
+            let kind = Value::Str(vm.intern_str("figure"));
+            let name_value = Value::Str(vm.intern_str(&name));
+            let resource = vm
+                .new_table()
+                .with("kind", kind)
+                .with("name", name_value)
+                .with("color", color.map_or(Value::Nil, Value::Int))
+                .with("size", Value::Float(size))
+                .with("line", Value::Float(line))
+                .with("round", Value::Bool(round))
+                .with("aspect", Value::Float(aspect))
+                .build();
+            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            // obj.w/obj.h are pixel counts; a positive aspect squeezes horizontally.
+            let obj = obj_table(vm, state)?;
+            let width = (size * 2.0 * (1.0 - aspect.max(0.0))).round() as i64;
+            let height = (size * 2.0 * (1.0 + aspect.min(0.0))).round() as i64;
+            set_table_field(vm, obj, "w", Value::Int(width))?;
+            set_table_field(vm, obj, "h", Value::Int(height))?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        b"tempbuffer" | b"tmp" => {
+            // A sub-rectangle load is not carried yet; the whole buffer is.
+            if number_arg(vm, function, arguments, 1).is_some() {
+                return Err(unsupported_error(
+                    vm,
+                    "obj.load(\"tempbuffer\") with a region",
+                ));
+            }
+            let kind = Value::Str(vm.intern_str("buffer"));
+            let name = Value::Str(vm.intern_str("tmp"));
+            let resource = vm.new_table().with("kind", kind).with("name", name).build();
+            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        b"image" | b"picture" => {
+            let path = string_arg(vm, function, arguments, 1)
+                .ok_or_else(|| host_error(vm, "obj.load expects the image path"))?;
+            // ExEdit resolves a script's image against the script's own directory and
+            // then the package's script root; an absolute path passes through.
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, state, "resource", Value::Nil)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            let Some(resolved) = resolve_module_path(vm, state, &path) else {
+                return Ok(vm.nat_return(function, &[Value::Bool(false)]));
+            };
+            let resource = if let Value::Userdata(loader) = field(vm, state, "decoder") {
+                let decoder = loader.downcast::<ImageDecoder>().expect("host decoder").0;
+                let remaining = read_number(vm, state, "image_bytes")
+                    .unwrap_or(MAX_PIXEL_BYTES as f64) as usize;
+                let loads = read_number(vm, state, "image_loads").unwrap_or(0.0) as i64;
+                if loads >= MAX_DRAWS || remaining == 0 {
+                    return Err(host_error(vm, "image load budget exceeded"));
+                }
+                set_table_field(vm, state, "image_loads", Value::Int(loads + 1))?;
+                let Some(image) = decoder(Path::new(&resolved)).filter(ScriptPixels::valid) else {
+                    return Ok(vm.nat_return(function, &[Value::Bool(false)]));
+                };
+                let left = remaining
+                    .checked_sub(image.rgba.len())
+                    .ok_or_else(|| host_error(vm, "image load budget exceeded"))?;
+                set_table_field(vm, state, "image_bytes", Value::Int(left as i64))?;
+                set_table_field(vm, obj, "w", Value::Int(image.width))?;
+                set_table_field(vm, obj, "h", Value::Int(image.height))?;
+                let data = PixelData::new(vm, state, image);
+                pixel_resource(vm, data)
+            } else {
+                let kind = Value::Str(vm.intern_str("image"));
+                let path = Value::Str(vm.intern_str(&resolved));
+                Value::Table(vm.new_table().with("kind", kind).with("path", path).build())
+            };
+            set_table_field(vm, state, "resource", resource)?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        b"text" => {
+            let text = string_arg(vm, function, arguments, 1)
+                .ok_or_else(|| host_error(vm, "obj.load expects the text to draw"))?;
+            let speed = number_arg(vm, function, arguments, 2)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let time = number_arg(vm, function, arguments, 3)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let align = number_arg(vm, function, arguments, 4).unwrap_or(4.0) as i64;
+            let kind = Value::Str(vm.intern_str("text"));
+            let text_value = Value::Str(vm.intern_str(&text));
+            let resource = vm
+                .new_table()
+                .with("kind", kind)
+                .with("text", text_value)
+                .with("speed", Value::Float(speed))
+                .with("time", Value::Float(time))
+                .with("align", Value::Int(align))
+                .build();
+            set_table_field(vm, state, "resource", Value::Table(resource))?;
+            // Text sizes need the font stack in the render crate; scripts that read
+            // obj.w/obj.h here get 0 until that measurement is wired through.
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        _ => Err(unsupported_error(vm, &format!("obj.load(\"{kind}\")"))),
+    }
+}
+
+/// `obj.draw([ox, oy, oz, zoom, alpha, rx, ry, rz])`: snapshots the current state and
+/// records one draw. Arguments override the matching obj fields for this draw only.
+fn draw(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    record_draw(vm, function, arguments, Value::Nil, None)
+}
+
+fn record_draw(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    poly: Value,
+    alpha_override: Option<f64>,
+) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let draws = match field(vm, state, "draws") {
+        Value::Table(draws) => draws,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    if draws.len() >= MAX_DRAWS {
+        return Err(host_error(vm, "script draw limit exceeded"));
+    }
+    let obj = obj_table(vm, state)?;
+    let ox = arg_or_field(vm, function, arguments, 0, obj, "ox");
+    let oy = arg_or_field(vm, function, arguments, 1, obj, "oy");
+    let oz = arg_or_field(vm, function, arguments, 2, obj, "oz");
+    let zoom = arg_or_field(vm, function, arguments, 3, obj, "zoom");
+    let alpha = arg_or_field(vm, function, arguments, 4, obj, "alpha");
+    let rx = arg_or_field(vm, function, arguments, 5, obj, "rx");
+    let ry = arg_or_field(vm, function, arguments, 6, obj, "ry");
+    let rz = arg_or_field(vm, function, arguments, 7, obj, "rz");
+    let cx = field(vm, obj, "cx");
+    let cy = field(vm, obj, "cy");
+    let cz = field(vm, obj, "cz");
+    let aspect = field(vm, obj, "aspect");
+    let blend = field(vm, state, "blend");
+    let drawtarget = field(vm, state, "drawtarget");
+    let resource = field(vm, state, "resource");
+    let font = field(vm, state, "font");
+    let record = vm
+        .new_table()
+        .with("ox", ox)
+        .with("oy", oy)
+        .with("oz", oz)
+        .with("zoom", zoom)
+        .with("alpha", alpha_override.map_or(alpha, Value::Float))
+        .with("rx", rx)
+        .with("ry", ry)
+        .with("rz", rz)
+        .with("cx", cx)
+        .with("cy", cy)
+        .with("cz", cz)
+        .with("aspect", aspect)
+        .with("blend", blend)
+        .with("drawtarget", drawtarget)
+        .with("resource", resource)
+        .with("font", font)
+        .with("poly", poly)
+        .build();
+    let index = draws.len() + 1;
+    table_set(vm, draws, Value::Int(index), Value::Table(record))?;
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// `obj.drawpoly(x0,y0,z0, …, x3,y3,z3[, u0,v0, …, u3,v3, alpha])`: maps the current
+/// resource onto a quadrilateral in object coordinates. The table forms record vertex
+/// lists the rasterizer does not carry yet and fail the evaluation instead of
+/// approximating them.
+fn drawpoly(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    if matches!(vm.nat_arg(function, arguments, 0), Value::Table(_)) {
+        return Err(unsupported_error(vm, "obj.drawpoly(table) vertex lists"));
+    }
+    let mut points = [[0.0; 3]; 4];
+    for (index, slot) in points.iter_mut().flatten().enumerate() {
+        let argument = u32::try_from(index).expect("bounded by 12");
+        *slot = number_arg(vm, function, arguments, argument).unwrap_or(0.0);
+    }
+    // Twelve corners, then optionally eight texture coordinates, then an alpha.
+    let (uv, alpha) = match arguments {
+        0..=12 => (None, None),
+        13 => (None, number_arg(vm, function, arguments, 12)),
+        14..=19 => {
+            return Err(unsupported_error(
+                vm,
+                "obj.drawpoly with partial coordinates",
+            ));
+        }
+        20 => (Some(read_uv(vm, function, arguments, 12)), None),
+        _ => (
+            Some(read_uv(vm, function, arguments, 12)),
+            number_arg(vm, function, arguments, 20),
+        ),
+    };
+    let poly = vm.new_table().build();
+    for (corner, point) in points.iter().enumerate() {
+        for (coordinate, value) in point.iter().enumerate() {
+            let index = i64::try_from(corner * 3 + coordinate).expect("bounded by 12");
+            table_set(vm, poly, Value::Int(index + 1), Value::Float(*value))?;
+        }
+    }
+    set_table_field(vm, poly, "count", Value::Int(12))?;
+    if let Some(uv) = uv {
+        for (coordinate, value) in uv.iter().enumerate() {
+            let index = i64::try_from(coordinate).expect("bounded by 8") + 12;
+            table_set(vm, poly, Value::Int(index + 1), Value::Float(*value))?;
+        }
+        set_table_field(vm, poly, "uv", Value::Int(8))?;
+    }
+    // No positional draw overrides: drawpoly arguments are vertices.
+    record_draw(vm, function, 0, Value::Table(poly), alpha)
+}
+
+/// Reads eight texture coordinates starting at `base`.
+fn read_uv(vm: &mut Vm, function: u32, arguments: u32, base: u32) -> [f64; 8] {
+    let mut uv = [0.0; 8];
+    for (index, slot) in uv.iter_mut().enumerate() {
+        let argument = base + u32::try_from(index).expect("bounded by 8");
+        *slot = number_arg(vm, function, arguments, argument).unwrap_or(0.0);
+    }
+    uv
+}
+
+/// `obj.copybuffer(dst, src)`: copies image buffers. The virtual buffer and named
+/// caches are carried; the frame buffer is composed after every layer, so a script
+/// cannot copy from it here and the call fails rather than inventing its content.
+fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let destination = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.copybuffer expects a destination"))?;
+    let source = string_arg(vm, function, arguments, 1)
+        .ok_or_else(|| host_error(vm, "obj.copybuffer expects a source"))?;
+    // The object's image as a destination changes the current resource; as a source
+    // it is the current resource snapshot.
+    match destination.as_str() {
+        "obj" | "object" => {
+            let name = match source.as_str() {
+                "tmp" | "tempbuffer" => "tmp".to_owned(),
+                other if other.starts_with("cache:") => other.to_owned(),
+                // The frame is not readable from inside a layer.
+                "frm" | "frame" | "framebuffer" | "object" | "obj" => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.copybuffer(\"obj\", \"{source}\")"),
+                    ));
+                }
+                _ => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.copybuffer(\"obj\", \"{source}\")"),
+                    ));
+                }
+            };
+            // Copy into a snapshot of the object's own: a later write to the source
+            // buffer must not change what the object already took.
+            // Earlier draws have already consumed the previous object snapshot
+            // when the renderer reaches this transfer, so one private slot suffices.
+            let source_resource = buffer_resource(vm, &name)?;
+            record_transfer(vm, state, "obj", source_resource)?;
+            let resource = buffer_resource(vm, "obj")?;
+            set_table_field(vm, state, "resource", resource)?;
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+        }
+        destination_key
+            if destination_key == "tmp"
+                || destination_key == "tempbuffer"
+                || destination_key.starts_with("cache:") =>
+        {
+            let destination = if destination_key == "tempbuffer" {
+                "tmp".to_owned()
+            } else {
+                destination_key.to_owned()
+            };
+            let resource = match source.as_str() {
+                "obj" | "object" => field(vm, state, "resource"),
+                "tmp" | "tempbuffer" => buffer_resource(vm, "tmp")?,
+                other if other.starts_with("cache:") => buffer_resource(vm, other)?,
+                _ => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.copybuffer(\"{destination_key}\", \"{source}\")"),
+                    ));
+                }
+            };
+            record_transfer(vm, state, &destination, resource)?;
+        }
+        _ => {
+            return Err(unsupported_error(
+                vm,
+                &format!("obj.copybuffer(\"{destination}\", …)"),
+            ));
+        }
+    }
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// Records one transfer at the current point in the draw sequence.
+fn record_transfer(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    destination: &str,
+    resource: Value,
+) -> Result<(), LuaError> {
+    let draws = match field(vm, state, "draws") {
+        Value::Table(draws) => draws,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    let ops = match field(vm, state, "buffer_ops") {
+        Value::Table(ops) => ops,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    if ops.len() >= MAX_BUFFER_OPS {
+        return Err(host_error(vm, "script buffer transfer limit exceeded"));
+    }
+    let record = vm.new_table().build();
+    set_table_field(vm, record, "after", Value::Int(draws.len()))?;
+    let destination = Value::Str(vm.intern_str(destination));
+    set_table_field(vm, record, "destination", destination)?;
+    let font_snapshot = match field(vm, state, "font") {
+        Value::Table(font) => Value::Table(font),
+        _ => Value::Nil,
+    };
+    set_table_field(vm, record, "font", font_snapshot)?;
+    set_table_field(vm, record, "resource", resource)?;
+    let index = ops.len() + 1;
+    table_set(vm, ops, Value::Int(index), Value::Table(record))
+}
+
+/// A buffer resource table for `name`.
+fn buffer_resource(vm: &mut Vm, name: &str) -> Result<Value, LuaError> {
+    let kind = Value::Str(vm.intern_str("buffer"));
+    let name_value = Value::Str(vm.intern_str(name));
+    let resource = vm
+        .new_table()
+        .with("kind", kind)
+        .with("name", name_value)
+        .build();
+    Ok(Value::Table(resource))
+}
+
+/// The pixel API family: `obj.getpixel`, `getpixeldata`, `putpixeldata`, and
+/// `pixeloption`.
+///
+/// Classic ExEdit reads the **current image** — the resource the script loaded or
+/// drew into its buffer — which is CPU-rasterizable. Without pixel data the call
+/// fails with [`ScriptDrawError::NeedsPixels`]: the caller rasterizes the resource,
+/// supplies `ScriptDrawContext::pixels`, and retries.
+fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let name = match vm.nat_upval(function, 1) {
+        Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    let state = host_state(vm, function)?;
+    if name == "pixeloption" {
+        let key = string_arg(vm, function, arguments, 0).unwrap_or_default();
+        let value = string_arg(vm, function, arguments, 1).unwrap_or_default();
+        match (key.as_str(), value.as_str()) {
+            ("type", "rgb" | "col") => set_table_field_str(vm, state, "pixel_type", &value)?,
+            ("get" | "put", "obj") => (),
+            ("blend", _) if vm.nat_arg(function, arguments, 1).is_nil() => (),
+            _ => {
+                return Err(unsupported_error(
+                    vm,
+                    &format!("obj.pixeloption({key}, {value})"),
+                ));
+            }
+        }
+        return Ok(vm.nat_return(function, &[]));
+    }
+    if name == "putpixeldata" && arguments != 1 {
+        return Err(unsupported_error(
+            vm,
+            "obj.putpixeldata with target or dimensions",
+        ));
+    }
+    let current = field(vm, state, "resource");
+    // A retry supplies one raster. Never reuse it after another load/copy.
+    let decoded = match current {
+        Value::Table(resource) => PixelData::from_value(field(vm, resource, "pixels")),
+        _ => None,
+    };
+    let data = if let Some(decoded) = decoded {
+        decoded
+    } else {
+        let Some(data) = PixelData::from_value(vm.nat_upval(function, 2)) else {
+            return Err(host_error(vm, PIXEL_REQUEST_MARKER));
+        };
+        match field(vm, state, "pixel_source") {
+            Value::Nil => set_table_field(
+                vm,
+                state,
+                "pixel_source",
+                if current.is_nil() {
+                    Value::Bool(false)
+                } else {
+                    current
+                },
+            )?,
+            Value::Bool(false) if current.is_nil() => (),
+            Value::Table(bound) if matches!(current,Value::Table(t) if t.as_ptr()==bound.as_ptr()) =>
+                {}
+            _ => {
+                return Err(unsupported_error(
+                    vm,
+                    "pixel reads from multiple object images",
+                ));
+            }
+        }
+        data
+    };
+    let (width, height) = (data.image.width, data.image.height);
+    match name.as_str() {
+        "getpixel" => {
+            if arguments == 0 {
+                return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
+            }
+            let x = number_arg(vm, function, arguments, 0).unwrap_or(0.0) as i64;
+            let y = number_arg(vm, function, arguments, 1).unwrap_or(0.0) as i64;
+            let kind = string_arg(vm, function, arguments, 2)
+                .or_else(|| read_string(vm, state, "pixel_type"))
+                .unwrap_or_else(|| "col".to_owned());
+            let (r, g, b, a) = if x < 0 || y < 0 || x >= width || y >= height {
+                (0, 0, 0, 0)
+            } else {
+                let offset = (y * width + x) * 4;
+                let channel = |offset: i64| data.image.rgba[offset as usize];
+                (
+                    channel(offset),
+                    channel(offset + 1),
+                    channel(offset + 2),
+                    channel(offset + 3),
+                )
+            };
+            match kind.as_bytes() {
+                b"col" => Ok(vm.nat_return(
+                    function,
+                    &[
+                        Value::Int(i64::from(r) << 16 | i64::from(g) << 8 | i64::from(b)),
+                        Value::Float(f64::from(a) / 255.0),
+                    ],
+                )),
+                b"rgb" => Ok(vm.nat_return(
+                    function,
+                    &[
+                        Value::Int(i64::from(r)),
+                        Value::Int(i64::from(g)),
+                        Value::Int(i64::from(b)),
+                        Value::Int(i64::from(a)),
+                    ],
+                )),
+                _ => Err(unsupported_error(
+                    vm,
+                    &format!("obj.getpixel(x, y, \"{kind}\")"),
+                )),
+            }
+        }
+        "getpixeldata" => {
+            let mut copy = data;
+            for index in 0..arguments {
+                match string_arg(vm, function, arguments, index).as_deref() {
+                    Some("alloc") => (),
+                    Some("work") => copy.writable(vm)?.rgba.fill(0),
+                    _ => return Err(unsupported_error(vm, "obj.getpixeldata(option)")),
+                }
+            }
+            let result = vm.create_userdata(copy);
+            Ok(vm.nat_return(function, &[result, Value::Int(width), Value::Int(height)]))
+        }
+        "putpixeldata" => {
+            let written = PixelData::from_value(vm.nat_arg(function, arguments, 0))
+                .ok_or_else(|| host_error(vm, "obj.putpixeldata expects getpixeldata's result"))?;
+            if (written.image.width, written.image.height) != (width, height) {
+                return Err(host_error(vm, "obj.putpixeldata: image size mismatch"));
+            }
+            // A new resource per write keeps previous draws and transfers intact.
+            let resource = pixel_resource(vm, written);
+            set_table_field(vm, state, "resource", resource)?;
+            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        _ => Err(unsupported_error(vm, &format!("obj.{name}"))),
+    }
+}
+
+fn pixel_resource(vm: &mut Vm, data: PixelData) -> Value {
+    let pixels = vm.create_userdata(data);
+    let kind = Value::Str(vm.intern_str("pixels"));
+    Value::Table(
+        vm.new_table()
+            .with("kind", kind)
+            .with("pixels", pixels)
+            .build(),
+    )
+}
+
+/// Lua keeps a compact view of the RGBA bytes. Reads and snapshots share
+/// storage; only a mutation of shared data incurs a bounded host allocation.
+#[derive(Clone)]
+struct PixelData {
+    image: Arc<ScriptPixels>,
+    remaining: Rc<Cell<usize>>,
+}
+
+struct CopyBudget(Rc<Cell<usize>>);
+impl LuaUserdata for CopyBudget {}
+
+impl PixelData {
+    fn new(vm: &mut Vm, state: Gc<Table>, image: ScriptPixels) -> Self {
+        let Value::Userdata(budget) = field(vm, state, "copy_budget") else {
+            unreachable!("host budget")
+        };
+        Self {
+            image: Arc::new(image),
+            remaining: budget
+                .downcast::<CopyBudget>()
+                .expect("host budget")
+                .0
+                .clone(),
+        }
+    }
+    fn from_value(value: Value) -> Option<Self> {
+        let Value::Userdata(data) = value else {
+            return None;
+        };
+        data.downcast::<Self>().cloned()
+    }
+    fn writable(&mut self, vm: &mut Vm) -> Result<&mut ScriptPixels, LuaError> {
+        if Arc::strong_count(&self.image) > 1 {
+            let left = self
+                .remaining
+                .get()
+                .checked_sub(self.image.rgba.len())
+                .ok_or_else(|| host_error(vm, "pixel copy budget exceeded"))?;
+            self.remaining.set(left);
+        }
+        Ok(Arc::make_mut(&mut self.image))
+    }
+    fn offset(&self, key: Value) -> Option<usize> {
+        let index = number_of(key)?;
+        (index.fract() == 0.0 && index >= 1.0 && index <= self.image.rgba.len() as f64)
+            .then(|| index as usize - 1)
+    }
+}
+
+impl LuaUserdata for PixelData {
+    fn add_methods<M: UserdataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::Len, |_, data, ()| {
+            Ok(data.image.rgba.len() as i64)
+        });
+        m.add_meta_method(MetaMethod::Index, |_, data, (key,): (Value,)| {
+            Ok(data
+                .offset(key)
+                .map_or(Value::Nil, |i| Value::Int(i64::from(data.image.rgba[i]))))
+        });
+        m.add_meta_method_mut(
+            MetaMethod::NewIndex,
+            |vm, data, (key, value): (Value, Value)| {
+                if let Some(i) = data.offset(key)
+                    && let Some(byte) = numeric_byte(value)
+                {
+                    data.writable(vm)?.rgba[i] = byte as u8;
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+/// `obj.getoption(name)`: reads the object's runtime options.
+///
+/// `camera_param` reports the scene camera covering this layer as a table — the
+/// distance and billboarding scripts read it — and `script_name`/`section_num`
+/// answer the identity queries the tracking scripts use to detect their own filter
+/// position. Everything else needs state the runtime does not carry and fails as
+/// unsupported rather than inventing a value.
+fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let name = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.getoption expects an option name"))?;
+    match name.as_str() {
+        "camera_param" => {
+            let camera = vm.nat_upval(function, 1);
+            Ok(vm.nat_return(function, &[camera]))
+        }
+        "script_name" => {
+            // The script's own name is the object's stored identifier; a neighbour
+            // query (a position argument) needs the filter stack, which the
+            // standalone evaluation does not carry.
+            if !vm.nat_arg(function, arguments, 1).is_nil() {
+                return Err(unsupported_error(
+                    vm,
+                    "obj.getoption(\"script_name\", position)",
+                ));
+            }
+            let obj = obj_table(vm, state)?;
+            let script = field(vm, obj, "script_name");
+            Ok(vm.nat_return(function, &[script]))
+        }
+        "section_num" => {
+            // Two points, start and end: no midpoints were imported.
+            Ok(vm.nat_return(function, &[Value::Int(1)]))
+        }
+        other => Err(unsupported_error(
+            vm,
+            &format!("obj.getoption(\"{other}\")"),
+        )),
+    }
+}
+
+/// Timed queries require an actual curve or a known constant transform. A
+/// trackbar's current sample alone cannot answer a history query.
+fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let obj = obj_table(vm, state)?;
+    if !vm.nat_arg(function, arguments, 2).is_nil() {
+        return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
+    }
+    let time = match vm.nat_arg(function, arguments, 1) {
+        Value::Nil => None,
+        value => Some(
+            number_of(value).ok_or_else(|| unsupported_error(vm, "obj.getvalue(effect, item)"))?,
+        ),
+    };
+    let target = vm.nat_arg(function, arguments, 0);
+    let name = match target {
+        Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
+        value => {
+            let index = number_of(value)
+                .filter(|i| (0.0..=3.0).contains(i) && i.fract() == 0.0)
+                .ok_or_else(|| unsupported_error(vm, "obj.getvalue"))?;
+            format!("track.track{}", index as i64)
+        }
+    };
+    let value = if let Some(track) = name.strip_prefix("track.") {
+        if time.is_some() {
+            return Err(unsupported_error(
+                vm,
+                &format!("obj.getvalue({track}, time)"),
+            ));
+        }
+        number_of(field(vm, obj, track)).map_or(Value::Nil, Value::Float)
+    } else if name == "time" {
+        time.map_or_else(|| field(vm, obj, "time"), Value::Float)
+    } else if matches!(
+        name.as_str(),
+        "x" | "y" | "z" | "rx" | "ry" | "rz" | "cx" | "cy" | "cz" | "zoom" | "aspect" | "alpha"
+    ) {
+        if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, &name, t)) {
+            sampled
+        } else if let Value::Table(base) = vm.nat_upval(function, 1) {
+            field(vm, base, &name)
+        } else {
+            Value::Nil
+        }
+    } else {
+        return Err(unsupported_error(vm, &format!("obj.getvalue(\"{name}\")")));
+    };
+    Ok(vm.nat_return(function, &[value]))
+}
+
+/// The curve host data `obj.getvalue(field, time)` samples. Keeping the resolved
+/// keyframes native lets the query reuse the document evaluator, so held, stepped and
+/// eased segments answer the same as they do in the picture.
+struct CurveSet {
+    curves: Arc<BTreeMap<String, ScriptCurve>>,
+    // A nested expression uses its own VM, outside the caller's instruction
+    // counter. Bound distinct evaluations and reuse repeated frame queries.
+    samples: std::cell::RefCell<BTreeMap<(String, i32), f64>>,
+}
+
+impl LuaUserdata for CurveSet {}
+
+fn build_curve_host(vm: &mut Vm, base: Option<&ScriptBaseValues>) -> Value {
+    match base {
+        Some(base) if !base.curve.is_empty() => vm.create_userdata(CurveSet {
+            curves: Arc::clone(&base.curve),
+            samples: Default::default(),
+        }),
+        _ => Value::Nil,
+    }
+}
+
+fn sampled_curve_value(vm: &mut Vm, function: u32, name: &str, seconds: f64) -> Option<Value> {
+    let Value::Userdata(curves) = vm.nat_upval(function, 2) else {
+        return None;
+    };
+    let curves = curves.downcast::<CurveSet>()?;
+    let curve = curves.curves.get(name)?;
+    let frame = curve.frame_at(seconds)?;
+    let remaining = Cell::new(vm.instr_budget_remaining().unwrap_or(0));
+    if curve.expression.is_none() {
+        return curve
+            .sample_frame(name, frame, &remaining)
+            .map(Value::Float);
+    }
+    let key = (name.to_owned(), frame);
+    let mut samples = curves.samples.borrow_mut();
+    if let Some(&value) = samples.get(&key) {
+        return Some(Value::Float(value));
+    }
+    // Return only unspent instructions, even when the nested call fails.
+    let result = curve.sample_frame(name, frame, &remaining);
+    vm.set_instr_budget(Some(remaining.get()));
+    let value = result?;
+    samples.insert(key, value);
+    Some(Value::Float(value))
+}
+
+/// A byte written by a script: an integer or a float, clamped to 0..=255.
+fn numeric_byte(value: Value) -> Option<i64> {
+    number_of(value).map(|value| value.round().clamp(0.0, 255.0) as i64)
+}
+
+/// A numeric Lua value, accepting integers and finite floats.
+fn number_of(value: Value) -> Option<f64> {
+    match value {
+        Value::Int(value) => Some(value as f64),
+        Value::Float(value) if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
+/// `obj.setanchor(name, num, …)`: the editor's draggable anchor points. They are an
+/// editing affordance — the values a user dragged are stored with the object and
+/// arrive through the parameter injection, so rendering has nothing to do here.
+fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaError> {
+    Ok(0)
+}
+
+/// `obj.effect([name, param, value, …])`.
+fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    if arguments != 0 {
+        let name = string_arg(vm, function, arguments, 0)
+            .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
+        return Err(unsupported_error(vm, &format!("obj.effect({name:?})")));
+    }
+    let state = host_state(vm, function)?;
+    let Value::Int(count) = field(vm, state, "effects") else {
+        return Err(host_error(vm, "script host state lost"));
+    };
+    if count >= MAX_EFFECTS {
+        return Err(host_error(vm, "script effect limit exceeded"));
+    }
+    set_table_field(vm, state, "effects", Value::Int(count + 1))?;
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// `obj.setoption(name, value)`.
+fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let name = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.setoption expects an option name"))?;
+    let value = vm.nat_arg(function, arguments, 1);
+    match name.as_bytes() {
+        b"blend" => {
+            let blend = match number_of(value) {
+                Some(mode) if mode.fract() == 0.0 && (0.0..=4.0).contains(&mode) => {
+                    ["normal", "add", "sub", "multiply", "screen"][mode as usize].to_owned()
+                }
+                Some(mode) => {
+                    return Err(unsupported_error(
+                        vm,
+                        &format!("obj.setoption(blend, {mode})"),
+                    ));
+                }
+                None => string_arg(vm, function, arguments, 1)
+                    .ok_or_else(|| host_error(vm, "obj.setoption(blend) expects a mode"))?,
+            };
+            set_table_field_str(vm, state, "blend", &blend)?;
+        }
+        b"drawtarget" => {
+            let target = string_arg(vm, function, arguments, 1).ok_or_else(|| {
+                host_error(vm, "obj.setoption(\"drawtarget\") expects a target name")
+            })?;
+            set_table_field_str(vm, state, "drawtarget", &target)?;
+        }
+        _ => {
+            // Other options (billboard, antialias, dst, …) are recorded for the caller;
+            // drawing does not act on them yet.
+            let options = match field(vm, state, "options") {
+                Value::Table(options) => options,
+                _ => return Err(host_error(vm, "script host state lost")),
+            };
+            if options.len() < MAX_OPTIONS * 2 {
+                let index = options.len() + 1;
+                let name_key = Value::Str(vm.intern_str(&name));
+                table_set(vm, options, Value::Int(index), name_key)?;
+                table_set(vm, options, Value::Int(index + 1), value)?;
+            }
+        }
+    }
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// `obj.setfont(name, size[, deco, colour, outline colour, bold, italic, …])`.
+fn setfont(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let current = match field(vm, state, "font") {
+        Value::Table(font) => font,
+        _ => return Err(host_error(vm, "script host state lost")),
+    };
+    let name = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.setfont expects a font name"))?;
+    let size = number_arg(vm, function, arguments, 1)
+        .ok_or_else(|| host_error(vm, "obj.setfont expects a font size"))?;
+    // The state's font table is replaced, not mutated: a record taken by an earlier
+    // draw aliases the table it read, so in-place writes would retroactively restyle
+    // draws the script already emitted.
+    let keys = [
+        "name",
+        "size",
+        "deco",
+        "color",
+        "outline",
+        "bold",
+        "italic",
+        "charspacing",
+        "linespacing",
+    ];
+    let entries: Vec<(&'static str, Value)> = keys
+        .into_iter()
+        .map(|key| (key, current.get(Value::Str(vm.intern_str(key)))))
+        .collect();
+    let mut builder = vm.new_table();
+    for (key, value) in entries {
+        builder = builder.with(key, value);
+    }
+    let font = builder.build();
+    set_table_field(vm, state, "font", Value::Table(font))?;
+    set_table_field_str(vm, font, "name", &name)?;
+    set_table_field(vm, font, "size", Value::Float(size))?;
+    if let Some(deco) = number_arg(vm, function, arguments, 2) {
+        set_table_field(vm, font, "deco", Value::Int(deco as i64))?;
+    }
+    if let Some(color) = number_arg(vm, function, arguments, 3) {
+        set_table_field(vm, font, "color", Value::Int(color as i64))?;
+    }
+    if let Some(outline) = number_arg(vm, function, arguments, 4) {
+        set_table_field(vm, font, "outline", Value::Int(outline as i64))?;
+    }
+    if let Some(bold) = bool_arg(vm, function, arguments, 5) {
+        set_table_field(vm, font, "bold", Value::Bool(bold))?;
+    }
+    if let Some(italic) = bool_arg(vm, function, arguments, 6) {
+        set_table_field(vm, font, "italic", Value::Bool(italic))?;
+    }
+    if let Some(spacing) = number_arg(vm, function, arguments, 7) {
+        set_table_field(vm, font, "charspacing", Value::Float(spacing))?;
+    }
+    if let Some(spacing) = number_arg(vm, function, arguments, 8) {
+        set_table_field(vm, font, "linespacing", Value::Float(spacing))?;
+    }
+    Ok(vm.nat_return(function, &[]))
+}
+
+/// `obj.rand(st, ed[, seed, frame])`: deterministic per object, frame, and seed, the
+/// property ExEdit documents. The sequence itself is this runtime's own.
+fn rand(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let start = number_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.rand expects a range start"))?;
+    let end = number_arg(vm, function, arguments, 1)
+        .ok_or_else(|| host_error(vm, "obj.rand expects a range end"))?;
+    let seed = number_arg(vm, function, arguments, 2);
+    // An omitted frame falls back to obj.frame, the frame being rendered.
+    let frame = match number_arg(vm, function, arguments, 3) {
+        Some(frame) => frame,
+        None => {
+            let obj = obj_table(vm, state)?;
+            match field(vm, obj, "frame") {
+                Value::Int(frame) => frame as f64,
+                Value::Float(frame) => frame,
+                _ => 0.0,
+            }
+        }
+    };
+    let object_id = match vm.nat_upval(function, 1) {
+        Value::Int(object_id) => object_id,
+        _ => 0,
+    };
+    // ExEdit's seed rules: omitted or positive stays per-object; negative shares the
+    // sequence across every object with the same seed.
+    let per_object = seed.is_none_or(|seed| seed >= 0.0);
+    let unit = deterministic_unit(
+        if per_object { object_id } else { 0 },
+        frame,
+        seed.unwrap_or(0.0),
+    );
+    Ok(vm.nat_return(function, &[Value::Float(start + (end - start) * unit)]))
+}
+
+/// Fails the evaluation naming the API, so the caller falls back rather than renders a
+/// guess.
+fn unsupported(vm: &mut Vm, function: u32, _arguments: u32) -> Result<u32, LuaError> {
+    let name = match vm.nat_upval(function, 0) {
+        Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
+        _ => "obj".to_owned(),
+    };
+    Err(unsupported_error(vm, &format!("obj.{name}")))
+}
+
+/// A uniform value in 0.0..1.0 that is stable for the same inputs.
+fn deterministic_unit(object_id: i64, frame: f64, seed: f64) -> f64 {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for value in [object_id as u64, frame.to_bits(), seed.to_bits()] {
+        state ^= value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        state = state.rotate_left(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    // Final avalanche, then the top bits become a fraction in [0, 1).
+    state ^= state >> 30;
+    state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    state ^= state >> 27;
+    state = state.wrapping_mul(0x94D0_49BB_1331_11EB);
+    state ^= state >> 31;
+    f64::from_bits((state >> 11) | 0x3FF0_0000_0000_0000) - 1.0
+}
+
+// --- host plumbing ---------------------------------------------------------
+
+/// Resolves a relative path against the module roots the state recorded at setup;
+/// native absolute paths must exist, and relative paths accept either separator.
+fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<String> {
+    if Path::new(path).is_absolute() {
+        return Path::new(path).is_file().then(|| path.to_owned());
+    }
+    if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let relative = path.replace('\\', "/");
+    for key in ["module_dir", "module_root"] {
+        if let Some(root) = read_string(vm, state, key) {
+            let joined = Path::new(&root).join(&relative);
+            if joined.is_file() {
+                return Some(joined.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn host_state(vm: &mut Vm, function: u32) -> Result<Gc<Table>, LuaError> {
+    match vm.nat_upval(function, 0) {
+        Value::Table(state) => Ok(state),
+        _ => Err(host_error(vm, "script host state lost")),
+    }
+}
+
+fn obj_table(vm: &mut Vm, state: Gc<Table>) -> Result<Gc<Table>, LuaError> {
+    match field(vm, state, "obj") {
+        Value::Table(obj) => Ok(obj),
+        _ => Err(host_error(vm, "script host state lost")),
+    }
+}
+
+/// Reads a field by name, interning the key through the VM's string table.
+fn field(vm: &mut Vm, table: Gc<Table>, name: &str) -> Value {
+    table.get(Value::Str(vm.intern_str(name)))
+}
+
+fn set_table_field(
+    vm: &mut Vm,
+    table: Gc<Table>,
+    name: &str,
+    value: Value,
+) -> Result<(), LuaError> {
+    let key = Value::Str(vm.intern_str(name));
+    table_set(vm, table, key, value)
+}
+
+/// String-valued [`set_table_field`]: interns the value before the table borrow starts.
+fn set_table_field_str(
+    vm: &mut Vm,
+    table: Gc<Table>,
+    name: &str,
+    value: &str,
+) -> Result<(), LuaError> {
+    let value = Value::Str(vm.intern_str(value));
+    set_table_field(vm, table, name, value)
+}
+
+/// Writes into a host table the way the VM's own `set_global` does: insert through the
+/// heap, then re-gray the table so a newly written reference cannot be missed by the
+/// collector.
+fn table_set(vm: &mut Vm, table: Gc<Table>, key: Value, value: Value) -> Result<(), LuaError> {
+    // SAFETY: the exclusive &mut Vm borrow means no other live reference and no
+    // collection can run inside set().
+    let result = unsafe { table.as_mut() }.set(&mut vm.heap, key, value);
+    vm.heap.barrier_back(table.as_ptr() as *mut GcHeader);
+    result.map_err(|_| host_error(vm, "script host state overflow"))
+}
+
+fn string_arg(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Option<String> {
+    match vm.nat_arg(function, arguments, index) {
+        Value::Str(value) => Some(String::from_utf8_lossy(value.as_bytes()).into_owned()),
+        _ => None,
+    }
+}
+
+fn number_arg(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Option<f64> {
+    match vm.nat_arg(function, arguments, index) {
+        Value::Int(value) => Some(value as f64),
+        Value::Float(value) if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
+fn bool_arg(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Option<bool> {
+    // Lua's own truthiness: booleans pass through, any other value is true except
+    // nil and false. Scripts pass 0/1 flags and dialog-defaulted numbers.
+    let value = vm.nat_arg(function, arguments, index);
+    match value {
+        Value::Bool(value) => Some(value),
+        Value::Nil => None,
+        _ => Some(true),
+    }
+}
+
+/// A draw argument, or the obj field it overrides when the script omitted it.
+fn arg_or_field(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    index: u32,
+    obj: Gc<Table>,
+    name: &str,
+) -> Value {
+    match number_arg(vm, function, arguments, index) {
+        Some(value) => Value::Float(value),
+        None => field(vm, obj, name),
+    }
+}
+
+fn read_string(vm: &mut Vm, table: Gc<Table>, name: &str) -> Option<String> {
+    match field(vm, table, name) {
+        Value::Str(value) => Some(String::from_utf8_lossy(value.as_bytes()).into_owned()),
+        _ => None,
+    }
+}
+
+fn read_blend(vm: &mut Vm, table: Gc<Table>) -> ScriptBlend {
+    match read_string(vm, table, "blend").as_deref() {
+        Some("add") => ScriptBlend::Add,
+        Some("sub") | Some("subtract") => ScriptBlend::Subtract,
+        Some("mul") | Some("multiply") => ScriptBlend::Multiply,
+        Some("screen") => ScriptBlend::Screen,
+        _ => ScriptBlend::Normal,
+    }
+}
+
+fn read_target(vm: &mut Vm, table: Gc<Table>) -> ScriptDrawTarget {
+    match read_string(vm, table, "drawtarget").as_deref() {
+        Some("temp") | Some("tempbuffer") => ScriptDrawTarget::Temp,
+        _ => ScriptDrawTarget::Frame,
+    }
+}
+
+fn read_number(vm: &mut Vm, table: Gc<Table>, name: &str) -> Option<f64> {
+    match field(vm, table, name) {
+        Value::Int(value) => Some(value as f64),
+        Value::Float(value) if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
+fn read_font(
+    vm: &mut Vm,
+    font: Gc<Table>,
+    pool: &mut OutputPool,
+) -> Result<ScriptFont, ScriptDrawError> {
+    let read_int = |vm: &mut Vm, name: &str| match field(vm, font, name) {
+        Value::Int(value) => value,
+        Value::Float(value) => value as i64,
+        _ => 0,
+    };
+    Ok(ScriptFont {
+        name: pool.string(field(vm, font, "name"))?,
+        size: read_number(vm, font, "size").unwrap_or(30.0),
+        deco: read_int(vm, "deco"),
+        color: match field(vm, font, "color") {
+            Value::Int(value) => Some(value),
+            _ => None,
+        },
+        outline_color: match field(vm, font, "outline") {
+            Value::Int(value) => Some(value),
+            _ => None,
+        },
+        bold: matches!(field(vm, font, "bold"), Value::Bool(true)),
+        italic: matches!(field(vm, font, "italic"), Value::Bool(true)),
+        char_spacing: read_number(vm, font, "charspacing").unwrap_or(0.0),
+        line_spacing: read_number(vm, font, "linespacing").unwrap_or(0.0),
+    })
+}
+
+fn read_resource(
+    vm: &mut Vm,
+    resource: Gc<Table>,
+    pool: &mut OutputPool,
+) -> Result<Option<ScriptResource>, ScriptDrawError> {
+    let Some(kind) = read_string(vm, resource, "kind") else {
+        return Ok(None);
+    };
+    Ok(match kind.as_bytes() {
+        b"figure" => Some(ScriptResource::Figure {
+            name: pool.string(field(vm, resource, "name"))?,
+            color: match field(vm, resource, "color") {
+                Value::Int(value) => Some(value),
+                _ => None,
+            },
+            size: read_number(vm, resource, "size").unwrap_or(30.0),
+            line: read_number(vm, resource, "line").unwrap_or(0.0),
+            round: matches!(field(vm, resource, "round"), Value::Bool(true)),
+            aspect: read_number(vm, resource, "aspect")
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
+        }),
+        b"text" => Some(ScriptResource::Text {
+            text: pool.string(field(vm, resource, "text"))?,
+            speed: read_number(vm, resource, "speed").unwrap_or(0.0),
+            time: read_number(vm, resource, "time").unwrap_or(0.0),
+            align: match field(vm, resource, "align") {
+                Value::Int(value) => value,
+                Value::Float(value) => value as i64,
+                _ => 4,
+            },
+        }),
+        b"pixels" => {
+            let Some(data) = PixelData::from_value(field(vm, resource, "pixels")) else {
+                return Ok(None);
+            };
+            pool.pixels(&data.image)?;
+            Some(ScriptResource::Pixels(data.image))
+        }
+        b"buffer" => Some(ScriptResource::Buffer {
+            name: pool.string(field(vm, resource, "name"))?,
+        }),
+        b"image" => Some(ScriptResource::Image {
+            path: pool.string(field(vm, resource, "path"))?,
+        }),
+        _ => None,
+    })
+}
+
+/// Reads one draw's `poly` record into a quad. The runtime writes twelve corner
+/// coordinates and, when the call carried them, eight texture coordinates.
+fn read_quad(vm: &mut Vm, record: Gc<Table>) -> Option<ScriptQuad> {
+    let Value::Table(poly) = field(vm, record, "poly") else {
+        return None;
+    };
+    if !matches!(field(vm, poly, "count"), Value::Int(12)) {
+        return None;
+    }
+    let mut points = [[0.0; 3]; 4];
+    for (index, slot) in points.iter_mut().flatten().enumerate() {
+        let key = i64::try_from(index).expect("bounded by 12") + 1;
+        if let Value::Float(value) = poly.get_int(key) {
+            *slot = value;
+        }
+    }
+    let uv = match field(vm, poly, "uv") {
+        Value::Int(8) => {
+            let mut uv = [0.0; 8];
+            for (index, slot) in uv.iter_mut().enumerate() {
+                let key = i64::try_from(index).expect("bounded by 8") + 13;
+                if let Value::Float(value) = poly.get_int(key) {
+                    *slot = value;
+                }
+            }
+            Some(uv)
+        }
+        _ => None,
+    };
+    Some(ScriptQuad { points, uv })
+}
+
+fn effect_value(value: Value, pool: &mut OutputPool) -> Result<ScriptEffectValue, ScriptDrawError> {
+    Ok(match value {
+        Value::Int(value) => ScriptEffectValue::Number(value as f64),
+        Value::Float(value) => ScriptEffectValue::Number(value),
+        Value::Bool(value) => ScriptEffectValue::Bool(value),
+        _ => ScriptEffectValue::Str(pool.string(value)?),
+    })
+}
+
+/// Parses the dialog block (`name=value;name=value`) and sets each name as a global.
+///
+/// Values keep the type they carry: `true`/`false` as booleans, decimal and `0x…`
+/// numbers as numbers, and everything else as the literal string. A name with no
+/// value (`name=`) or a value the grammar cannot express stays out rather than being
+/// invented.
+fn set_dialog_globals(vm: &mut Vm, dialog: &str) -> Result<(), LuaError> {
+    for item in super::dialog_items(dialog) {
+        let Some((name, value)) = item.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        let parsed = if value.eq_ignore_ascii_case("true") {
+            Value::Bool(true)
+        } else if value.eq_ignore_ascii_case("false") {
+            Value::Bool(false)
+        } else if let Some(hex) = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .and_then(|hex| i64::from_str_radix(hex, 16).ok())
+        {
+            Value::Int(hex)
+        } else if let Ok(number) = value.parse::<f64>() {
+            if number.is_finite() {
+                Value::Float(number)
+            } else {
+                continue;
+            }
+        } else if value.len() >= 2
+            && value.starts_with('"')
+            && value.ends_with('"')
+            && !value[1..value.len() - 1].contains('"')
+        {
+            Value::Str(vm.intern_str(&value[1..value.len() - 1]))
+        } else if !value.is_empty() {
+            Value::Str(vm.intern_str(value))
+        } else {
+            continue;
+        };
+        vm.set_global(name, parsed)?;
+    }
+    Ok(())
+}
+
+fn runtime_error(vm: &mut Vm, error: &LuaError) -> ScriptDrawError {
+    let message = vm.error_text(error);
+    if let Some(api) = message.strip_prefix(UNSUPPORTED_MARKER) {
+        return ScriptDrawError::Unsupported(api.to_owned());
+    }
+    ScriptDrawError::Runtime(message)
+}
+
+fn host_error(vm: &mut Vm, message: &str) -> LuaError {
+    LuaError(Value::Str(vm.intern_str(message)))
+}
+
+fn unsupported_error(vm: &mut Vm, api: &str) -> LuaError {
+    let message = format!("{UNSUPPORTED_MARKER}{api}");
+    LuaError(Value::Str(vm.intern_str(&message)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw_points_x(quad: &super::ScriptQuad) -> [f64; 4] {
+        quad.points.each_ref().map(|point| point[0])
+    }
+
+    fn context() -> ScriptDrawContext<'static> {
+        ScriptDrawContext {
+            module_dir: None,
+            module_root: None,
+            module_encoding: None,
+            base: None,
+            camera: None,
+            pixels: None,
+            script_name: "test@sample".to_owned(),
+            tracks: &[],
+            checks: &[],
+            param: None,
+            dialog: None,
+            frame: 0,
+            totalframe: 30,
+            fps: 30.0,
+            screen: (1920, 1080),
+            layer: 1,
+            object_id: 7,
+        }
+    }
+
+    fn evaluate(body: &str) -> Result<ScriptDrawOutput, ScriptDrawError> {
+        evaluate_script_draw(body, &context(), &ScriptDrawBudget::default())
+    }
+
+    #[test]
+    fn a_figure_load_and_draw_produces_one_draw_with_the_snapshot_state() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","円",0xffffff,100)
+            obj.ox = 40.5
+            obj.rz = 90.0
+            obj.zoom = 2.0
+            obj.alpha = 0.25
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 1);
+        let draw = &output.draws[0];
+        assert_eq!(draw.transform.ox, 40.5);
+        assert_eq!(draw.transform.rz, 90.0);
+        assert_eq!(draw.transform.zoom, 2.0);
+        assert_eq!(draw.transform.alpha, 0.25);
+        assert_eq!(
+            draw.resource,
+            Some(ScriptResource::Figure {
+                name: "円".into(),
+                color: Some(0xffffff),
+                size: 100.0,
+                line: 0.0,
+                round: false,
+                aspect: 0.0,
+            })
+        );
+        // The mutation also survives in the final state, for animation callers.
+        assert_eq!(output.transform.ox, 40.5);
+    }
+
+    #[test]
+    fn draw_arguments_override_only_the_snapshot() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","四角形",0,50)
+            obj.ox = 100.0
+            obj.oy = 100.0
+            obj.draw(10, 20, 0, 4.0, 0.5, 0.0, 0.0, 45.0)
+            "#,
+        )
+        .unwrap();
+        let draw = &output.draws[0];
+        assert_eq!(draw.transform.ox, 10.0);
+        assert_eq!(draw.transform.oy, 20.0);
+        assert_eq!(draw.transform.zoom, 4.0);
+        assert_eq!(draw.transform.alpha, 0.5);
+        assert_eq!(draw.transform.rz, 45.0);
+        // The obj fields themselves are untouched by the arguments.
+        assert_eq!(output.transform.ox, 100.0);
+        assert_eq!(output.transform.oy, 100.0);
+    }
+
+    #[test]
+    fn repeated_draws_keep_order_and_mutations_apply_between_them() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","円",0xffffff,10)
+            for i = 0, 2 do
+                obj.ox = i * 32
+                obj.draw()
+            end
+            "#,
+        )
+        .unwrap();
+        let positions: Vec<f64> = output.draws.iter().map(|draw| draw.transform.ox).collect();
+        assert_eq!(positions, [0.0, 32.0, 64.0]);
+    }
+
+    #[test]
+    fn a_script_that_loads_without_drawing_still_draws_once() {
+        let output = evaluate(
+            r#"
+            obj.setfont("Meiryo", 50, 3, 0xffffff, 0x000000)
+            obj.load("text","こんにちは")
+            obj.oy = -12.0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 1);
+        assert_eq!(output.draws[0].font.size, 50.0);
+        assert_eq!(output.draws[0].font.deco, 3);
+        assert_eq!(output.draws[0].font.color, Some(0xffffff));
+        assert_eq!(output.draws[0].font.outline_color, Some(0x000000));
+        assert_eq!(
+            output.draws[0].resource,
+            Some(ScriptResource::Text {
+                text: "こんにちは".into(),
+                speed: 0.0,
+                time: 0.0,
+                align: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn a_script_that_never_loads_renders_nothing() {
+        let output = evaluate("obj.ox = 5").unwrap();
+        assert!(output.draws.is_empty());
+    }
+
+    #[test]
+    fn tracks_checks_and_param_arrive_as_obj_fields() {
+        let context = ScriptDrawContext {
+            tracks: &[("track0".to_owned(), 12.5), ("vx".to_owned(), -3.0)],
+            checks: &[("check0".to_owned(), true)],
+            param: Some("abc=3"),
+            frame: 9,
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            "assert(obj.track0 == 12.5 and obj.vx == -3.0 and obj.check0 == true and obj.param == 'abc=3')",
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        assert!(output.draws.is_empty());
+    }
+
+    #[test]
+    fn frame_time_and_screen_report_the_context() {
+        let context = ScriptDrawContext {
+            frame: 9,
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(getvalue("time")==obj.time)
+            assert(obj.frame == 9)
+            assert(obj.totalframe == 30)
+            assert(math.abs(obj.time - 0.3) < 1e-9)
+            assert(math.abs(obj.totaltime - 1.0) < 1e-9)
+            assert(obj.screen_w == 1920 and obj.screen_h == 1080)
+            assert(obj.framerate == 30.0)
+            assert(obj.layer == 1 and obj.num == 1)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn figure_load_reports_pixel_size_with_aspect() {
+        evaluate(
+            r#"
+            obj.load("figure","円",0,100,0,false,0.5)
+            assert(obj.w == 100 and obj.h == 200, obj.w .. "," .. obj.h)
+            obj.load("figure","円",0,100)
+            assert(obj.w == 200 and obj.h == 200)
+            obj.load("figure","円",0,100,0,false,-0.25)
+            assert(obj.w == 200 and obj.h == 150)
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn setoption_blend_and_drawtarget_are_recorded_per_draw() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","円",0xffffff,10)
+            obj.setoption("blend","add")
+            obj.draw()
+            obj.setoption("blend","sub")
+            obj.setoption("drawtarget","tempbuffer")
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws[0].blend, ScriptBlend::Add);
+        assert_eq!(output.draws[1].blend, ScriptBlend::Subtract);
+        assert_eq!(output.draws[1].target, ScriptDrawTarget::Temp);
+    }
+
+    #[test]
+    fn classic_numbered_blend_modes_are_snapshotted() {
+        let output = evaluate("for i=0,4 do setoption('blend',i); draw() end").unwrap();
+        assert_eq!(
+            output.draws.iter().map(|d| d.blend).collect::<Vec<_>>(),
+            [
+                ScriptBlend::Normal,
+                ScriptBlend::Add,
+                ScriptBlend::Subtract,
+                ScriptBlend::Multiply,
+                ScriptBlend::Screen
+            ]
+        );
+    }
+
+    #[test]
+    fn other_options_are_recorded_without_failing() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","円",0xffffff,10)
+            obj.setoption("billboard",true)
+            obj.setoption("antialias",false)
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 1);
+        assert_eq!(output.options.len(), 2);
+        assert_eq!(output.options[0].0.as_ref(), "billboard");
+        assert_eq!(output.options[0].1, ScriptEffectValue::Bool(true));
+    }
+
+    #[test]
+    fn named_effects_fail_instead_of_rendering_an_unfiltered_picture() {
+        let output = evaluate("obj.effect()").unwrap();
+        assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
+        assert!(matches!(evaluate("obj.effect('ぼかし','範囲',8); draw()"),
+            Err(ScriptDrawError::Unsupported(name)) if name.contains("ぼかし")));
+    }
+
+    #[test]
+    fn draw_and_transfer_snapshots_share_native_payloads() {
+        let result = evaluate("load('text',string.rep('a',262144)); for i=1,1024 do draw() end; copybuffer('tmp','obj')").unwrap();
+        let Some(ScriptResource::Text { text, .. }) = &result.draws[0].resource else {
+            panic!()
+        };
+        assert_eq!(Arc::strong_count(text), 1025);
+        let mut pool = OutputPool {
+            string_bytes: MAX_OUTPUT_STRING_BYTES,
+            ..Default::default()
+        };
+        let mut vm = Vm::sandbox(LuaVersion::Lua51).build();
+        assert!(pool.string(Value::Str(vm.intern_str("x"))).is_err());
+    }
+
+    #[test]
+    fn rand_is_deterministic_and_consistent_between_the_global_and_obj_forms() {
+        // The value is only observable through a draw, so route it through a figure size.
+        let probe = |body: &str, context: &ScriptDrawContext<'_>| match evaluate_script_draw(
+            body,
+            context,
+            &ScriptDrawBudget::default(),
+        ) {
+            Ok(output) => match output.draws[0].resource {
+                Some(ScriptResource::Figure { size, .. }) => size,
+                _ => panic!("expected a figure"),
+            },
+            Err(error) => panic!("{error}"),
+        };
+        let body = "local a = obj.rand(0,100)\nlocal b = rand(0,100)\nassert(a == b)\nobj.load(\"figure\",\"円\",0xffffff,a)";
+        let first = probe(body, &context());
+        let second = probe(body, &context());
+        assert_eq!(first, second);
+        // A different object sees a different value with the same seed rules.
+        let other = probe(
+            body,
+            &ScriptDrawContext {
+                object_id: 8,
+                ..context()
+            },
+        );
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn rand_changes_with_object_and_frame_but_shares_on_negative_seed() {
+        // The value is only observable through a draw, so route it through a figure size.
+        let value_for = |object_id: i64, frame: i32, seed: Option<f64>| {
+            let body = match seed {
+                Some(seed) => format!(
+                    "local v = obj.rand(0,100,{seed})\nobj.load(\"figure\",\"円\",0xffffff,v)"
+                ),
+                None => {
+                    "local v = obj.rand(0,100)\nobj.load(\"figure\",\"円\",0xffffff,v)".to_owned()
+                }
+            };
+            let context = ScriptDrawContext {
+                object_id,
+                frame,
+                ..context()
+            };
+            match evaluate_script_draw(&body, &context, &ScriptDrawBudget::default()) {
+                Ok(output) => match output.draws[0].resource {
+                    Some(ScriptResource::Figure { size, .. }) => size,
+                    _ => panic!("expected a figure"),
+                },
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_ne!(value_for(1, 0, None), value_for(2, 0, None));
+        assert_ne!(value_for(1, 0, None), value_for(1, 1, None));
+        // A negative seed shares the sequence across objects, as ExEdit documents.
+        assert_eq!(value_for(1, 0, Some(-5.0)), value_for(2, 0, Some(-5.0)));
+    }
+
+    #[test]
+    fn dialog_values_arrive_as_globals_with_their_types() {
+        let context = ScriptDrawContext {
+            dialog: Some("spacex=8;color=0xffffff;name=\"四边形\";flag=true;bare=unset"),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(spacex == 8)
+            assert(color == 0xffffff)
+            assert(name == "四边形")
+            assert(flag == true)
+            -- The block is Lua: a bare identifier assigns that global — nil here —
+            -- exactly as ExEdit evaluates it.
+            assert(bare == nil)
+            assert(pos == nil)
+            obj.load("figure", "円", 0xffffff, 10)
+            obj.ox = spacex
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn drawing_apis_work_without_the_obj_prefix() {
+        // lua.txt documents "obj. can be omitted" for every drawing API, and the
+        // corpus takes the offer (`drawpoly(x0,y0,…)` appears bare 46 times).
+        let output = evaluate(
+            r#"
+            load("figure", "円", 0xffffff, 40)
+            setoption("blend", "add")
+            obj.ox = 15
+            draw()
+            copybuffer("obj", "tmp")
+            draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 2);
+        assert_eq!(output.draws[0].blend, ScriptBlend::Add);
+        assert_eq!(output.draws[0].transform.ox, 15.0);
+        assert_eq!(
+            output.draws[1].resource,
+            Some(ScriptResource::Buffer { name: "obj".into() })
+        );
+    }
+
+    #[test]
+    fn drawpoly_records_the_quad_and_the_texture_coordinates() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","円",0xffffff,50)
+            obj.rz = 45.0
+            obj.drawpoly(-50,-50,0, 50,-50,0, 50,50,0, -50,50,0, 0,0, 50,0, 50,50, 0,50, 0.5)
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.draws.len(), 1);
+        let draw = &output.draws[0];
+        assert_eq!(draw.transform.rz, 45.0);
+        let quad = draw.quad.expect("quad recorded");
+        assert_eq!(quad.points[0], [-50.0, -50.0, 0.0]);
+        assert_eq!(quad.points[3], [-50.0, 50.0, 0.0]);
+        assert_eq!(quad.uv, Some([0.0, 0.0, 50.0, 0.0, 50.0, 50.0, 0.0, 50.0]));
+        // The explicit alpha replaced obj.alpha for this draw.
+        assert_eq!(draw.transform.alpha, 0.5);
+    }
+
+    #[test]
+    fn drawpoly_without_coordinates_maps_the_whole_resource() {
+        let output = evaluate(
+            r#"
+            obj.load("text","MM")
+            obj.drawpoly(-40,-10,0, 40,-10,0, 40,10,0, -40,10,0)
+            "#,
+        )
+        .unwrap();
+        let quad = output.draws[0].quad.expect("quad recorded");
+        assert!(quad.uv.is_none());
+        assert_eq!(draw_points_x(&quad), [-40.0, 40.0, 40.0, -40.0]);
+    }
+
+    #[test]
+    fn drawpoly_table_forms_and_partial_coordinates_fail_instead_of_approximating() {
+        for body in [
+            "obj.drawpoly({0,0,0, 1,0,0, 1,1,0, 0,1,0})",
+            "obj.drawpoly(0,0,0, 1,0,0, 1,1,0, 0,1,0, 0,0)",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copybuffer_into_the_object_switches_the_resource_to_the_buffer() {
+        let output = evaluate(
+            r#"
+            obj.setoption("drawtarget","tempbuffer")
+            obj.load("figure","円",0xffffff,20)
+            obj.draw()
+            obj.copybuffer("obj","tmp")
+            obj.setoption("drawtarget","framebuffer")
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        // The first draw went to the virtual buffer; after the copy the object image
+        // is that buffer, so the second draw stamps it onto the frame.
+        assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
+        assert_eq!(
+            output.draws[1].resource,
+            Some(ScriptResource::Buffer { name: "obj".into() })
+        );
+        assert_eq!(output.draws[1].target, ScriptDrawTarget::Frame);
+    }
+
+    #[test]
+    fn copybuffer_from_the_object_records_a_transfer_with_the_snapshot() {
+        let output = evaluate(
+            r#"
+            obj.load("figure","四角形",0xffffff,10)
+            obj.draw()
+            obj.copybuffer("cache:org","obj")
+            "#,
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 1);
+        let op = &output.buffer_ops[0];
+        assert_eq!(op.after_draw, 1);
+        assert_eq!(
+            op.transfer,
+            ScriptBufferTransfer::BufferFromResource {
+                destination: "cache:org".into(),
+                resource: Some(ScriptResource::Figure {
+                    name: "四角形".into(),
+                    color: Some(0xffffff),
+                    size: 10.0,
+                    line: 0.0,
+                    round: false,
+                    aspect: 0.0,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn loading_the_tempbuffer_selects_it_as_the_resource() {
+        let output = evaluate(
+            r#"
+            obj.load("tempbuffer")
+            obj.draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws[0].resource,
+            Some(ScriptResource::Buffer { name: "tmp".into() })
+        );
+    }
+
+    #[test]
+    fn getvalue_reads_the_base_transform_in_its_own_units() {
+        let base = super::ScriptBaseValues {
+            x: 120.0,
+            y: -40.0,
+            rz: 45.0,
+            zoom: 250.0,
+            alpha: 0.5,
+            ..super::ScriptBaseValues::default()
+        };
+        let context = ScriptDrawContext {
+            base: Some(&base),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.x==120 and obj.y==-40 and obj.z==0)
+            assert(obj.getvalue("x") == 120)
+            assert(obj.getvalue("y") == -40)
+            assert(obj.getvalue("rz") == 45)
+            -- getvalue's zoom is 100-based, unlike obj.zoom's 1.0.
+            assert(obj.getvalue("zoom") == 250)
+            assert(obj.getvalue("alpha") == 0.5)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getvalue_reads_trackbars_by_index_and_name() {
+        let context = ScriptDrawContext {
+            tracks: &[("track0".to_owned(), 3.5), ("speed".to_owned(), 12.0)],
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue(0) == 3.5)
+            assert(obj.getvalue("track.speed") == 12)
+            -- A value the object does not carry reads as nil.
+            assert(obj.getvalue(3) == nil)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn time_and_duration_follow_sub_one_fps_scenes() {
+        let slow = ScriptDrawContext {
+            frame: 1,
+            totalframe: 3,
+            fps: 0.5,
+            ..context()
+        };
+        evaluate_script_draw(
+            "assert(obj.time == 2 and obj.totaltime == 6 and obj.framerate == 0.5)",
+            &slow,
+            &Default::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getvalue_with_a_time_samples_the_keyframed_curve() {
+        let points = |values: [(i64, f64, &str); 3]| {
+            values
+                .into_iter()
+                .map(|(frame, value, interp)| {
+                    serde_json::json!({"frame": frame, "value": value, "interp": interp})
+                })
+                .collect::<Arc<[_]>>()
+        };
+        let base = super::ScriptBaseValues {
+            x: 40.0,
+            curve: BTreeMap::from([(
+                "x".to_owned(),
+                super::ScriptCurve {
+                    fps: 30.0,
+                    expression: None,
+                    points: points([
+                        (0, 0.0, "linear"),
+                        (30, 100.0, "linear"),
+                        (60, 200.0, "linear"),
+                    ]),
+                },
+            )])
+            .into(),
+            ..super::ScriptBaseValues::default()
+        };
+        let linear_context = ScriptDrawContext {
+            base: Some(&base),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue("x", 0.0) == 0)
+            assert(obj.getvalue("x", 0.5) == 50)
+            assert(obj.getvalue("x", 1.5) == 150)
+            assert(obj.getvalue("x", 3.0) == 200)
+            assert(obj.getvalue("x", 1e9) == 200)
+            assert(obj.getvalue("x", 1e308) == 200)
+            assert(obj.getvalue("x", -1e308) == 0)
+            assert(obj.getvalue("x", -1.0) == 0)
+            -- An unanimated field reads its constant at any time.
+            assert(obj.getvalue("y", 1.0) == 0)
+            obj.load("figure", "円", 0xffffff, 10)
+            "#,
+            &linear_context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        // A held segment keeps its value: the picture shows 0 until frame 30, so the
+        // query must not invent the linear midpoint.
+        let held = super::ScriptBaseValues {
+            curve: BTreeMap::from([(
+                "x".to_owned(),
+                super::ScriptCurve {
+                    fps: 30.0,
+                    expression: None,
+                    points: points([
+                        (0, 0.0, "none"),
+                        (30, 100.0, "linear"),
+                        (60, 200.0, "linear"),
+                    ]),
+                },
+            )])
+            .into(),
+            ..super::ScriptBaseValues::default()
+        };
+        let held_context = ScriptDrawContext {
+            base: Some(&held),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(obj.getvalue("x", 0.5) == 0)
+            assert(obj.getvalue("x", 1.0) == 100)
+            "#,
+            &held_context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn effect_pairs_layer_targets_and_sections_fail_by_name() {
+        for body in [
+            "obj.getvalue(\"x\", 0.5, 0)",
+            "obj.getvalue(\"ぼかし\", \"範囲\")",
+            "getvalue(0,0.5)",
+            "getvalue('track.speed',0.5)",
+            "getvalue('x','item')",
+            "obj.getvalue(\"pos\")",
+            "obj.getvalue(\"layer7.x\")",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_loads_resolve_against_the_script_directory() {
+        let dir = std::env::temp_dir().join("freya-draw-test-image");
+        std::fs::create_dir_all(dir.join("texture")).unwrap();
+        std::fs::write(
+            dir.join("texture/dot.png"),
+            b"not really a png, path resolution only",
+        )
+        .unwrap();
+        let context = ScriptDrawContext {
+            module_dir: Some(&dir),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            "assert(obj.load(\"image\", \"texture\\\\dot.png\") == true)\nobj.draw()",
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws[0].resource,
+            Some(ScriptResource::Image {
+                path: dir
+                    .join("texture/dot.png")
+                    .to_string_lossy()
+                    .as_ref()
+                    .into(),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_image_reports_failure_and_clears_previous_resource() {
+        let output = evaluate(
+            r#"
+            load('figure','circle',0,10)
+            assert(not load('image','missing.png'))
+            assert(obj.w==0 and obj.h==0)
+        "#,
+        )
+        .unwrap();
+        assert!(output.draws.is_empty());
+    }
+
+    #[test]
+    fn setanchor_succeeds_as_an_editor_affordance() {
+        evaluate("obj.setanchor(\"track\", 2)").unwrap();
+    }
+
+    #[test]
+    fn frame_and_region_buffer_access_fail_instead_of_inventing_content() {
+        for body in [
+            "obj.copybuffer(\"obj\",\"frm\")",
+            "obj.copybuffer(\"tmp\",\"framebuffer\")",
+            "obj.copybuffer(\"framebuffer\",\"obj\")",
+            "obj.load(\"tempbuffer\", 0, 0, 100, 100)",
+            "obj.copybuffer(\"obj\",\"image:x.png\")",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn getoption_reports_the_camera_script_name_and_sections() {
+        let context = ScriptDrawContext {
+            camera: Some(ScriptCamera {
+                x: 12.0,
+                y: -8.0,
+                z: 900.0,
+                tx: 1.0,
+                ty: 2.0,
+                tz: 3.0,
+                roll: 15.0,
+                fov: 30.0,
+            }),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            local cam = obj.getoption("camera_param")
+            assert(cam.rz==15 and math.abs(cam.ux^2+cam.uy^2+cam.uz^2-1)<1e-8)
+            assert(cam.x == 12 and cam.y == -8 and cam.z == 900)
+            assert(cam.tx == 1 and cam.tz == 3 and cam.fov == 30)
+            assert(obj.getoption("script_name") == "test@sample")
+            assert(obj.getoption("section_num") == 1)
+            obj.load("figure", "円", 0xffffff, 10)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getoption_without_a_camera_returns_an_empty_table() {
+        evaluate_script_draw(
+            r#"
+            local cam = obj.getoption("camera_param")
+            assert(next(cam) == nil)
+            obj.load("figure", "円", 0xffffff, 10)
+            "#,
+            &context(),
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unsupported_getoption_queries_fail_by_name() {
+        for body in [
+            "obj.getoption(\"gui\")",
+            "obj.getoption(\"multi_object\")",
+            "obj.getoption(\"script_name\", 1)",
+            "obj.getoption(\"track_mode\", \"vx\")",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(_)),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_table_literals_arrive_as_lua_tables() {
+        let context = ScriptDrawContext {
+            dialog: Some("pos={-100,-100,0, 100,-100,0, 100,100,0, -100,100,0}; size=25"),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(pos[1] == -100)
+            assert(pos[10] == -100)
+            assert(#pos == 12)
+            assert(size == 25)
+            obj.load("figure", "円", 0xffffff, size)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dialog_locals_reach_the_script_body() {
+        // ExEdit writes checkbox defaults as `local` declarations in the dialog
+        // block (e.g. --dialog:辅助/chk,local P_VIEW=1); the body reads them, so
+        // the block has to run as part of the body, not beside it.
+        let context = ScriptDrawContext {
+            dialog: Some("local P_VIEW=1; local scale={2,4,8}"),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            assert(P_VIEW == 1)
+            assert(scale[2] == 4)
+            obj.load("figure", "円", 0xffffff, scale[P_VIEW])
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pixel_apis_ask_for_pixels_then_serve_them_on_the_retry() {
+        // First pass without pixels: the marker error the rasterizer turns into a
+        // retry with the object image rasterized.
+        let error = evaluate("obj.getpixel()").unwrap_err();
+        assert!(matches!(error, ScriptDrawError::NeedsPixels { .. }));
+
+        // Retry with a 2x2 image: a red pixel at (1,0), transparent elsewhere.
+        let pixels = super::ScriptPixels {
+            width: 2,
+            height: 2,
+            rgba: vec![0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let context = ScriptDrawContext {
+            pixels: Some(pixels),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+            local w, h = obj.getpixel()
+            assert(w == 2 and h == 2)
+            local col, a = obj.getpixel(1, 0)
+            assert(col == 0xff0000 and a == 1.0)
+            local r, g, b, al = obj.getpixel(1, 0, "rgb")
+            assert(r == 255 and g == 0 and b == 0 and al == 255)
+            -- Out of range reads transparent.
+            local c2, a2 = obj.getpixel(9, 9)
+            assert(c2 == 0 and a2 == 0)
+            local data, dw, dh = obj.getpixeldata()
+            assert(dw == 2 and dh == 2)
+            assert(data[5] == 255 and data[8] == 255)
+            obj.load("figure", "円", 0xffffff, 10)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pixel_views_are_isolated_and_never_reused_after_reload() {
+        let ctx = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 255, 255],
+            }),
+            ..context()
+        };
+        let err = evaluate_script_draw(
+            r#"
+            load('figure','circle',255,1)
+            local a=getpixeldata('alloc'); local b=getpixeldata(); local c=getpixeldata('work')
+            assert(a[3]==255 and c[3]==0)
+            a[1]=500; assert(b[1]==0); putpixeldata(a); a[1]=0
+            pixeloption('type','rgb'); local r,g,b,alpha=getpixel(0,0)
+            assert(r==255 and b==255 and alpha==255)
+            load('figure','circle',0,1); getpixel()
+        "#,
+            &ctx,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err,ScriptDrawError::Unsupported(ref msg) if msg.contains("multiple")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn full_hd_pixel_roundtrip() {
+        let context = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 1920,
+                height: 1080,
+                rgba: vec![0; 1920 * 1080 * 4],
+            }),
+            ..context()
+        };
+        evaluate_script_draw(
+            r#"
+          local d,w,h=getpixeldata()
+          assert(w==1920 and h==1080 and d[w*h*4]==0)
+          d[w*h*4]=255
+          putpixeldata(d)
+          local _,a=getpixel(w-1,h-1)
+          assert(a==1)
+        "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn putpixeldata_writes_record_for_the_rasterizer() {
+        let pixels = super::ScriptPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        let context = ScriptDrawContext {
+            pixels: Some(pixels),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            "local data = obj.getpixeldata()\nfor i = 1, 3 do data[i] = 255 end\nobj.putpixeldata(data)",
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        let Some(ScriptResource::Pixels(image)) = &output.draws[0].resource else {
+            panic!("no pixels")
+        };
+        assert_eq!(image.rgba, [255; 4]);
+    }
+
+    #[test]
+    fn unsupported_pixel_destinations_never_overwrite_the_object() {
+        for script in [
+            "putpixeldata('tempbuffer',{},1,1)",
+            "putpixeldata({},'tempbuffer')",
+            "pixeloption('put','frm')",
+        ] {
+            assert!(matches!(
+                evaluate(script),
+                Err(ScriptDrawError::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_dialog_block_that_is_not_valid_lua_still_sets_its_parseable_values() {
+        let context = ScriptDrawContext {
+            dialog: Some("count=4; broken=?"),
+            ..context()
+        };
+        // `?` fails to compile, so the block falls back to the typed parse and the
+        // plain number still arrives.
+        evaluate_script_draw(
+            r#"
+            assert(count == 4)
+            obj.load("figure", "円", 0xffffff, count)
+            "#,
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
+        for body in [
+            "obj.load(\"text.layout\",\"x\")",
+            "obj.mes(\"hello\")",
+            "mes('hello')",
+            "getaudio()",
+        ] {
+            let error = evaluate(body).unwrap_err();
+            assert!(
+                matches!(error, ScriptDrawError::Unsupported(ref api) if !api.is_empty()),
+                "{body} -> {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_error_is_reported_as_runtime() {
+        let error = evaluate("error('script broke')").unwrap_err();
+        assert!(
+            matches!(error, ScriptDrawError::Runtime(message) if message.contains("script broke"))
+        );
+    }
+
+    #[test]
+    fn the_budget_is_shared_and_a_runaway_script_spends_it() {
+        let budget = ScriptDrawBudget::new(1000);
+        let error = evaluate_script_draw("while true do end", &context(), &budget).unwrap_err();
+        assert_eq!(error, ScriptDrawError::Budget);
+        assert!(budget.remaining() <= 0);
+        let error = evaluate_script_draw("obj.ox = 1", &context(), &budget).unwrap_err();
+        assert_eq!(error, ScriptDrawError::Budget);
+    }
+
+    #[test]
+    fn dynamic_compilation_and_error_traps_stay_absent() {
+        // pcall/xpcall and math.random read as nil, so the first assertion passes. The
+        // bare `load` global is obj.load's alias — a controlled native that loads a
+        // resource — while the standard library's compiler entry points stay absent:
+        // a script cannot compile new code or catch its budget error.
+        evaluate(
+            "assert(not pcall and not xpcall and not math.random and type(load) == 'function')",
+        )
+        .unwrap();
+        // loadstring and the compiler half of `load` (a string argument compiles
+        // source) are the escape the sandbox must not offer: `load("while true")`
+        // fails because obj.load expects a resource kind, not source text.
+        let error = evaluate("load(\"while true do end\")").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ScriptDrawError::Runtime(_) | ScriptDrawError::Unsupported(_)
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn require_resolves_modules_from_the_script_directory() {
+        let dir = std::env::temp_dir().join("freya-draw-test-module");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("probe.lua"), b"return { value = 42 }").unwrap();
+        let context = ScriptDrawContext {
+            module_dir: Some(&dir),
+            ..context()
+        };
+        evaluate_script_draw(
+            "local probe = require('probe')\nassert(probe.value == 42)",
+            &context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+    }
+}

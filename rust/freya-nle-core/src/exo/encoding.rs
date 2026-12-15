@@ -37,7 +37,7 @@ impl TextEncoding {
         }
     }
 
-    pub(super) fn legacy_code_page(self) -> Option<i64> {
+    pub fn legacy_code_page(self) -> Option<i64> {
         match self {
             Self::ShiftJis => Some(932),
             Self::Gbk => Some(936),

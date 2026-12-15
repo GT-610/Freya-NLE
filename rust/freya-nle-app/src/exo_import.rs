@@ -20,8 +20,9 @@ use freya_nle_core::api::{
     ClipDocument, EffectDocument, EffectMetadata, ProjectDocument, SceneDocument,
 };
 use freya_nle_core::exo::{
-    DialogKind, ExoFile, ExoFilter, ExoObject, MotionBudget, MotionContext, MotionSample,
-    ScriptEntry, TextEncoding, TrackValue, evaluate_motion,
+    DialogKind, ExoFile, ExoFilter, ExoObject, MAX_SCRIPT_BODY_BYTES, MotionBudget, MotionContext,
+    MotionSample, ScriptEntry, TextEncoding, TrackValue, dialog_items, evaluate_motion,
+    is_dialog_literal,
 };
 use serde_json::{Map, Value, json};
 use std::{cell::Cell, collections::BTreeMap};
@@ -39,7 +40,9 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// cap keeps a malformed or hostile path from allocating without bound.
 pub const MAX_OBJECT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Bounds the optional script descriptions copied into placeholders in one import.
+/// Charge each embedded copy, even when multiple objects refer to the same file.
+const SCRIPT_SOURCE_BUDGET: usize = 16 * 1024 * 1024;
+/// Bounds optional descriptions across running scripts and placeholders.
 const SCRIPT_METADATA_BUDGET: usize = 8 * 1024 * 1024;
 
 /// Reads and parses an AviUtl object file from disk.
@@ -97,6 +100,10 @@ pub struct ImportReport {
     pub objects: usize,
     /// Objects whose own filter was translated rather than preserved.
     pub translated: usize,
+    /// Enabled custom objects and animation effects with stored script bodies.
+    pub scripts: usize,
+    /// Disabled scripts with bodies that can be re-enabled without reimporting.
+    pub disabled_scripts: usize,
     /// Filters and objects preserved as disabled placeholders. This counts items, not
     /// objects: one translated object can carry several preserved filters.
     pub placeholders: usize,
@@ -107,11 +114,19 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    fn record_script(&mut self, effect: &EffectDocument) {
+        if effect.enabled {
+            self.scripts += 1;
+        } else {
+            self.disabled_scripts += 1;
+        }
+    }
+
     /// One-line summary suitable for the status bar.
     pub fn summary(&self) -> String {
         let mut summary = format!(
-            "Imported {} object(s): {} with a translated object, {} item(s) preserved",
-            self.objects, self.translated, self.placeholders
+            "Imported {} object(s): {} translated, {} enabled ExEdit script(s), {} disabled script(s), {} item(s) preserved",
+            self.objects, self.translated, self.scripts, self.disabled_scripts, self.placeholders
         );
         if !self.notes.is_empty() {
             summary.push_str(&format!(", {} note(s)", self.notes.len()));
@@ -189,12 +204,15 @@ pub fn plan_import_with_scripts(
     placement: ImportPlacement,
 ) -> ImportOutcome {
     let mut outcome = ImportOutcome::default();
+    let disabled_bytes = scripts.map_or(0, |catalog| disabled_script_allowance(file, catalog));
     let context = ImportContext {
         encoding: file.encoding,
         fps: file.header.fps(),
         scripts,
         motion_budget: MotionBudget::default(),
         motion_fallbacks: Cell::new(0),
+        script_source_remaining: Cell::new(SCRIPT_SOURCE_BUDGET - disabled_bytes),
+        disabled_source_remaining: Cell::new(disabled_bytes),
         script_metadata: ScriptMetadataBudget {
             remaining: Cell::new(SCRIPT_METADATA_BUDGET),
             omitted: Cell::new(0),
@@ -234,7 +252,7 @@ pub fn plan_import_with_scripts(
     outcome.report.script_descriptions_omitted = omitted;
     if omitted > 0 {
         warnings.push(format!(
-            "ExEdit script descriptions omitted from {omitted} placeholder(s) due to the import metadata limit; original values were kept"
+            "ExEdit script descriptions omitted from {omitted} script-backed item(s) due to the import metadata limit; original values were kept"
         ));
     }
     let fallbacks = context.motion_fallbacks.get();
@@ -308,8 +326,6 @@ fn translate_object(
 
     let display = object_filter.display_name();
     let mut effects = Vec::new();
-    // The script catalog is consulted only for placeholders; a translated object has a
-    // catalogue entry whose parameters already carry labels and ranges.
     let object_placeholder = || context.placeholder(object_filter);
     let (clip_type, object_effect) = match figure_shape(object_filter, catalog, &context) {
         Some((clip_type, effect)) => {
@@ -331,22 +347,24 @@ fn translate_object(
                     (placeholder_type(display), object_placeholder())
                 }
             },
-            None => {
-                report.placeholders += 1;
-                report
-                    .notes
-                    .push(placeholder_note(display, object_filter.script_name()));
-                (placeholder_type(display), object_placeholder())
-            }
+            None => match context.running_script(object_filter, "aviutl_script") {
+                Ok(effect) => {
+                    report.record_script(&effect);
+                    ("aviutl_script".to_owned(), effect)
+                }
+                Err(note) => {
+                    report.placeholders += 1;
+                    report.notes.push(note);
+                    (placeholder_type(display), object_placeholder())
+                }
+            },
         },
     };
 
     // ExEdit stores the drawing/transform filter last; everything between the object and it
     // is an effect in evaluation order.
     let filters = &object.filters;
-    let drawing_index = filters
-        .iter()
-        .rposition(|filter| is_drawing_filter(filter.display_name()));
+    let drawing_index = drawing_index(filters);
     let effect_end = drawing_index.unwrap_or(filters.len());
     // ExEdit appends these itself; they carry no artist intent and translating them would add
     // a filter AviUtl never showed in the object's stack.
@@ -638,11 +656,17 @@ fn translate_filter(
 ) -> EffectDocument {
     let display = filter.display_name();
     let Some(mapping): Option<&FilterMapping> = filter_mapping(display) else {
-        report.placeholders += 1;
-        report
-            .notes
-            .push(placeholder_note(display, filter.script_name()));
-        return context.placeholder(filter);
+        return match context.running_script(filter, "aviutl_anm_script") {
+            Ok(effect) => {
+                report.record_script(&effect);
+                effect
+            }
+            Err(note) => {
+                report.placeholders += 1;
+                report.notes.push(note);
+                context.placeholder(filter)
+            }
+        };
     };
     let Some(metadata) = catalog.find(mapping.effect_id) else {
         report.placeholders += 1;
@@ -808,6 +832,97 @@ impl ScriptMetadataBudget {
     }
 }
 
+/// Composes the `--dialog` value block an ExEdit object carries: every dialog
+/// variable with the value the object file stored, or the entry's declared default
+/// when it stored none. ExEdit sets these as globals before the script runs.
+///
+/// Only literal defaults apply, including nested Lua tables. Calls and computed
+/// expressions are not defaults; an explicit stored value takes precedence.
+pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
+    if entry.dialog.is_empty() {
+        return None;
+    }
+    let stored = filter
+        .script_parameter()
+        .map(parse_dialog_values)
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for dialog in &entry.dialog {
+        if dialog.lua_name.is_empty() || !seen.insert(dialog.lua_name.clone()) {
+            continue;
+        }
+        let value = stored
+            .get(&dialog.lua_name)
+            .cloned()
+            .or_else(|| literal_default(&dialog.default));
+        if let Some(value) = value {
+            items.push(format!("{}={}", dialog.lua_name, value));
+        }
+    }
+    // Values the file stored for names the entry does not declare still reach the
+    // script; ExEdit sets the whole stored block, not just the declared part.
+    for (name, value) in &stored {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        items.push(format!("{name}={value}"));
+    }
+    // A trailing Lua line comment must end before the next assignment.
+    (!items.is_empty()).then(|| items.join(";\n"))
+}
+
+/// Splits a stored dialog block into its name/value pairs.
+///
+/// A stored name may carry the `local` keyword ExEdit writes for checkbox defaults
+/// (`local P_VIEW=0`); the entry declares the variable as `P_VIEW`, so the keyword
+/// is stripped for the match rather than leaving the stored value unreachable.
+fn parse_dialog_values(block: &str) -> BTreeMap<String, String> {
+    dialog_items(block)
+        .filter_map(|item| item.split_once('='))
+        .map(|(name, value)| {
+            let name = name
+                .trim()
+                .strip_prefix("local ")
+                .unwrap_or_else(|| name.trim());
+            (name.to_owned(), value.trim().to_owned())
+        })
+        .collect()
+}
+
+/// The literal form of a dialog default, kept as ExEdit would store it.
+fn literal_default(default: &str) -> Option<String> {
+    let trimmed = default.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Numbers and colours keep their written form; booleans normalize.
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed
+        .strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.parse::<f64>().is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.starts_with(['{', '\'', '"', '[']) && is_dialog_literal(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !trimmed.chars().all(|c| c == '.')
+    {
+        // The accepted bare alphabet excludes escapes and quote characters.
+        return Some(format!("\"{trimmed}\""));
+    }
+    None
+}
+
 /// Serializes a script entry's parameter model for the placeholder's `exoScriptParams`.
 ///
 /// Every control carries its Lua name (how the object file stores the value), its label,
@@ -904,12 +1019,59 @@ fn capture_source_entries(effect: &mut EffectDocument, filter: &ExoFilter) {
     }
 }
 
+fn script_source<'a>(
+    scripts: &'a ScriptCatalog,
+    filter: &ExoFilter,
+    id: &str,
+) -> Option<(&'a ScriptEntry, &'a str, &'a std::path::Path)> {
+    match (id, filter.display_name()) {
+        ("aviutl_script", "カスタムオブジェクト" | "自定义物件" | "自訂物件") => {
+            scripts.object_script(filter)
+        }
+        ("aviutl_anm_script", "アニメーション効果" | "动画效果" | "動畫效果") => {
+            scripts.animation_script(filter)
+        }
+        _ => None,
+    }
+}
+
+fn drawing_index(filters: &[ExoFilter]) -> Option<usize> {
+    filters
+        .iter()
+        .rposition(|filter| is_drawing_filter(filter.display_name()))
+}
+
+/// Reserve the enabled bodies in import order without copying source or changing
+/// the order in which metadata, motion and diagnostics are produced.
+fn disabled_script_allowance(file: &ExoFile, scripts: &ScriptCatalog) -> usize {
+    let mut free = SCRIPT_SOURCE_BUDGET;
+    for object in &file.objects {
+        let end = drawing_index(&object.filters).unwrap_or(object.filters.len());
+        for (index, filter) in object.filters.iter().take(end).enumerate() {
+            let id = if index == 0 {
+                "aviutl_script"
+            } else {
+                "aviutl_anm_script"
+            };
+            if !filter.is_disabled()
+                && let Some((_, body, _)) = script_source(scripts, filter, id)
+                && body.len() <= MAX_SCRIPT_BODY_BYTES.min(free)
+            {
+                free -= body.len();
+            }
+        }
+    }
+    free
+}
+
 struct ImportContext<'a> {
     encoding: TextEncoding,
     fps: f64,
     scripts: Option<&'a ScriptCatalog>,
     motion_budget: MotionBudget,
     motion_fallbacks: Cell<usize>,
+    script_source_remaining: Cell<usize>,
+    disabled_source_remaining: Cell<usize>,
     script_metadata: ScriptMetadataBudget,
 }
 
@@ -927,6 +1089,91 @@ impl FilterContext<'_> {
             .and_then(|scripts| scripts.resolve_filter(filter))
             .and_then(|entry| self.import.script_metadata.describe(entry));
         placeholder_effect(filter, description)
+    }
+
+    /// Keep an unresolved or over-budget entry inspectable, with the actual reason.
+    fn running_script(&self, filter: &ExoFilter, id: &str) -> Result<EffectDocument, String> {
+        let display = filter.display_name();
+        let missing = || placeholder_note(display, filter.script_name());
+        let scripts = self.import.scripts.ok_or_else(missing)?;
+        let (entry, body, directory) = script_source(scripts, filter, id).ok_or_else(missing)?;
+        let rejected = |reason: &str| {
+            format!(
+                "{display}: ExEdit script {} {reason}, preserved as a disabled placeholder",
+                filter.script_name().unwrap_or_default()
+            )
+        };
+        if body.len() > MAX_SCRIPT_BODY_BYTES {
+            return Err(rejected(&format!(
+                "exceeds the {MAX_SCRIPT_BODY_BYTES}-byte script body limit"
+            )));
+        }
+        let allowance = if filter.is_disabled() {
+            &self.import.disabled_source_remaining
+        } else {
+            &self.import.script_source_remaining
+        };
+        let remaining = allowance
+            .get()
+            .checked_sub(body.len())
+            .ok_or_else(|| rejected("exceeds the aggregate script source budget"))?;
+        allowance.set(remaining);
+        let mut effect = placeholder_effect(filter, self.import.script_metadata.describe(entry));
+        effect.id = id.to_owned();
+        effect.enabled = !filter.is_disabled();
+        let params = &mut effect.params;
+        params.insert("scriptBody".to_owned(), Value::from(body));
+        if let Some(dialog) = compose_dialog(entry, filter) {
+            params.insert("scriptDialog".to_owned(), Value::from(dialog));
+        }
+        params.insert(
+            "scriptModuleDir".to_owned(),
+            Value::from(directory.to_string_lossy().into_owned()),
+        );
+        if let Some(root) = scripts.module_root() {
+            params.insert(
+                "scriptModuleRoot".to_owned(),
+                Value::from(root.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(code_page) = scripts
+            .classic_encoding()
+            .and_then(TextEncoding::legacy_code_page)
+        {
+            params.insert("scriptModuleCodePage".to_owned(), Value::from(code_page));
+        }
+        // Descriptions are optional. The editable defaults must survive even when
+        // their labels and ranges no longer fit the metadata budget.
+        for track in &entry.tracks {
+            if track.lua_name.starts_with("track") {
+                params.insert(track.lua_name.clone(), number(track.default));
+            }
+        }
+        for check in &entry.checks {
+            if check.lua_name.starts_with("check") {
+                params.insert(check.lua_name.clone(), Value::Bool(check.default));
+            }
+        }
+        for (key, value) in &filter.entries {
+            if key.starts_with("track")
+                && let Some(track) = TrackValue::parse(value)
+            {
+                let motion = self.motion(&track, true);
+                write_track(
+                    &mut effect,
+                    key,
+                    &track,
+                    &motion,
+                    self.duration,
+                    std::convert::identity,
+                );
+            } else if key.starts_with("check")
+                && let Some(flag) = ExoFilter::parse_check(value)
+            {
+                effect.params.insert(key.clone(), Value::Bool(flag));
+            }
+        }
+        Ok(effect)
     }
 
     fn motion(&self, track: &TrackValue, scalar: bool) -> ImportedMotion {
@@ -1668,6 +1915,8 @@ mod tests {
         let report = ImportReport {
             objects: 3,
             translated: 2,
+            scripts: 0,
+            disabled_scripts: 0,
             placeholders: 1,
             script_descriptions_omitted: 0,
             notes: vec![
@@ -2132,9 +2381,156 @@ mod tests {
     }
 
     #[test]
+    fn script_source_limits_preserve_excess_objects_and_effects() {
+        let package = tempfile::tempdir().unwrap();
+        let body = "-".repeat(MAX_SCRIPT_BODY_BYTES);
+        std::fs::write(package.path().join("full.obj"), &body).unwrap();
+        std::fs::write(package.path().join("over.anm"), format!("{body}\n")).unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let fits = SCRIPT_SOURCE_BUDGET / MAX_SCRIPT_BODY_BYTES;
+        let mut data = "[exedit]\n".to_owned();
+        for i in 0..=fits {
+            data.push_str(&format!("[{i}]\nstart={f}\nend={f}\nlayer=1\n[{i}.0]\n_name=カスタムオブジェクト\nname=full\ntrack0=12\n", f=i+1));
+            if i == 0 {
+                data.push_str("[0.1]\n_name=アニメーション効果\nname=over\ncheck0=1\n");
+            }
+        }
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, fits);
+        assert_eq!(outcome.report.placeholders, 2);
+        let notes = outcome.report.notes.join(" ");
+        assert!(
+            notes.contains("script body limit") && notes.contains("aggregate script source budget")
+        );
+        let placeholders: Vec<_> = outcome
+            .clips
+            .iter()
+            .flat_map(|c| &c.effects)
+            .filter(|e| e.id == PLACEHOLDER_ID)
+            .collect();
+        assert_eq!(placeholders.len(), 2);
+        assert!(
+            placeholders
+                .iter()
+                .all(|e| !e.enabled && !e.params.contains_key("scriptBody"))
+        );
+        assert_eq!(placeholders[0].params["exoChecks"]["check0"], "1");
+        assert_eq!(placeholders[1].params["exoTracks"]["track0"], "12");
+    }
+
+    #[test]
+    fn enabled_animation_takes_priority_over_earlier_disabled_objects() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("full.obj"),
+            "-".repeat(MAX_SCRIPT_BODY_BYTES),
+        )
+        .unwrap();
+        std::fs::write(package.path().join("move.anm"), "obj.ox=2").unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let count = SCRIPT_SOURCE_BUDGET / MAX_SCRIPT_BODY_BYTES;
+        let mut data = "[exedit]\n".to_owned();
+        for i in 0..count {
+            data.push_str(&format!("[{i}]\nstart={f}\nend={f}\nlayer=1\n[{i}.0]\n_name=カスタムオブジェクト\nname=full\n_disable=1\ntrack0=12\n", f=i+1));
+        }
+        data.push_str(&format!(
+            "[{}.1]\n_name=アニメーション効果\nname=move\n",
+            count - 1
+        ));
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.placeholders, 1);
+        assert_eq!(outcome.report.scripts, 1);
+        assert_eq!(outcome.report.disabled_scripts, count - 1);
+        assert!(outcome.report.summary().contains("1 enabled ExEdit script"));
+        let last = &outcome.clips.last().unwrap().effects;
+        assert_eq!(last[0].params["scriptBody"], "obj.ox=2");
+        assert!(last[0].enabled);
+        assert_eq!(last[1].id, PLACEHOLDER_ID);
+        assert_eq!(last[1].params["exoTracks"]["track0"], "12");
+        assert!(!last[1].enabled);
+    }
+
+    #[test]
+    fn dialog_defaults_exclude_computed_values() {
+        for value in [
+            "{fn()}",
+            "{1 + 2}",
+            "{[key]=1}",
+            "{}, {}",
+            "{}; call()",
+            "'a' .. 'b'",
+        ] {
+            assert_eq!(literal_default(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn declared_defaults_and_stored_dialog_strings_reach_lua() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("settings.obj"),
+            r#"--track0:Size,1,100,20
+--check0:Visible,1
+--dialog:Artist's style,style=plain;Title,title="default";Options,options={1;2};Size,size={1;2;bounds={min=-4;max=5};[4]="a;b"}
+--dialog:A,a={} -- note
+--dialog:B,b=2
+assert(type(a) == "table" and b == 2)
+assert(style == "plain" and title == "a;b" and options[2] == "c;d")
+assert(size[2] == 2 and size.bounds.min == -4 and size[4] == "a;b")
+assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
+"#,
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let file = ExoFile::parse("[exedit]\n[0]\nstart=1\nend=30\nlayer=1\n[0.0]\n_name=カスタムオブジェクト\nname=settings\ncheck0=invalid\nparam=title=\"a;b\";options={1;[=[c;d]=]}\n".as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let mut document = empty_project();
+        document.clips = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &document,
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        )
+        .clips;
+        let mut plan =
+            freya_nle_core::api::SceneRenderPlan::from_document(&document, document.scenes[0].id)
+                .unwrap();
+        let frame = plan.evaluate(0);
+        frame.layers[0]
+            .script
+            .as_ref()
+            .unwrap()
+            .evaluate(&Default::default())
+            .unwrap();
+    }
+
+    #[test]
     fn an_import_bounds_repeated_descriptions_without_losing_raw_values() {
         let package = tempfile::tempdir().unwrap();
-        let label = "x".repeat(SCRIPT_METADATA_BUDGET / 10);
+        let label = "x".repeat(SCRIPT_METADATA_BUDGET / 40);
         std::fs::write(
             package.path().join("large.obj"),
             format!("--track0:{label},0,100,10\n--check0:Enabled,0\n"),
@@ -2142,7 +2538,7 @@ mod tests {
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
         let mut data = "[exedit]\n".to_owned();
-        for index in 0..3 {
+        for index in 0..8 {
             data.push_str(&format!(
                 "[{index}]\nstart={frame}\nend={frame}\nlayer=1\n[{index}.0]\n_name=カスタムオブジェクト\nname=large\ntrack0=12.5\ncheck0=1\n",
                 frame = index + 1,
@@ -2159,14 +2555,149 @@ mod tests {
             1,
             ImportPlacement::default(),
         );
-        assert_eq!(outcome.report.placeholders, 3);
-        assert!(outcome.report.notes[0].contains("omitted from 2 placeholder(s)"));
+        // The objects run as ExEdit scripts now, and the description budget still
+        // bounds their metadata without losing any raw value.
+        assert_eq!(outcome.report.scripts, 8);
+        assert_eq!(outcome.report.placeholders, 0);
+        assert!(outcome.report.notes[0].contains("omitted from 2 script-backed item(s)"));
         for (index, clip) in outcome.clips.iter().enumerate() {
+            assert_eq!(clip.clip_type, "aviutl_script");
             let params = &clip.effects[0].params;
-            assert_eq!(params.contains_key("exoScriptParams"), index == 0);
+            assert_eq!(params.contains_key("exoScriptParams"), index < 6);
+            assert!(params.contains_key("scriptBody"));
             assert_eq!(params["exoTracks"]["track0"], "12.5");
             assert_eq!(params["exoChecks"]["check0"], "1");
         }
+    }
+
+    #[test]
+    fn a_resolvable_animation_effect_imports_as_a_running_script_effect() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package.path().join("script")).unwrap();
+        std::fs::write(
+            package.path().join("script/zoom.anm"),
+            "--track0:倍率,0,400,100\nobj.zoom = obj.track0 / 100\n",
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+                    [0]\nstart=1\nend=30\nlayer=1\n\
+                    [0.0]\n_name=テキスト\ntext=4F4D4F4D\nsize=2\n\
+                    [0.1]\n_name=アニメーション効果\nname=zoom\ntrack0=150,208,1\n\
+                    [0.2]\n_name=標準描画\nX=0.0\nY=0.0\n";
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, 1);
+        let clip = &outcome.clips[0];
+        // The text object keeps its own translation; the animation script takes its
+        // stack position between the object and the standard drawing.
+        let ids: Vec<&str> = clip
+            .effects
+            .iter()
+            .map(|effect| effect.id.as_str())
+            .collect();
+        assert_eq!(ids, ["transform", "aviutl_anm_script", "text"]);
+        let anm = clip
+            .effects
+            .iter()
+            .find(|effect| effect.id == "aviutl_anm_script")
+            .expect("animation script effect");
+        assert_eq!(anm.params["exoTracks"]["track0"], "150,208,1");
+        assert!(
+            anm.params["scriptBody"]
+                .as_str()
+                .is_some_and(|body| body.contains("obj.zoom"))
+        );
+
+        // One bake folds the mutation: the scale at frame four is 150 + 4 × 2.
+        let mut document = empty_project();
+        document.clips = outcome.clips.clone();
+        let mut plan =
+            freya_nle_core::api::SceneRenderPlan::from_document(&document, document.scenes[0].id)
+                .expect("scene exists");
+        let frame = plan.evaluate(4);
+        let layer = frame.layers.first().expect("clip is active");
+        assert!((layer.transform.scale_percent - 158.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_resolvable_custom_object_imports_as_a_running_script_clip() {
+        use freya_nle_core::api::SceneRenderPlan;
+        let package = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package.path().join("script")).unwrap();
+        std::fs::write(
+            package.path().join("script/dot.obj"),
+            "--track0:半径,0,100,20\nobj.load(\"figure\",\"円\",0xff0000,obj.track0)\nobj.draw()\n",
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+                    [0]\nstart=1\nend=30\nlayer=2\n\
+                    [0.0]\n_name=カスタムオブジェクト\nname=dot\ntrack0=15,73,1\ncheck0=100\n\
+                    [0.1]\n_name=標準描画\nX=10.0\nY=20.0\n";
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, 1);
+        assert_eq!(outcome.report.placeholders, 0);
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "aviutl_script");
+        // The standard drawing still places the object: the transform leads the stack
+        // and the script effect follows it.
+        assert_eq!(clip.effects[0].id, "transform");
+        assert_eq!(clip.effects[1].id, "aviutl_script");
+        assert_eq!(clip.effects[1].params["exoTracks"]["track0"], "15,73,1");
+        assert_eq!(clip.effects[1].params["check0"], true);
+        assert_eq!(clip.effects[1].params["exoChecks"]["check0"], "100");
+        // The flat, typed value sits beside the raw one: the standard editor writes
+        // these, which is also what the bake reads first.
+        assert_eq!(clip.effects[1].params["track0"], 15.0);
+
+        // The bake carries the script with the clip's timing, and one evaluation of
+        // the imported body draws the figure with the file's track value.
+        let mut document = empty_project();
+        document.clips = outcome.clips.clone();
+        let mut plan =
+            SceneRenderPlan::from_document(&document, document.scenes[0].id).expect("scene exists");
+        let frame = plan.evaluate(5);
+        let layer = frame.layers.first().expect("script clip is active");
+        assert!((layer.transform.x - 10.0).abs() < 1e-6);
+        let script = layer.script.as_ref().expect("script plan");
+        assert_eq!((script.frame, script.totalframe), (5, 30));
+        assert_eq!(script.tracks, [("track0".to_owned(), 25.0)]);
+        assert_eq!(script.checks, [("check0".to_owned(), true)]);
+        let output = script
+            .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
+            .expect("the imported script evaluates");
+        assert_eq!(output.draws.len(), 1);
+        assert_eq!(
+            output.draws[0].resource,
+            Some(freya_nle_core::exo::ScriptResource::Figure {
+                name: "円".into(),
+                color: Some(0xff0000),
+                size: 25.0,
+                line: 0.0,
+                round: false,
+                aspect: 0.0,
+            })
+        );
     }
 
     #[test]

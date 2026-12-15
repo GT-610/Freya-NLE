@@ -12,20 +12,74 @@
 //! frames and layers are 1-based on disk, `duration = end - start + 1`, and the filter
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
+mod draw;
 mod encoding;
 mod motion;
 mod script;
 mod track;
 
+pub use draw::{
+    MAX_SCRIPT_BODY_BYTES, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
+    ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,
+    ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall,
+    ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
+    evaluate_script_draw,
+};
 pub use encoding::TextEncoding;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,
-    ScriptTrack,
+    ScriptTrack, dialog_items, is_dialog_literal,
 };
 pub use track::TrackValue;
 
+use serde_json::Value;
 use std::fmt::{Display, Formatter};
+
+/// Trackbar values off a script effect's `exoTracks`. Object files store every value
+/// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as
+/// often as 15; both read the same here.
+pub(crate) fn script_track_values(value: Option<&Value>) -> Vec<(String, f64)> {
+    let Some(Value::Object(map)) = value else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| {
+            if !name.starts_with("track") {
+                return None;
+            }
+            let number = value.as_f64().or_else(|| {
+                value.as_str().and_then(|text| {
+                    // The raw form holds `15` or the animated
+                    // `start,end,motion,param`; both carry their leading number.
+                    TrackValue::parse(text).map(|track| track.start)
+                })
+            });
+            number.map(|number| (name.clone(), number))
+        })
+        .collect()
+}
+
+/// Checkbox values off a script effect's `exoChecks`, in the text and JSON forms.
+pub(crate) fn script_check_values(value: Option<&Value>) -> Vec<(String, bool)> {
+    let Some(Value::Object(map)) = value else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| {
+            if !name.starts_with("check") {
+                return None;
+            }
+            let flag = match value {
+                Value::Bool(flag) => Some(*flag),
+                Value::Number(number) => number.as_f64().map(|number| number != 0.0),
+                Value::String(text) => ExoFilter::parse_check(text),
+                _ => None,
+            };
+            flag.map(|flag| (name.clone(), flag))
+        })
+        .collect()
+}
 
 /// Upper bound on object sections. A real project has thousands, not hundreds of thousands;
 /// the limit exists so a malformed file cannot make the parser allocate without bound.
@@ -216,11 +270,20 @@ impl ExoFilter {
         TrackValue::parse(self.value(key)?)
     }
 
+    /// ExEdit stores checkboxes as integers; some packages write 100 for on.
+    pub fn parse_check(text: &str) -> Option<bool> {
+        match text.trim() {
+            "true" => Some(true),
+            "false" | "" => Some(false),
+            value => value.parse::<i64>().ok().map(|n| n != 0),
+        }
+    }
+
     /// A positional boolean (`check0`, `check1`, …).
     pub fn check(&self, index: usize) -> bool {
         self.value(&format!("check{index}"))
-            .and_then(|value| value.trim().parse::<i32>().ok())
-            .is_some_and(|value| value != 0)
+            .and_then(Self::parse_check)
+            .unwrap_or(false)
     }
 
     /// A named boolean stored as `0`/`1`, such as the text object's `B` or `I`.

@@ -907,6 +907,7 @@ fn object_setting_rows_keep_effect_control_and_option_order() {
                     disabled: false,
                     keyframed: false,
                     expression: None,
+                    script_readout: None,
                     value: serde_json::Value::Null,
                     relative_frame: 0,
                     clip_duration: 100,
@@ -932,6 +933,7 @@ fn object_setting_rows_keep_effect_control_and_option_order() {
                     disabled: false,
                     keyframed: true,
                     expression: None,
+                    script_readout: None,
                     value: json!("high"),
                     relative_frame: 10,
                     clip_duration: 100,
@@ -966,6 +968,7 @@ fn object_setting_rows_keep_effect_control_and_option_order() {
                     disabled: false,
                     keyframed: true,
                     expression: None,
+                    script_readout: None,
                     value: json!(10.0),
                     relative_frame: 10,
                     clip_duration: 100,
@@ -1035,6 +1038,7 @@ fn audio_plugin_rows_use_current_values_and_protect_qt_endpoints() {
         disabled: false,
         keyframed: true,
         expression: None,
+        script_readout: None,
         value: json!(0.5),
         relative_frame: 50,
         clip_duration: 100,
@@ -1112,6 +1116,7 @@ fn keyframed_number_control(param: &str, label: &str, value: f64, frames: &[i32]
         disabled: false,
         keyframed: true,
         expression: None,
+        script_readout: None,
         value: json!(value),
         relative_frame: 0,
         clip_duration: 100,
@@ -1166,6 +1171,87 @@ fn keyframed_settings(amount: f64, amount_frames: &[i32]) -> ObjectSettings {
         ],
         audio_plugins: Vec::new(),
     }
+}
+
+#[test]
+fn script_rows_keep_expression_readouts_separate_from_keyframe_inputs() {
+    let mut settings = keyframed_settings(12.0, &[0, 100]);
+    let effect = &mut settings.effects[1];
+    effect.name = "Script".into();
+    effect.id = "aviutl_script".into();
+    let control = &mut effect.controls[0];
+    control.source_kind = "script".into();
+    control.param = Some("track0".into());
+    control.expression = Some("value * 2".into());
+    control.script_readout = Some(24.0);
+    control.end_value = json!(18.0);
+    let rows = object_settings_rows(&settings);
+    let row = rows
+        .iter()
+        .find(|row| row.param_name == "track0" && row.row_kind == "number")
+        .unwrap();
+    assert!(row.has_expression);
+    assert!(row.label.starts_with("ƒ 24.0"));
+    assert_eq!((row.number_value, row.end_number_value), (12.0, 18.0));
+
+    settings.effects[1].controls[0].script_readout = None;
+    let rows = object_settings_rows(&settings);
+    let row = rows
+        .iter()
+        .find(|row| row.param_name == "track0" && row.row_kind == "number")
+        .unwrap();
+    assert!(
+        row.has_expression,
+        "the stored binding can still be cleared"
+    );
+    assert!(!row.label.contains('ƒ'));
+    assert_eq!((row.number_value, row.end_number_value), (12.0, 18.0));
+}
+
+#[test]
+fn mixed_object_settings_hide_primary_only_script_readouts() {
+    use crate::object_settings::{object_settings_sync_key, sync_object_settings};
+    use slint::{ModelRc, VecModel};
+    i_slint_backend_testing::init_no_event_loop();
+    let window = crate::ObjectSettingsWindow::new().unwrap();
+    window.set_effects(ModelRc::new(VecModel::default()));
+    window.set_setting_rows(ModelRc::new(VecModel::default()));
+    let clip = |id, value| {
+        json!({
+            "id":id,"sceneId":1,"type":"aviutl_script","layer":0,"start":(id-1)*30,"duration":30,
+            "effects":[{"id":"aviutl_script","params":{"track0":value},"expressions":{"track0":"value * 2"}}]
+        })
+    };
+    let input = serde_json::to_vec(&json!({
+        "version":3,"scenes":[{"id":1,"duration":120}],"clips":[clip(1,12),clip(2,18)]
+    }))
+    .unwrap();
+    let mut model = ApplicationModel::default();
+    model.add_project_session(ProjectSession::from_json(&input).unwrap());
+    let catalog = EffectCatalog::load().0;
+    let track = |model: &ApplicationModel| {
+        sync_object_settings(&window, model, &catalog);
+        window
+            .get_setting_rows()
+            .iter()
+            .find(|row| row.param_name == "track0" && row.row_kind == "number")
+            .unwrap()
+    };
+    model.current_workspace_mut().unwrap().click_clip(1, false);
+    let single = object_settings_sync_key(&model);
+    assert!(track(&model).label.starts_with("ƒ 24.0"));
+    // Keep the primary clip, document revision and playhead unchanged.
+    model
+        .current_workspace_mut()
+        .unwrap()
+        .select_layer_contents(0);
+    assert_ne!(object_settings_sync_key(&model), single);
+    let row = track(&model);
+    assert!(row.mixed && row.has_expression);
+    assert!(!row.label.contains('ƒ'));
+    assert_eq!(row.number_value, 12.0);
+    model.current_workspace_mut().unwrap().click_clip(1, false);
+    assert!(track(&model).label.starts_with("ƒ 24.0"));
 }
 
 #[test]

@@ -5,6 +5,29 @@ All notable changes to Freya NLE are documented in this file.
 ## [Unreleased]
 
 ### Added
+- ExEdit scripts run. A `.exo` object whose own filter is カスタムオブジェクト /
+  自定义物件 imports as a running script clip, and an アニメーション効果 filter
+  whose script resolves runs as a transform mutation, when the configured AviUtl
+  package carries the script. Evaluation is per-frame Lua 5.1 in a budgeted
+  sandbox (the contract the `.tra` motion runtime proved), and the draws
+  rasterize to a scene-sized texture under the object's own transform and effect
+  stack.
+  - Imported controls keep declared defaults and editable keyframe ranges. Nonzero
+    integer checkboxes, including `100`, also work in older saved projects.
+  - Scripts can read base coordinates, camera parameters, current trackbars
+    and time-sampled transforms including expressions. Supported drawing calls work with or without
+    the `obj.` prefix. Preview reports image load success to Lua and accepts
+    Windows-style relative paths. Text alignment 0–8 uses both axes.
+  - `getpixeldata` returns compact RGBA userdata. `putpixeldata` updates the
+    current image for subsequent reads, draws, textured quads and buffer copies
+    without changing earlier draws. Buffer reads replay prior draws and copies.
+    Figure, text and buffer reads share one raster retry and the layer's
+    instruction budget.
+  - Animation effects add offsets and multiply zoom and alpha. Scripts that
+    fail, draw or produce non-finite transforms leave the layer untouched.
+    ExEdit2 scripts and scripts over the import limits remain placeholders.
+    Named effects, non-affine or nonzero-depth quads, timed trackbar queries, frame-buffer
+    access, movie loading, audio reads and native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and

@@ -18,7 +18,7 @@ use clru::CLruCache;
 use luna_core::runtime::Value;
 use luna_core::version::LuaVersion;
 use luna_core::vm::{HostRootTicket, Vm};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
 
 /// The Qt host rejected anything longer before it reached the parser.
@@ -439,13 +439,38 @@ pub(crate) fn evaluate(
     index: i32,
     current_value: f64,
 ) -> Option<f64> {
-    if expression.len() > MAX_EXPRESSION_LENGTH {
+    evaluate_with_budget(expression, time_seconds, index, current_value, None)
+}
+
+/// Nested expressions share the caller's remaining instructions, while each
+/// invocation still has the normal expression cap. Charge failed calls too.
+pub(crate) fn evaluate_with_budget(
+    expression: &str,
+    time_seconds: f64,
+    index: i32,
+    current_value: f64,
+    remaining: Option<&Cell<i64>>,
+) -> Option<f64> {
+    let allowance = remaining
+        .map_or(INSTRUCTION_BUDGET, Cell::get)
+        .min(INSTRUCTION_BUDGET);
+    if expression.len() > MAX_EXPRESSION_LENGTH || allowance <= 0 {
         return None;
     }
     EVALUATOR.with(|slot| {
         let mut slot = slot.borrow_mut();
         let evaluator = slot.get_or_insert_with(Evaluator::new);
-        evaluator.evaluate(expression, time_seconds, index, current_value)
+        evaluator.vm.set_instr_budget(Some(allowance));
+        let result = evaluator.evaluate(expression, time_seconds, index, current_value);
+        if let Some(remaining) = remaining {
+            let left = evaluator
+                .vm
+                .instr_budget_remaining()
+                .unwrap_or(0)
+                .clamp(0, allowance);
+            remaining.set(remaining.get() - (allowance - left));
+        }
+        result
     })
 }
 
@@ -467,9 +492,11 @@ impl Evaluator {
             .with_memory_cap(MEMORY_CAP)
             .build();
         vm.set_loader_input_budget(LOADER_INPUT_BUDGET);
-        // The sandbox keeps the same safe surface the Qt expression host had:
-        // no loader, no io/os/debug, and the math alias plus shortcuts.
+        // Budget exhaustion must unwind to the host, not a Lua error handler.
+        // Remove protected calls before compiling any user expressions.
         for name in [
+            "pcall",
+            "xpcall",
             "load",
             "loadstring",
             "loadfile",
@@ -522,7 +549,6 @@ impl Evaluator {
             }
         };
         let function = ticket.and_then(|ticket| self.vm.read_host(ticket))?;
-        self.vm.set_instr_budget(Some(INSTRUCTION_BUDGET));
         let _ = self.vm.set_global("time", time_seconds);
         let _ = self.vm.set_global("t", time_seconds);
         let _ = self.vm.set_global("index", i64::from(index));
@@ -553,6 +579,28 @@ fn table_global(vm: &mut Vm, name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expression_budget_exhaustion_returns_to_the_host() {
+        assert_eq!(
+            evaluate("(pcall == nil and xpcall == nil) and 1 or 0", 0.0, 0, 0.0),
+            Some(1.0)
+        );
+        let remaining = Cell::new(100);
+        assert_eq!(
+            evaluate_with_budget(
+                "(function() local n=0; for i=1,1000 do n=n+i end; return n end)()",
+                0.0,
+                0,
+                0.0,
+                Some(&remaining),
+            ),
+            None
+        );
+        assert_eq!(remaining.get(), 0);
+        // The thread-local VM must recover for the next ordinary request.
+        assert_eq!(evaluate("value * 2", 0.0, 0, 12.0), Some(24.0));
+    }
 
     #[test]
     fn evaluates_arithmetic_with_time_and_value_in_scope() {

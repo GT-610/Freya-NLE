@@ -251,7 +251,7 @@ impl PreviewPlanner {
         let Some(plan) = self.scene_plan(document, scene_id) else {
             return;
         };
-        let evaluated = plan.evaluate(current as i32);
+        let evaluated = plan.evaluate_visible(current as i32, &scene.hidden_layers);
         for mut layer in evaluated.audio {
             layer.nested_timing = Some(NestedAudioTiming {
                 instance_key,
@@ -264,9 +264,6 @@ impl PreviewPlanner {
             audio.push(layer);
         }
         for layer in evaluated.layers {
-            if scene.hidden_layers.contains(&layer.timeline_layer) {
-                continue;
-            }
             let Some(nested) = layer.nested_scene else {
                 continue;
             };
@@ -327,14 +324,15 @@ impl PreviewPlanner {
                     scene.width.max(1) as u32,
                     scene.height.max(1) as u32,
                     scene.fps,
-                    scene.hidden_layers.clone(),
+                    &scene.hidden_layers,
                 )
             })?;
-        let frame_plan = self.scene_plan(document, scene_id)?.evaluate(frame);
+        let frame_plan = self
+            .scene_plan(document, scene_id)?
+            .evaluate_visible(frame, hidden_layers);
         let camera = frame_plan.camera;
         let mut planned_layers = frame_plan.layers;
         planned_layers.sort_by_key(|layer| layer.timeline_layer);
-        planned_layers.retain(|layer| !hidden_layers.contains(&layer.timeline_layer));
         let mut sources = Vec::with_capacity(planned_layers.len());
         for layer in planned_layers {
             let clear_below = layer.clip_type == "frame_buffer"
@@ -346,19 +344,6 @@ impl PreviewPlanner {
             };
             let crop = layer_crop(&layer);
             let backface_visible = effect_bool_or(&layer, "transform", "backfaceVisible", true);
-            if !self.known_objects.is_empty()
-                && !self.known_objects.contains(&layer.clip_type)
-                && !matches!(
-                    layer.clip_type.as_str(),
-                    "audio" | "camera" | "camera_control" | "GroupControl" | "frame_buffer"
-                )
-                && self.warned_objects.insert(layer.clip_type.clone())
-            {
-                warnings.push(format!(
-                    "object {} is not in the catalog and will not draw",
-                    layer.clip_type
-                ));
-            }
             let mut unrouted = Vec::new();
             let effects = layer_visual_effects(
                 &layer.effects,
@@ -433,6 +418,13 @@ impl PreviewPlanner {
                     },
                     opacity,
                 )
+            } else if let Some(script) = layer.script {
+                (
+                    PreviewContent::Script {
+                        plan: Box::new(script),
+                    },
+                    1.0,
+                )
             } else if let Some(nested) = layer.nested_scene {
                 if stack.contains(&nested.target_scene_id) {
                     self.warn_once(
@@ -493,6 +485,19 @@ impl PreviewPlanner {
                     .clamp(0.0, 1.0);
                 (PreviewContent::NativeCanvas { width, height }, opacity)
             } else {
+                if !self.known_objects.is_empty()
+                    && !self.known_objects.contains(&layer.clip_type)
+                    && !matches!(
+                        layer.clip_type.as_str(),
+                        "audio" | "camera" | "camera_control" | "GroupControl" | "frame_buffer"
+                    )
+                    && self.warned_objects.insert(layer.clip_type.clone())
+                {
+                    warnings.push(format!(
+                        "object {} is not in the catalog and will not draw",
+                        layer.clip_type
+                    ));
+                }
                 if layer.clip_type == "scene" {
                     self.warn_once(
                         warnings,
@@ -1049,10 +1054,9 @@ fn layer_visual_effects(
         .collect()
 }
 
-/// Effects whose behavior belongs to the compositor (transform, crop, blending)
-/// instead of the per-layer visual-effect pass, so they never report as
-/// unrouted.
-const DEFERRED_EFFECT_IDS: [&str; 3] = ["blend_layer", "clipping", "transform"];
+/// The core bake or compositor handles these outside the visual-effect pass.
+const DEFERRED_EFFECT_IDS: [&str; 4] =
+    ["blend_layer", "clipping", "transform", "aviutl_anm_script"];
 
 fn native_parameter(effect: &EvaluatedEffect, name: &str) -> [f32; 4] {
     let Some(value) = evaluated_effect_value(effect, name).map(value_payload) else {
@@ -1846,6 +1850,108 @@ mod tests {
     /// value each field reaches the compositor with is the plan's default, and
     /// asserts it equals the compositor's own default. A field whose defaults
     /// legitimately differ has to be named here, with the reason.
+    #[test]
+    fn a_script_object_plan_reaches_the_preview_with_its_frame_context() {
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30.0, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 7,
+                "sceneId": 1,
+                "type": "aviutl_script",
+                "start": 0,
+                "duration": 30,
+                "layer": 2,
+                "effects": [
+                    {"id": "transform", "params": {"x": 12, "y": -8}},
+                    {"id": "aviutl_script", "params": {
+                        "scriptBody": "obj.load(\"figure\",\"円\",0xffffff,20)",
+                        "exoScript": "dot",
+                        "exoTracks": {"track0": "4"},
+                        "exoChecks": {"check0": "1"}
+                    }}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        planner.set_known_objects(["rect".to_owned(), "text".to_owned()]);
+        let planned = planner.build(&document, 1, 5).expect("scene plans");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+        let layer = &planned.scene.layers[0];
+        // The placement is the object's own transform; the script content carries the
+        // body and the frame's parameter values.
+        assert_eq!((layer.transform.x, layer.transform.y), (12.0, -8.0));
+        let PreviewContent::Script { plan } = &layer.content else {
+            panic!("script layer content, found {:?}", layer.content);
+        };
+        assert_eq!(plan.script_name, "dot");
+        assert_eq!((plan.frame, plan.totalframe), (5, 30));
+        assert_eq!(plan.tracks, [("track0".to_owned(), 4.0)]);
+        assert_eq!(plan.checks, [("check0".to_owned(), true)]);
+        // The plan is evaluatable from what the planner handed over.
+        let output = plan
+            .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
+            .expect("script evaluates");
+        assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn only_visible_animations_spend_the_shared_frame_budget() {
+        let clip = |id, layer, body: &str| {
+            json!({
+                "id":id, "sceneId":1, "type":"text", "duration":30, "layer":layer,
+                "effects":[{"id":"text","params":{"text":"M"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":body}}]
+            })
+        };
+        let mut document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[clip(1,0,"while true do end"),clip(2,1,"obj.ox=27")]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let both = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(both.scene.layers[1].transform.x, 0.0);
+        document.scenes[0].hidden_layers.push(0);
+        let visible = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(visible.scene.layers.len(), 1);
+        assert_eq!(visible.scene.layers[0].transform.x, 27.0);
+    }
+
+    #[test]
+    fn an_animation_script_folds_its_mutation_into_the_layer_transform() {
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30.0, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 1,
+                "sceneId": 1,
+                "type": "text",
+                "start": 0,
+                "duration": 30,
+                "layer": 0,
+                "effects": [
+                    {"id": "text", "params": {"text": "MM"}},
+                    {"id": "aviutl_anm_script", "params": {
+                        "scriptBody": "obj.ox = obj.track0; obj.alpha = 0.5",
+                        "exoTracks": {"track0": "24"}
+                    }},
+                    {"id": "transform", "params": {"x": 10, "scale": 200, "opacity": 0.8}}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+        let transform = planned.scene.layers[0].transform;
+        // Offsets add and alpha multiplies, on top of the object's own placement.
+        assert_eq!(transform.x, 34.0);
+        assert!((transform.scale_percent - 200.0).abs() < 1e-6);
+        assert!((transform.opacity - 0.4).abs() < 1e-6);
+    }
+
     #[test]
     fn every_transform_field_reaches_the_compositor_with_its_own_default() {
         let document = document(json!({

@@ -148,7 +148,7 @@ pub fn evaluate_motion(
 
 /// Do not use luna's package library: its live `package.path` allows unrestricted
 /// file reads, and its loader byte limit applies only after those reads.
-const MODULE_LOADER: &str = r#"
+pub(super) const MODULE_LOADER: &str = r#"
     local read_module, type, error = _read_motion_module, type, error
     _read_motion_module, load, loadstring, print, collectgarbage = nil, nil, nil, nil, nil
     -- This VM disarms its instruction budget when exhausted. A motion must not catch that error.
@@ -220,7 +220,10 @@ fn evaluate_frame(
     numeric(result.first().copied().unwrap_or(Value::Nil)).ok_or(MotionError::NoResult)
 }
 
-fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+/// Reads a required AviUtl Lua module from the script's own directory or the package's
+/// script root, the two roots ExEdit's own `package.path` template searches. Shared with
+/// the custom-object runtime, which resolves modules under the same rules.
+pub(super) fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let Value::Str(name) = vm.nat_arg(function, arguments, 0) else {
         return Err(host_error(vm, "expected a Lua module name"));
     };
@@ -293,7 +296,9 @@ fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErr
     ))
 }
 
-fn charge_source(vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
+/// Charges Lua source bytes to the VM's instruction budget, so compilation and repeated
+/// loads cannot exceed the caller's work allowance.
+pub(super) fn charge_source(vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
     let remaining = vm.instr_budget_remaining().unwrap_or(0) - bytes.div_ceil(8) as i64;
     vm.set_instr_budget(Some(remaining.max(0)));
     if remaining <= 0 {

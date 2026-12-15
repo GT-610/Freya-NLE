@@ -61,6 +61,9 @@ pub struct ObjectControl {
     pub keyframed: bool,
     /// Reference expression stored on this parameter, when it has one.
     pub expression: Option<String>,
+    /// A successful script track evaluation, distinct from the stored binding
+    /// and the raw sample used for editing.
+    pub script_readout: Option<f64>,
     pub value: Value,
     pub relative_frame: i32,
     pub clip_duration: i32,
@@ -220,10 +223,37 @@ pub fn project_object_settings(
     catalog: &EffectCatalog,
     effect_is_selected: impl Fn(usize) -> bool,
 ) -> ObjectSettings {
+    project_selection_settings(
+        document,
+        clip,
+        current_scene,
+        playhead,
+        catalog,
+        true,
+        effect_is_selected,
+    )
+}
+
+pub(crate) fn project_selection_settings(
+    document: &ProjectDocument,
+    clip: &ClipDocument,
+    current_scene: i32,
+    playhead: i32,
+    catalog: &EffectCatalog,
+    single_clip: bool,
+    effect_is_selected: impl Fn(usize) -> bool,
+) -> ObjectSettings {
     let relative_frame = playhead
         .saturating_sub(clip.start)
         .clamp(0, clip.duration.max(0));
     let audio_plugin_mode = clip.clip_type == "audio";
+    let readouts = std::cell::LazyCell::new(|| {
+        freya_nle_core::api::SceneRenderPlan::script_inspector_expressions(
+            document,
+            clip,
+            relative_frame,
+        )
+    });
     let effects = clip
         .effects
         .iter()
@@ -238,7 +268,29 @@ pub fn project_object_settings(
                 selected: !audio_plugin_mode && effect_is_selected(index),
                 removable: effect_is_removable(catalog, clip, index),
                 controls: metadata.map_or_else(
-                    || placeholder_controls(effect),
+                    || {
+                        if is_running_script_effect(&effect.id) {
+                            let mut rows = script_controls(effect, relative_frame, clip.duration);
+                            for row in &mut rows {
+                                // The primary clip's result cannot represent a selection,
+                                // even when the raw values on all clips agree.
+                                if single_clip
+                                    && effect.enabled
+                                    && row.expression.is_some()
+                                    && row.kind == ObjectControlKind::Number
+                                    && let Some(name) = &row.param
+                                {
+                                    row.script_readout = readouts
+                                        .get(&index)
+                                        .and_then(|values| values.get(name))
+                                        .copied();
+                                }
+                            }
+                            rows
+                        } else {
+                            placeholder_controls(effect)
+                        }
+                    },
                     |metadata| {
                         effect_controls(
                             metadata,
@@ -310,6 +362,150 @@ pub(crate) fn replace_value_payload(original: &Value, value: Value) -> Value {
     } else {
         value
     }
+}
+
+struct ControlSamples {
+    value: Value,
+    keyframes: Vec<KeyframePoint>,
+    interval_start: i32,
+    interval_end: i32,
+    start_value: Value,
+    end_value: Value,
+    start_interpolation: String,
+}
+
+fn control_samples(
+    track: Option<&Value>,
+    fallback: &Value,
+    frame: i32,
+    duration: i32,
+) -> ControlSamples {
+    let duration = duration.max(0);
+    let sample = |at| evaluate_keyframe_track(track, fallback, duration, at);
+    let keyframes = inspect_keyframe_track(track, fallback, duration);
+    let (interval_start, interval_end) = keyframe_interval(&keyframes, frame, duration);
+    let start_interpolation = if track.is_some() {
+        keyframes
+            .iter()
+            .find(|point| point.frame == interval_start)
+            .map_or_else(|| "linear".to_owned(), |point| point.interpolation.clone())
+    } else {
+        "constant".to_owned()
+    };
+    ControlSamples {
+        value: sample(frame),
+        keyframes,
+        interval_start,
+        interval_end,
+        start_value: sample(interval_start),
+        end_value: sample(interval_end),
+        start_interpolation,
+    }
+}
+
+fn control_expression(effect: &EffectDocument, name: &str) -> Option<String> {
+    effect
+        .extra
+        .get("expressions")?
+        .get(name)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Editable controls for a running ExEdit script effect: one Number row per trackbar
+/// and one Boolean row per checkbox, labelled and ranged from the script's declared
+/// parameter model. The flat `track0`/`check0` parameters are what the standard editor
+/// writes, so edits, undo, and keyframes work through the ordinary machinery.
+fn script_controls(
+    effect: &EffectDocument,
+    relative_frame: i32,
+    clip_duration: i32,
+) -> Vec<ObjectControl> {
+    let descriptions = script_param_descriptions(effect);
+    let duration = clip_duration.max(0);
+    let frame = relative_frame.clamp(0, duration);
+    let mut controls = Vec::new();
+    // Import and project loading materialize valid controls. Raw EXO fields
+    // without a typed parameter cannot be edited through the workspace.
+    for prefix in ["track", "check"] {
+        let is_check = prefix == "check";
+        for (key, fallback) in effect
+            .params
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+        {
+            let track = effect.keyframes.as_ref().and_then(|tracks| tracks.get(key));
+            let ControlSamples {
+                value,
+                keyframes,
+                interval_start,
+                interval_end,
+                start_value,
+                end_value,
+                start_interpolation,
+            } = control_samples(track, fallback, frame, duration);
+            let description = descriptions.get(key.as_str()).copied();
+            let label = description
+                .and_then(|description| description.get("label"))
+                .and_then(Value::as_str)
+                .filter(|label| !label.is_empty())
+                .unwrap_or(key);
+            let mut control = ObjectControl {
+                kind: if is_check {
+                    ObjectControlKind::Boolean
+                } else {
+                    ObjectControlKind::Number
+                },
+                source_kind: "script".to_owned(),
+                param: Some(key.clone()),
+                label: label.to_owned(),
+                expression: control_expression(effect, key),
+                script_readout: None,
+                minimum: description
+                    .and_then(|d| d.get("min"))
+                    .and_then(Value::as_f64),
+                maximum: description
+                    .and_then(|d| d.get("max"))
+                    .and_then(Value::as_f64),
+                step: description
+                    .and_then(|d| d.get("step"))
+                    .and_then(Value::as_f64),
+                decimals: Some(3),
+                unit: description
+                    .and_then(|d| d.get("unit"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        description
+                            .and_then(|d| d.get("scale"))
+                            .and_then(Value::as_f64)
+                            .map(|scale| format!("×{scale}"))
+                    })
+                    .unwrap_or_default(),
+                filter: String::new(),
+                disabled: false,
+                keyframed: track.is_some(),
+                value,
+                relative_frame,
+                clip_duration: duration,
+                interval_start,
+                interval_end,
+                start_value,
+                end_value,
+                start_interpolation,
+                keyframes,
+                options: Vec::new(),
+            };
+            if is_check {
+                control.minimum = None;
+                control.maximum = None;
+                control.step = None;
+                control.decimals = None;
+            }
+            controls.push(control);
+        }
+    }
+    controls
 }
 
 /// Builds read-only controls for an imported placeholder.
@@ -397,6 +593,11 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
     controls
 }
 
+/// Whether an effect id names a running ExEdit script, whose controls are editable.
+fn is_running_script_effect(id: &str) -> bool {
+    id == "aviutl_script" || id == "aviutl_anm_script"
+}
+
 /// Borrow the original metadata; a malformed description must not hide valid later rows.
 fn script_param_descriptions(
     effect: &EffectDocument,
@@ -426,6 +627,7 @@ fn unsupported_control(param: &str, label: &str, value: Value) -> ObjectControl 
         param: Some(param.to_owned()),
         label: label.to_owned(),
         expression: None,
+        script_readout: None,
         minimum: None,
         maximum: None,
         step: None,
@@ -486,35 +688,21 @@ fn effect_controls(
                 })
                 .cloned()
                 .unwrap_or(Value::Null);
-            let expression = param.as_deref().and_then(|name| {
-                effect
-                    .extra
-                    .get("expressions")
-                    .and_then(Value::as_object)
-                    .and_then(|expressions| expressions.get(name))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
+            let expression = param
+                .as_deref()
+                .and_then(|name| control_expression(effect, name));
             let track = param
                 .as_deref()
                 .and_then(|name| effect.keyframes.as_ref()?.get(name));
-            let value =
-                evaluate_keyframe_track(track, &fallback, clip_duration.max(0), relative_frame);
-            let keyframes = inspect_keyframe_track(track, &fallback, clip_duration.max(0));
-            let (interval_start, interval_end) =
-                keyframe_interval(&keyframes, relative_frame, clip_duration.max(0));
-            let start_value =
-                evaluate_keyframe_track(track, &fallback, clip_duration.max(0), interval_start);
-            let end_value =
-                evaluate_keyframe_track(track, &fallback, clip_duration.max(0), interval_end);
-            let start_interpolation = if track.is_some() {
-                keyframes
-                    .iter()
-                    .find(|point| point.frame == interval_start)
-                    .map_or_else(|| "linear".to_owned(), |point| point.interpolation.clone())
-            } else {
-                "constant".to_owned()
-            };
+            let ControlSamples {
+                value,
+                keyframes,
+                interval_start,
+                interval_end,
+                start_value,
+                end_value,
+                start_interpolation,
+            } = control_samples(track, &fallback, relative_frame, clip_duration);
             let source_property = definition
                 .get("sourceProperty")
                 .and_then(Value::as_str)
@@ -568,6 +756,7 @@ fn effect_controls(
                     && effect.params.get("linkedVideo").and_then(Value::as_bool) == Some(true),
                 keyframed: track.is_some(),
                 expression: expression.clone(),
+                script_readout: None,
                 value,
                 relative_frame,
                 clip_duration: clip_duration.max(0),
@@ -679,6 +868,7 @@ fn audio_plugin_controls(
                     .unwrap_or(false),
                 keyframed: track.is_some(),
                 expression: None,
+                script_readout: None,
                 value,
                 relative_frame: frame,
                 clip_duration: duration,
@@ -838,6 +1028,81 @@ mod placeholder_tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn running_script_controls_are_editable_with_labels_and_ranges() {
+        let effect = EffectDocument {
+            id: "aviutl_script".to_owned(),
+            name: "自定义物件".to_owned(),
+            enabled: true,
+            params: serde_json::Map::from_iter([
+                (
+                    "exoTracks".to_owned(),
+                    json!({"track0": "15", "track1": "3"}),
+                ),
+                ("exoChecks".to_owned(), json!({"check0": "1"})),
+                // The importer writes the flat, typed values beside the raw maps.
+                ("track0".to_owned(), json!(15.0)),
+                ("track1".to_owned(), json!(3.0)),
+                ("check0".to_owned(), json!(true)),
+                (
+                    "exoScriptParams".to_owned(),
+                    json!([
+                        {"name": "track0", "label": "半径", "min": 0.0, "max": 100.0, "step": 1.0, "default": 20.0},
+                        {"name": "track1", "label": "速度", "min": -10.0, "max": 10.0, "step": 0.1, "default": 0.0},
+                        {"name": "check0", "label": "结合", "kind": "check", "default": false}
+                    ]),
+                ),
+                ("scriptBody".to_owned(), json!("obj.ox = obj.track0")),
+            ]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        };
+        let controls = script_controls(&effect, 0, 30);
+        assert_eq!(controls.len(), 3);
+        let track = &controls[0];
+        assert_eq!(track.kind, ObjectControlKind::Number);
+        assert_eq!(track.param.as_deref(), Some("track0"));
+        assert_eq!(track.label, "半径");
+        assert_eq!(track.minimum, Some(0.0));
+        assert_eq!(track.maximum, Some(100.0));
+        assert!(!track.disabled, "a running script's rows are editable");
+        assert_eq!(track.value, json!(15.0));
+        let check = &controls[2];
+        assert_eq!(check.kind, ObjectControlKind::Boolean);
+        assert_eq!(check.param.as_deref(), Some("check0"));
+        assert_eq!(check.value, json!(true));
+
+        let mut defaults = effect.clone();
+        for key in ["exoScriptParams", "exoTracks", "exoChecks"] {
+            defaults.params.remove(key);
+        }
+        defaults.keyframes = Some(
+            serde_json::from_value(
+                json!({"track0":{"start":{"frame":0,"value":15.0,"interp":"linear"},
+                    "points":[{"frame":29,"value":73.0}
+                ]}}),
+            )
+            .unwrap(),
+        );
+        let rows = script_controls(&defaults, 5, 30);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].value, true);
+        let row = &rows[0];
+        assert_eq!(row.label, "track0");
+        assert_eq!((row.interval_start, row.interval_end), (0, 29));
+        assert_eq!(row.value, 25.0);
+        assert_eq!(row.start_value, 15.0);
+        assert_eq!(row.end_value, 73.0);
+        assert_eq!(row.start_interpolation, "linear");
+        assert!(row.keyframes.iter().any(|point| point.frame == 29));
+
+        // The dispatch picks these for a running script id and the placeholder rows
+        // for everything else.
+        assert!(is_running_script_effect("aviutl_script"));
+        assert!(is_running_script_effect("aviutl_anm_script"));
+        assert!(!is_running_script_effect("aviutl.exo.placeholder"));
+    }
 
     #[test]
     fn placeholders_expose_their_preserved_values() {
@@ -1103,6 +1368,7 @@ mod tests {
             disabled: false,
             keyframed: false,
             expression: None,
+            script_readout: None,
             value: json!(0),
             relative_frame: 0,
             clip_duration: 100,
@@ -1128,6 +1394,38 @@ mod tests {
         assert_eq!(edited["$aviqtlType"], "int");
         assert_eq!(edited["value"], 5);
         assert_eq!(edited["extension"], 7);
+    }
+
+    #[test]
+    fn only_enabled_script_controls_spend_the_inspector_budget() {
+        let expression = format!("value * 2{}", " ".repeat(9990));
+        let effects: Vec<_> = (0..20)
+            .map(|index| {
+                json!({
+                    "id":"aviutl_anm_script", "enabled":index >= 9,
+                    "params":{"track0":12}, "expressions":{"track0":expression}
+                })
+            })
+            .collect();
+        let state = TimelineState::from_json(&serde_json::to_vec(&json!({
+            "version":3, "scenes":[{"id":1,"duration":300}],
+            "clips":[{"id":7,"sceneId":1,"type":"rect","start":10,"duration":100,"effects":effects}]
+        })).unwrap()).unwrap();
+        let document = state.snapshot();
+        let (catalog, _) = EffectCatalog::load();
+        // The selected object is outside the playhead. Disabled effects must
+        // not starve the first enabled one; later ones can still hit the cap.
+        let settings =
+            project_object_settings(&document, &document.clips[0], 1, 0, &catalog, |_| false);
+        assert_eq!(settings.effects[9].controls[0].script_readout, Some(24.0));
+        for i in [0, 19] {
+            let row = &settings.effects[i].controls[0];
+            assert!(row.expression.is_some());
+            assert_eq!(row.script_readout, None);
+            assert_eq!(row.value, 12);
+            assert_eq!(row.start_value, 12);
+            assert_eq!(row.end_value, 12);
+        }
     }
 
     #[test]

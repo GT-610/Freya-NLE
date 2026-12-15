@@ -21,9 +21,11 @@ pub use crate::bake_plan::{
     AudioLayerPlan, CameraRenderPlan, EvaluatedAudioPlugin, EvaluatedEffect, EvaluatedTransform,
     LensFlareRenderPlan, MediaKind, MediaPlaybackPlan, NestedAudioTiming, NestedSceneRenderPlan,
     ParticleFieldRenderPlan, ProceduralObjectRenderPlan, RadialLinesRenderPlan, RenderLayerPlan,
-    RgbaColor, SceneFramePlan, SceneRenderPlan, SceneRenderPlanError, ShapeGradientKind, ShapeKind,
-    ShapeRenderPlan, TextAlignment, TextRenderPlan, TrackLineRenderPlan,
+    RgbaColor, SceneFramePlan, SceneRenderPlan, SceneRenderPlanError, ScriptRenderPlan,
+    ShapeGradientKind, ShapeKind, ShapeRenderPlan, TextAlignment, TextRenderPlan,
+    TrackLineRenderPlan,
 };
+pub use crate::exo::ScriptBaseValues;
 pub use crate::export::{
     ExportAudioFramePlan, ExportCodecBackend, ExportConfigurationError, ExportFixedGopMode,
     ExportImageFormat, ExportProgressPlan, ImageSequenceExportPlan, ImageSequenceExportRequest,

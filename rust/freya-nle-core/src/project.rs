@@ -678,6 +678,16 @@ fn normalize_effects(value: Option<&Value>) -> Value {
             set_boolean(&mut effect, "enabled", enabled);
             let mut params = object(effect.get("params"));
             normalize_playback_parameters(&id, &mut params);
+            // Legacy ExEdit projects only kept raw groups. Materialize editable
+            // parameters once, without replacing edits or losing the original EXO.
+            if matches!(id.as_str(), "aviutl_script" | "aviutl_anm_script") {
+                for (key, value) in crate::exo::script_track_values(params.get("exoTracks")) {
+                    params.entry(key).or_insert_with(|| Value::from(value));
+                }
+                for (key, value) in crate::exo::script_check_values(params.get("exoChecks")) {
+                    params.entry(key).or_insert(Value::Bool(value));
+                }
+            }
             effect.insert("params".to_owned(), Value::Object(params));
             if effect.contains_key("keyframes") {
                 let mut keyframes = object(effect.get("keyframes"));

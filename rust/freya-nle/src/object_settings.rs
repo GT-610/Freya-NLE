@@ -30,6 +30,7 @@ pub(super) struct ObjectSettingsSyncKey {
     pub(super) document_revision: u64,
     pub(super) clip_id: i32,
     pub(super) playhead: i32,
+    pub(super) clip_selection: Vec<i32>,
     pub(super) effect_selection: Vec<bool>,
 }
 
@@ -1009,6 +1010,7 @@ pub(super) fn object_settings_sync_key(model: &ApplicationModel) -> Option<Objec
         document_revision: workspace.document_revision(),
         clip_id: clip.id,
         playhead: workspace.playhead(),
+        clip_selection: workspace.selected_clip_ids().to_vec(),
         effect_selection: (0..if clip.clip_type == "audio" {
             clip.audio_plugins.len()
         } else {
@@ -1640,7 +1642,12 @@ fn push_object_settings_rows(
         let localized_label = localized_effect_metadata(&control.label).into_owned();
         // A parameter driven by a reference expression reads differently from
         // a stored number; the marker keeps the two apart in the row.
-        let localized_label = if control.expression.is_some() {
+        let localized_label = if let Some(result) = control.script_readout {
+            format!(
+                "ƒ {} · {localized_label}",
+                control.display_value_at(&serde_json::Value::from(result))
+            )
+        } else if control.source_kind != "script" && control.expression.is_some() {
             format!("{localized_label} ƒ")
         } else {
             localized_label

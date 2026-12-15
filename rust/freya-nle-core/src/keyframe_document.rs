@@ -121,7 +121,7 @@ fn payload(value: &Value) -> &Value {
         .unwrap_or(value)
 }
 
-fn point_frame(point: &Value) -> i32 {
+pub(crate) fn point_frame(point: &Value) -> i32 {
     integer(point.as_object().and_then(|point| point.get("frame")), 0)
 }
 
@@ -273,79 +273,77 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
             .cloned()
             .unwrap_or_else(|| fallback.clone());
     }
-    for pair in points.windows(2) {
-        let first_frame = point_frame(&pair[0]);
-        let second_frame = point_frame(&pair[1]);
-        if frame < first_frame || frame > second_frame {
-            continue;
-        }
-        let first_value = point_value(&pair[0])
-            .cloned()
-            .unwrap_or_else(|| fallback.clone());
-        let second_value = point_value(&pair[1])
-            .cloned()
-            .unwrap_or_else(|| fallback.clone());
-        if first_frame == second_frame {
-            return first_value;
-        }
-        let first = pair[0].as_object().cloned().unwrap_or_default();
-        let interpolation = first
-            .get("interp")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if interpolation == "none" {
-            return if frame < second_frame {
-                first_value
-            } else {
-                second_value
-            };
-        }
-        if let (Some(first_number), Some(second_number)) = (
-            payload(&first_value).as_f64(),
-            payload(&second_value).as_f64(),
-        ) {
-            let points = custom_points(&first);
-            return serde_json::Number::from_f64(evaluate_numeric_segment(NumericSegment {
-                interpolation,
-                first_value: first_number,
-                second_value: second_number,
-                first_frame,
-                second_frame,
-                frame,
-                custom_points: &points,
-                amplitude: mode_number(&first, "amplitude", 1.0),
-                period: mode_number(&first, "period", 0.3),
-                step_frames: mode_integer(&first, "stepFrames", 1).max(1),
-            }))
-            .map(Value::Number)
-            .unwrap_or(first_value);
-        }
-        if let (Some(first_color), Some(second_color)) = (
-            payload(&first_value).as_str(),
-            payload(&second_value).as_str(),
-        ) {
-            let points = custom_points(&first);
-            let progress = evaluate_numeric_segment(NumericSegment {
-                interpolation,
-                first_value: 0.0,
-                second_value: 1.0,
-                first_frame,
-                second_frame,
-                frame,
-                custom_points: &points,
-                amplitude: mode_number(&first, "amplitude", 1.0),
-                period: mode_number(&first, "period", 0.3),
-                step_frames: mode_integer(&first, "stepFrames", 1).max(1),
-            });
-            if let Some(color) = interpolate_color(first_color, second_color, progress) {
-                return color;
-            }
-        }
-        return first_value;
-    }
-    point_value(&points[points.len() - 1])
+    // Resolved points are sorted. The first point >= frame ends the first
+    // matching segment, even when multiple points share that frame.
+    let right = points.partition_point(|point| point_frame(point) < frame);
+    let pair = &points[right - 1..=right];
+    let first_frame = point_frame(&pair[0]);
+    let second_frame = point_frame(&pair[1]);
+    let first_value = point_value(&pair[0])
         .cloned()
-        .unwrap_or_else(|| fallback.clone())
+        .unwrap_or_else(|| fallback.clone());
+    let second_value = point_value(&pair[1])
+        .cloned()
+        .unwrap_or_else(|| fallback.clone());
+    let first = pair[0].as_object().cloned().unwrap_or_default();
+    let interpolation = first
+        .get("interp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if interpolation == "none" {
+        return if frame < second_frame {
+            first_value
+        } else {
+            second_value
+        };
+    }
+    if let (Some(first_number), Some(second_number)) = (
+        payload(&first_value).as_f64(),
+        payload(&second_value).as_f64(),
+    ) {
+        let points = custom_points(&first);
+        return serde_json::Number::from_f64(evaluate_numeric_segment(NumericSegment {
+            interpolation,
+            first_value: first_number,
+            second_value: second_number,
+            first_frame,
+            second_frame,
+            frame,
+            custom_points: &points,
+            amplitude: mode_number(&first, "amplitude", 1.0),
+            period: mode_number(&first, "period", 0.3),
+            step_frames: mode_integer(&first, "stepFrames", 1).max(1),
+        }))
+        .map(Value::Number)
+        .unwrap_or(first_value);
+    }
+    if let (Some(first_color), Some(second_color)) = (
+        payload(&first_value).as_str(),
+        payload(&second_value).as_str(),
+    ) {
+        let points = custom_points(&first);
+        let progress = evaluate_numeric_segment(NumericSegment {
+            interpolation,
+            first_value: 0.0,
+            second_value: 1.0,
+            first_frame,
+            second_frame,
+            frame,
+            custom_points: &points,
+            amplitude: mode_number(&first, "amplitude", 1.0),
+            period: mode_number(&first, "period", 0.3),
+            step_frames: mode_integer(&first, "stepFrames", 1).max(1),
+        });
+        if let Some(color) = interpolate_color(first_color, second_color, progress) {
+            return color;
+        }
+    }
+    // Discrete values hold until the next keyframe, not through it.
+    if frame == second_frame {
+        second_value
+    } else {
+        first_value
+    }
 }
 
 pub(crate) fn resolve_track(track: &Value, fallback: &Value, duration: i32) -> Vec<Value> {
@@ -996,6 +994,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn duplicate_frames_use_the_first_matching_segment_then_the_last_start() {
+        let points = [
+            json!({"frame":0, "value":1, "interp":"none"}),
+            json!({"frame":5, "value":2}),
+            json!({"frame":5, "value":3, "interp":"none"}),
+            json!({"frame":10, "value":4}),
+            json!({"frame":10, "value":5}),
+        ];
+        for (frame, expected) in [(4, 1), (5, 2), (6, 3), (10, 5)] {
+            assert_eq!(
+                evaluate_resolved_track(&points, frame, &Value::Null),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn midpoint_keyframes_split_linear_tracks_without_changing_values() {
         let track = json!({
             "start": {"frame": 0, "value": 0.0, "interp": "linear"},
@@ -1283,5 +1298,42 @@ mod tests {
             5,
         );
         assert_eq!(color, "#ff7f007f");
+    }
+
+    #[test]
+    fn interior_keys_still_use_numeric_and_color_interpolation() {
+        // At an even step, alternate selects the first value of the segment.
+        for (first, second, expected) in [
+            (json!(3), json!(8), json!(3.0)),
+            (json!("#ff0000"), json!("#0000ff"), json!("#ffff0000")),
+        ] {
+            let track = json!([
+                {"frame": 0, "value": first, "interp": "alternate"},
+                {"frame": 10, "value": second},
+                {"frame": 20, "value": first}
+            ]);
+            assert_eq!(
+                evaluate_document_track(&track, &Value::Null, 30, 10),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn evaluates_authored_boolean_at_an_interior_keyframe() {
+        let track = json!({
+            "start": {"frame": 0, "value": false, "interp": "linear"},
+            "points": [
+                {"frame": 10, "value": true, "interp": "linear"},
+                {"frame": 20, "value": false, "interp": "linear"}
+            ]
+        });
+        assert_eq!(evaluate_document_track(&track, &json!(false), 20, 9), false);
+        assert_eq!(evaluate_document_track(&track, &json!(false), 20, 10), true);
+        assert_eq!(evaluate_document_track(&track, &json!(false), 20, 11), true);
+        assert_eq!(
+            evaluate_document_track(&track, &json!(false), 20, 20),
+            false
+        );
     }
 }

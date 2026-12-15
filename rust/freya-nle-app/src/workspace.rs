@@ -4,7 +4,7 @@ use crate::effect_selection::EffectSelection;
 use crate::media_bin::{MediaBin, entry_from_plan, plan_bin_edit, read_media_bin};
 use crate::media_import::{MediaImportKind, plan_media_import};
 use crate::missing_media::{MissingMediaEntry, find_missing_media, plan_media_relink};
-use crate::object_settings::{ObjectSettings, project_object_settings, replace_value_payload};
+use crate::object_settings::{ObjectSettings, project_selection_settings, replace_value_payload};
 use crate::preset_store::PresetStore;
 use crate::project_io::{ProjectDefaults, ProjectSession};
 use crate::selection::{ClipSelection, SelectionBox, control_layer_count};
@@ -302,6 +302,10 @@ impl WorkspaceModel {
 
     pub fn selected_clip_count(&self) -> usize {
         self.selected_clips().len()
+    }
+
+    pub fn selected_clip_ids(&self) -> &[i32] {
+        self.selection.ids()
     }
 
     /// What a timeline clip calls itself.
@@ -699,12 +703,13 @@ impl WorkspaceModel {
 
     pub fn object_settings(&self, catalog: &EffectCatalog) -> Option<ObjectSettings> {
         let clip = self.selected_clip_document()?;
-        Some(project_object_settings(
+        Some(project_selection_settings(
             &self.project.document,
             clip,
             self.selected_scene,
             self.playhead,
             catalog,
+            self.selected_clip_ids().len() == 1,
             |index| self.effect_is_selected(index),
         ))
     }
@@ -7420,6 +7425,107 @@ mod tests {
     }
 
     #[test]
+    fn script_control_shows_and_clears_expression_without_overwriting_inputs() {
+        let mut workspace = test_workspace_with_script_clip();
+        workspace.switch_scene(2);
+        workspace.selection.replace([3]);
+        let catalog = EffectCatalog::load().0;
+        assert!(workspace.set_effect_parameter_at_frame(1, "track0", 0, json!(12.0)));
+        assert!(workspace.set_effect_expression(1, "track0", Some("value * 2")));
+        let settings = workspace.object_settings(&catalog).unwrap();
+        let row = &settings.effects[1].controls[0];
+        assert_eq!(row.expression.as_deref(), Some("value * 2"));
+        assert_eq!(row.script_readout, Some(24.0));
+        assert_eq!(row.value, 12.0);
+        assert_eq!(row.start_value, 12.0);
+        assert_eq!(row.end_value, 12.0);
+        assert!(workspace.set_effect_expression(1, "track0", Some("missing + 1")));
+        let settings = workspace.object_settings(&catalog).unwrap();
+        let row = &settings.effects[1].controls[0];
+        assert!(row.expression.is_some());
+        assert_eq!(row.script_readout, None);
+        assert_eq!(row.value, 12.0);
+        assert!(workspace.set_effect_expression(1, "track0", None));
+        let settings = workspace.object_settings(&catalog).unwrap();
+        let row = &settings.effects[1].controls[0];
+        assert!(row.expression.is_none());
+        assert_eq!(row.value, 12.0);
+    }
+
+    #[test]
+    fn editing_a_running_scripts_flat_parameter_reaches_the_bake() {
+        // A script object with the flat value the importer writes; the ordinary
+        // parameter edit changes it, and the bake's script plan sees the new value.
+        let mut workspace = test_workspace_with_script_clip();
+        workspace.switch_scene(2);
+        workspace.selection.replace([3]);
+        let clip_id = 3;
+        let effect_index = 1;
+
+        let edited = workspace.set_effect_parameter_at_frame(
+            effect_index,
+            "track0",
+            0,
+            serde_json::json!(9.0),
+        );
+        assert!(edited, "the parameter edit applied");
+        let clip = workspace
+            .document()
+            .clips
+            .iter()
+            .find(|clip| clip.id == clip_id)
+            .expect("script clip");
+        let effect = &clip.effects[effect_index];
+        assert_eq!(effect.params["track0"], serde_json::json!(9.0));
+
+        let document = workspace.document();
+        let mut plan =
+            freya_nle_core::api::SceneRenderPlan::from_document(document, 2).expect("scene exists");
+        let frame = plan.evaluate(0);
+        let script = frame.layers[0]
+            .script
+            .as_ref()
+            .expect("script plan present");
+        assert_eq!(script.tracks, [("track0".to_owned(), 9.0)]);
+    }
+
+    /// A workspace whose scene-2 clip 3 is an imported script object.
+    fn test_workspace_with_script_clip() -> WorkspaceModel {
+        let state = TimelineState::from_json(
+            br#"{
+                "version": 3,
+                "settings": {"width": 1920, "height": 1080, "fps": 60, "sampleRate": 48000},
+                "scenes": [
+                    {"id": 1, "name": "Root", "duration": 300},
+                    {"id": 2, "name": "Scene 2", "duration": 180}
+                ],
+                "clips": [
+                    {"id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 20, "layer": 0},
+                    {"id": 2, "sceneId": 1, "type": "text", "start": 30, "duration": 20, "layer": 1},
+                    {"id": 3, "sceneId": 2, "type": "aviutl_script", "start": 0, "duration": 30, "layer": 0,
+                     "effects": [
+                        {"id": "transform", "params": {"x": 0, "opacity": 1}},
+                        {"id": "aviutl_script", "params": {
+                            "exoTracks": {"track0": "4"},
+                            "track0": 4.0,
+                            "scriptBody": "obj.load(\"figure\",\"\u5186\",0xffffff,obj.track0)"
+                        }}
+                     ]}
+                ]
+            }"#,
+        )
+        .expect("script workspace fixture loads");
+        let document = state.snapshot();
+        WorkspaceModel::new(ProjectSession {
+            state,
+            document,
+            path: None,
+            media_directory: None,
+            dirty: false,
+        })
+    }
+
+    #[test]
     fn a_fragment_export_writes_every_clip_the_selection_holds() {
         let mut workspace = workspace();
         // Scene 1 holds a rect and a text clip. An object file cannot hold the rect, because
@@ -10003,6 +10109,42 @@ mod tests {
 
         assert_eq!(workspace.snap_timeline_frame(16.0, false, 1.0), 20);
         assert_eq!(workspace.snap_timeline_frame(16.0, true, 1.0), 16);
+    }
+
+    #[test]
+    fn legacy_script_controls_are_editable_without_changing_raw_values() {
+        let state = TimelineState::from_json(
+            br#"{
+            "version":3,"scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"effects":[
+                {"id":"aviutl_script","params":{"exoChecks":{"check0":"100","check1":"bad"},
+                    "exoTracks":{"track0":"12,50,1","track1":"2"},"track1":7}}
+            ]}]}"#,
+        )
+        .unwrap();
+        let mut workspace = WorkspaceModel::new(ProjectSession {
+            document: state.snapshot(),
+            state,
+            path: None,
+            media_directory: None,
+            dirty: false,
+        });
+        workspace.click_clip(1, false);
+        let settings = workspace.object_settings(&EffectCatalog::load().0).unwrap();
+        let controls = &settings.effects[0].controls;
+        assert_eq!(controls.len(), 3);
+        assert_eq!(controls[0].value, 12.0);
+        assert_eq!(controls[1].value, 7);
+        assert_eq!(controls[2].value, true);
+        assert!(workspace.set_effect_parameter_at_frame(0, "check0", 0, json!(false)));
+        let params = &workspace.document().clips[0].effects[0].params;
+        assert_eq!(params["check0"], false);
+        assert_eq!(params["exoChecks"], json!({"check0":"100","check1":"bad"}));
+        assert!(workspace.undo());
+        assert_eq!(
+            workspace.document().clips[0].effects[0].params["check0"],
+            true
+        );
     }
 
     #[test]
