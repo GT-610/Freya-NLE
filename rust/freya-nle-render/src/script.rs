@@ -142,19 +142,19 @@ fn stamp_draw(
     Ok(())
 }
 
-/// A replacement frees live space, but never refunds the work of a snapshot.
+/// A replacement frees live space, but never refunds transfer or rasterization work.
 struct BufferBudget {
     live_limit: usize,
-    copy_remaining: usize,
+    work_remaining: usize,
 }
 
 impl BufferBudget {
     fn snapshot(&mut self, source: &Pixmap, available: usize) -> Result<Pixmap, ScriptRasterError> {
         let bytes = source.data().len();
-        if bytes > available || bytes > self.copy_remaining {
+        if bytes > available || bytes > self.work_remaining {
             return Err(ScriptRasterError::BufferBudget);
         }
-        self.copy_remaining -= bytes;
+        self.work_remaining -= bytes;
         Ok(source.clone())
     }
 }
@@ -180,20 +180,28 @@ fn apply_buffer_transfer(
     let previous_size = buffers
         .remove(destination)
         .map(|old| (old.width(), old.height()));
-    let available = buffer_space(buffers, budget.live_limit);
+    // Bound allocations and pixel conversion before they happen. Replacing a
+    // buffer, including clearing it, still costs one full destination image.
+    let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
     let source = match resource {
-        Some(ScriptResource::Buffer { name }) => buffers
-            .get(name)
-            .map(|source| budget.snapshot(source, available))
-            .transpose()?,
+        Some(ScriptResource::Buffer { name }) => {
+            if let Some(source) = buffers.get(name) {
+                let copy = budget.snapshot(source, available)?;
+                buffers.insert(destination.clone(), copy);
+                return Ok(());
+            }
+            None
+        }
         Some(resource) => resource_pixmap(resource, text, timestamp_seconds, &op.font, available)?,
         None => None,
     };
-    if let Some(source) = source {
-        buffers.insert(destination.clone(), source);
-    } else if let Some((width, height)) = previous_size {
-        buffers.insert(destination.clone(), new_buffer(width, height, available)?);
-    }
+    let image = match (source, previous_size) {
+        (Some(source), _) => source,
+        (None, Some((width, height))) => new_buffer(width, height, available)?,
+        (None, None) => return Ok(()),
+    };
+    budget.work_remaining -= image.data().len();
+    buffers.insert(destination.clone(), image);
     Ok(())
 }
 
@@ -391,7 +399,7 @@ fn render_sequence(
     let mut buffers: BTreeMap<Arc<str>, Pixmap> = BTreeMap::new();
     let mut budget = BufferBudget {
         live_limit: limit,
-        copy_remaining: limit,
+        work_remaining: limit,
     };
     let mut ops = buffer_ops.iter().peekable();
     for (index, draw) in draws.iter().enumerate() {
@@ -1173,6 +1181,44 @@ mod tests {
             render(&[temp], &[], bytes),
             Err(ScriptRasterError::BufferBudget)
         ));
+    }
+
+    #[test]
+    fn replacing_resource_buffers_charges_each_raster_and_pixel_conversion() {
+        let text = text_rasterizer();
+        for resource in [
+            figure("circle", 2.0, None),
+            ScriptResource::Pixels(
+                freya_nle_core::exo::ScriptPixels {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![255; 64],
+                }
+                .into(),
+            ),
+        ] {
+            let op = ScriptBufferOp {
+                after_draw: 0,
+                transfer: ScriptBufferTransfer::BufferFromResource {
+                    destination: "cache:a".into(),
+                    resource: Some(resource),
+                },
+                font: ScriptFont::default(),
+            };
+            let mut buffers = BTreeMap::new();
+            let mut budget = BufferBudget {
+                live_limit: 64,
+                work_remaining: 128,
+            };
+            for remaining in [64, 0] {
+                apply_buffer_transfer(&mut buffers, &op, &mut budget, &text, 0.0).unwrap();
+                assert_eq!(budget.work_remaining, remaining);
+            }
+            assert!(matches!(
+                apply_buffer_transfer(&mut buffers, &op, &mut budget, &text, 0.0),
+                Err(ScriptRasterError::BufferBudget)
+            ));
+        }
     }
 
     #[test]
