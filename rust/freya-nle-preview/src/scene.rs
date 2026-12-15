@@ -251,7 +251,7 @@ impl PreviewPlanner {
         let Some(plan) = self.scene_plan(document, scene_id) else {
             return;
         };
-        let evaluated = plan.evaluate(current as i32);
+        let evaluated = plan.evaluate_visible(current as i32, &scene.hidden_layers);
         for mut layer in evaluated.audio {
             layer.nested_timing = Some(NestedAudioTiming {
                 instance_key,
@@ -264,9 +264,6 @@ impl PreviewPlanner {
             audio.push(layer);
         }
         for layer in evaluated.layers {
-            if scene.hidden_layers.contains(&layer.timeline_layer) {
-                continue;
-            }
             let Some(nested) = layer.nested_scene else {
                 continue;
             };
@@ -327,14 +324,15 @@ impl PreviewPlanner {
                     scene.width.max(1) as u32,
                     scene.height.max(1) as u32,
                     scene.fps,
-                    scene.hidden_layers.clone(),
+                    &scene.hidden_layers,
                 )
             })?;
-        let frame_plan = self.scene_plan(document, scene_id)?.evaluate(frame);
+        let frame_plan = self
+            .scene_plan(document, scene_id)?
+            .evaluate_visible(frame, hidden_layers);
         let camera = frame_plan.camera;
         let mut planned_layers = frame_plan.layers;
         planned_layers.sort_by_key(|layer| layer.timeline_layer);
-        planned_layers.retain(|layer| !hidden_layers.contains(&layer.timeline_layer));
         let mut sources = Vec::with_capacity(planned_layers.len());
         for layer in planned_layers {
             let clear_below = layer.clip_type == "frame_buffer"
@@ -1056,10 +1054,9 @@ fn layer_visual_effects(
         .collect()
 }
 
-/// Effects whose behavior belongs to the compositor (transform, crop, blending)
-/// instead of the per-layer visual-effect pass, so they never report as
-/// unrouted.
-const DEFERRED_EFFECT_IDS: [&str; 3] = ["blend_layer", "clipping", "transform"];
+/// The core bake or compositor handles these outside the visual-effect pass.
+const DEFERRED_EFFECT_IDS: [&str; 4] =
+    ["blend_layer", "clipping", "transform", "aviutl_anm_script"];
 
 fn native_parameter(effect: &EvaluatedEffect, name: &str) -> [f32; 4] {
     let Some(value) = evaluated_effect_value(effect, name).map(value_payload) else {
@@ -1900,6 +1897,29 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_animations_spend_the_shared_frame_budget() {
+        let clip = |id, layer, body: &str| {
+            json!({
+                "id":id, "sceneId":1, "type":"text", "duration":30, "layer":layer,
+                "effects":[{"id":"text","params":{"text":"M"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":body}}]
+            })
+        };
+        let mut document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[clip(1,0,"while true do end"),clip(2,1,"obj.ox=27")]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let both = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(both.scene.layers[1].transform.x, 0.0);
+        document.scenes[0].hidden_layers.push(0);
+        let visible = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(visible.scene.layers.len(), 1);
+        assert_eq!(visible.scene.layers[0].transform.x, 27.0);
+    }
+
+    #[test]
     fn an_animation_script_folds_its_mutation_into_the_layer_transform() {
         let document = document(json!({
             "version": 3,
@@ -1924,6 +1944,7 @@ mod tests {
         }));
         let mut planner = PreviewPlanner::new(&document, None);
         let planned = planner.build(&document, 1, 0).expect("scene plans");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
         let transform = planned.scene.layers[0].transform;
         // Offsets add and alpha multiplies, on top of the object's own placement.
         assert_eq!(transform.x, 34.0);

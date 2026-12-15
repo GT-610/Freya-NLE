@@ -184,17 +184,40 @@ pub struct ScriptBaseValues {
 pub struct ScriptCurve {
     pub fps: f64,
     pub points: Arc<[serde_json::Value]>,
+    pub(crate) expression: Option<crate::bake_plan::TimedExpression>,
 }
 
 impl ScriptCurve {
-    fn sample(&self, time_seconds: f64) -> Option<f64> {
-        let frame = (time_seconds * self.fps).round();
-        if !frame.is_finite() || frame < f64::from(i32::MIN) || frame > f64::from(i32::MAX) {
+    /// Expression source participates in preview cache identity alongside the track.
+    pub fn expression_source(&self) -> Option<&str> {
+        self.expression.as_ref()?.source()
+    }
+
+    fn frame_at(&self, time_seconds: f64) -> Option<i32> {
+        use crate::keyframe_document::point_frame;
+        if !time_seconds.is_finite() || !self.fps.is_finite() || self.fps <= 0.0 {
             return None;
+        }
+        let (first, last) = match (self.points.first(), self.points.last()) {
+            (Some(a), Some(b)) => (point_frame(a), point_frame(b)),
+            _ => (0, self.expression.as_ref()?.last_frame()),
+        };
+        // Even finite seconds may overflow when scaled by the frame rate.
+        Some(
+            (time_seconds * self.fps)
+                .round()
+                .max(f64::from(first))
+                .min(f64::from(last)) as i32,
+        )
+    }
+
+    fn sample_frame(&self, frame: i32) -> Option<f64> {
+        if let Some(expression) = &self.expression {
+            return Some(expression.sample(frame));
         }
         let sampled = crate::keyframe_document::evaluate_resolved_track(
             &self.points,
-            frame as i32,
+            frame,
             &serde_json::Value::Null,
         );
         crate::bake_plan::numeric_value(&sampled).or_else(|| sampled.as_str()?.parse().ok())
@@ -208,7 +231,7 @@ impl ScriptBaseValues {
         let Some(curve) = self.curve.get(name) else {
             return self.constant(name);
         };
-        curve.sample(time_seconds)
+        curve.sample_frame(curve.frame_at(time_seconds)?)
     }
 
     /// The unanimated value of a base field.
@@ -1827,16 +1850,21 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
 /// The curve host data `obj.getvalue(field, time)` samples. Keeping the resolved
 /// keyframes native lets the query reuse the document evaluator, so held, stepped and
 /// eased segments answer the same as they do in the picture.
-#[derive(Clone)]
-struct CurveSet(Arc<BTreeMap<String, ScriptCurve>>);
+struct CurveSet {
+    curves: Arc<BTreeMap<String, ScriptCurve>>,
+    // A nested expression uses its own VM, outside the caller's instruction
+    // counter. Bound distinct evaluations and reuse repeated frame queries.
+    samples: std::cell::RefCell<BTreeMap<(String, i32), f64>>,
+}
 
 impl LuaUserdata for CurveSet {}
 
 fn build_curve_host(vm: &mut Vm, base: Option<&ScriptBaseValues>) -> Value {
     match base {
-        Some(base) if !base.curve.is_empty() => {
-            vm.create_userdata(CurveSet(Arc::clone(&base.curve)))
-        }
+        Some(base) if !base.curve.is_empty() => vm.create_userdata(CurveSet {
+            curves: Arc::clone(&base.curve),
+            samples: Default::default(),
+        }),
         _ => Value::Nil,
     }
 }
@@ -1846,8 +1874,27 @@ fn sampled_curve_value(vm: &mut Vm, function: u32, name: &str, seconds: f64) -> 
         return None;
     };
     let curves = curves.downcast::<CurveSet>()?;
-    let curve = curves.0.get(name)?;
-    curve.sample(seconds).map(Value::Float)
+    let curve = curves.curves.get(name)?;
+    let frame = curve.frame_at(seconds)?;
+    if curve.expression.is_none() {
+        return curve.sample_frame(frame).map(Value::Float);
+    }
+    let key = (name.to_owned(), frame);
+    let mut samples = curves.samples.borrow_mut();
+    if let Some(&value) = samples.get(&key) {
+        return Some(Value::Float(value));
+    }
+    // Charge before invoking the native expression resolver. Exhaustion is
+    // reported as Budget by evaluate_script_draw, not a successful fallback.
+    const EXPRESSION_COST: i64 = 4096;
+    let left = vm.instr_budget_remaining().unwrap_or(0) - EXPRESSION_COST;
+    vm.set_instr_budget(Some(left.max(0)));
+    if left <= 0 {
+        return None;
+    }
+    let value = curve.sample_frame(frame)?;
+    samples.insert(key, value);
+    Some(Value::Float(value))
 }
 
 /// A byte written by a script: an integer or a float, clamped to 0..=255.
@@ -2963,6 +3010,7 @@ mod tests {
                 "x".to_owned(),
                 super::ScriptCurve {
                     fps: 30.0,
+                    expression: None,
                     points: points([
                         (0, 0.0, "linear"),
                         (30, 100.0, "linear"),
@@ -2983,6 +3031,9 @@ mod tests {
             assert(obj.getvalue("x", 0.5) == 50)
             assert(obj.getvalue("x", 1.5) == 150)
             assert(obj.getvalue("x", 3.0) == 200)
+            assert(obj.getvalue("x", 1e9) == 200)
+            assert(obj.getvalue("x", 1e308) == 200)
+            assert(obj.getvalue("x", -1e308) == 0)
             assert(obj.getvalue("x", -1.0) == 0)
             -- An unanimated field reads its constant at any time.
             assert(obj.getvalue("y", 1.0) == 0)
@@ -2999,6 +3050,7 @@ mod tests {
                 "x".to_owned(),
                 super::ScriptCurve {
                     fps: 30.0,
+                    expression: None,
                     points: points([
                         (0, 0.0, "none"),
                         (30, 100.0, "linear"),

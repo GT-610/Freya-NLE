@@ -264,6 +264,7 @@ fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
             name.hash(hasher);
             curve.fps.to_bits().hash(hasher);
             curve.points.hash(hasher);
+            curve.expression_source().hash(hasher);
         }
     }
     if let Some(camera) = &plan.camera {

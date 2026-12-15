@@ -1,3 +1,4 @@
+use crate::exo::{script_check_values, script_track_values};
 use crate::expression;
 use crate::keyframe_document::{evaluate_resolved_track, parse_hex_color, resolve_track};
 use crate::policy::{PlaybackMode, playback_mode, resolve_video_time};
@@ -54,6 +55,17 @@ impl SceneRenderPlan {
     /// Evaluates active render and audio layers at an absolute scene frame.
     pub fn evaluate(&mut self, current_frame: i32) -> SceneFramePlan {
         self.plan.compute_frame(EvaluationKey { current_frame })
+    }
+
+    /// Skip hidden visual layers before running their scripts. Audio, control
+    /// objects and cross-layer expression references keep their scene semantics.
+    pub fn evaluate_visible(
+        &mut self,
+        current_frame: i32,
+        hidden_layers: &[i32],
+    ) -> SceneFramePlan {
+        self.plan
+            .compute_output(EvaluationKey { current_frame }, hidden_layers)
     }
 
     /// Returns the number of effects cached by this plan.
@@ -573,6 +585,7 @@ fn point_value(point: &Value) -> Option<&Value> {
     point.as_object().and_then(|point| point.get("value"))
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct ResolvedTrack {
     fallback: Value,
     points: Arc<[Value]>,
@@ -597,6 +610,7 @@ impl ResolvedTrack {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
 struct CachedEffect {
     id: String,
     /// The document's display name, which `Effect.Param` references match.
@@ -823,6 +837,7 @@ impl CachedEffect {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
 struct CachedClip {
     clip_id: i32,
     layer: i32,
@@ -910,7 +925,7 @@ fn resolve_scene_expressions(
     }
     let scene = ExpressionScene {
         clips,
-        active,
+        active: Some(active),
         current_frame,
         layer_settings,
     };
@@ -944,7 +959,7 @@ fn resolve_scene_expressions(
 /// The active clips and layer names one frame's references resolve against.
 struct ExpressionScene<'a> {
     clips: &'a [CachedClip],
-    active: &'a [usize],
+    active: Option<&'a [usize]>,
     current_frame: i32,
     layer_settings: &'a BTreeMap<i32, LayerSetting>,
 }
@@ -1152,12 +1167,25 @@ impl ExpressionScene<'_> {
         self.clip_on_layer(layer)
     }
 
+    // The bake already knows the active indices. Timed expressions need to
+    // select them at the requested frame only if a layer reference is used.
+    fn active_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let len = self.active.map_or(self.clips.len(), <[usize]>::len);
+        (0..len).filter_map(|i| {
+            if let Some(active) = self.active {
+                return Some(active[i]);
+            }
+            let clip = &self.clips[i];
+            (clip.start_frame <= self.current_frame && self.current_frame < clip.end_frame)
+                .then_some(i)
+        })
+    }
+
     /// Every layer that has an active clip at this frame, sorted ascending.
     fn active_layers(&self) -> Vec<i32> {
         let mut layers = self
-            .active
-            .iter()
-            .filter_map(|&index| self.clips.get(index).map(|clip| clip.layer))
+            .active_indices()
+            .map(|i| self.clips[i].layer)
             .collect::<Vec<_>>();
         layers.sort_unstable();
         layers.dedup();
@@ -1165,7 +1193,7 @@ impl ExpressionScene<'_> {
     }
 
     fn clip_on_layer(&self, layer: i32) -> Option<usize> {
-        self.active.iter().copied().find(|&index| {
+        self.active_indices().find(|&index| {
             self.clips
                 .get(index)
                 .is_some_and(|clip| clip.layer == layer)
@@ -1252,6 +1280,7 @@ struct BakePlan {
     time_buckets: HashMap<i32, Vec<usize>>,
     unindexed_clips: Vec<usize>,
     effect_count: usize,
+    timed_scene: std::sync::OnceLock<Arc<TimedScene>>,
 }
 
 /// A layer setting reduced to what the frame evaluator needs.
@@ -1367,6 +1396,7 @@ impl BakePlan {
             time_buckets,
             unindexed_clips,
             effect_count,
+            timed_scene: Default::default(),
         }
     }
 
@@ -1401,10 +1431,10 @@ impl BakePlan {
     }
 
     fn compute_frame(&mut self, key: EvaluationKey) -> SceneFramePlan {
-        self.compute_output(key)
+        self.compute_output(key, &[])
     }
 
-    fn compute_output(&mut self, key: EvaluationKey) -> SceneFramePlan {
+    fn compute_output(&mut self, key: EvaluationKey, hidden_layers: &[i32]) -> SceneFramePlan {
         let selected = self.selected_clips(key);
         let mut frame_layers = Vec::new();
         let mut frame_audio = Vec::new();
@@ -1475,7 +1505,7 @@ impl BakePlan {
             .min_by_key(|(layer, _)| *layer);
 
         for index in selected {
-            let clip = &mut self.clips[index];
+            let clip = &self.clips[index];
             let relative_frame = key.current_frame.saturating_sub(clip.start_frame).max(0);
 
             if clip.clip_type == "audio" || clip.clip_type == "video" {
@@ -1548,6 +1578,9 @@ impl BakePlan {
                 }
             }
 
+            if hidden_layers.contains(&clip.layer) {
+                continue;
+            }
             let mut render_input = RenderBakeInput {
                 has_transform: 0,
                 x: 0.0,
@@ -1575,7 +1608,7 @@ impl BakePlan {
                     // it, not fall to zero: an object saved with only `x` would
                     // otherwise draw at scale 0 - invisible - in the preview and in an
                     // export, while every parameter it does carry looks correct.
-                    active_transform = Some(effect);
+                    active_transform = Some((effect_index, effect));
                     render_input.has_transform = 1;
                     render_input.x = effect.float_or("x", 0.0, relative_frame);
                     render_input.y = effect.float_or("y", 0.0, relative_frame);
@@ -1647,8 +1680,8 @@ impl BakePlan {
                     },
                     &mut transform,
                 );
-                let runs = |id| {
-                    evaluated_effects.iter().any(|effect| {
+                let runnable = |id: &str| {
+                    evaluated_effects.iter().find(|effect| {
                         effect.id == id
                             && effect
                                 .params
@@ -1657,10 +1690,12 @@ impl BakePlan {
                                 .is_some_and(|body| !body.is_empty())
                     })
                 };
-                let animate = runs("aviutl_anm_script");
-                let custom = clip.clip_type == "aviutl_script" && runs("aviutl_script");
-                let curves =
-                    std::cell::LazyCell::new(|| Arc::new(script_base_curve(active_transform)));
+                let animate = runnable("aviutl_anm_script").is_some();
+                let custom =
+                    runnable("aviutl_script").filter(|_| clip.clip_type == "aviutl_script");
+                let curves = std::cell::LazyCell::new(|| {
+                    Arc::new(script_base_curve(self, index, active_transform))
+                });
                 if animate {
                     // An ExEdit animation script mutates the object's own transform the
                     // same way, before any group control or layer nudge.
@@ -1706,9 +1741,9 @@ impl BakePlan {
                     self.fps,
                     &self.scene_timing,
                 );
-                let script = if custom {
+                let script = custom.map(|effect| {
                     script_render_plan(
-                        &clip.clip_type,
+                        effect,
                         &ScriptPlanInputs {
                             layer: clip.layer,
                             clip_id: clip.clip_id,
@@ -1720,11 +1755,8 @@ impl BakePlan {
                             camera: script_camera_at(camera_targets, clip.layer, &camera),
                             base_curve: Arc::clone(&curves),
                         },
-                        &evaluated_effects,
                     )
-                } else {
-                    None
-                };
+                });
                 frame_layers.push(RenderLayerPlan {
                     clip_id: clip.clip_id,
                     clip_type: clip.clip_type.clone(),
@@ -2130,40 +2162,148 @@ fn counter_text(
     )
 }
 
-/// Carries the active transform’s resolved keyframes for
-/// `obj.getvalue`'s time form. Points keep their own keyframe frames; a field without
-/// a track is absent from the map and reads its constant.
+/// Read-only expression inputs shared by all timed queries in a bake plan.
+/// The normal frame cache must never supply numbers from the playhead to a
+/// different sample. Keep only numeric inputs, references and shared tracks,
+/// not media, script bodies, audio plugins or per-frame caches.
+#[derive(Debug, PartialEq)]
+struct TimedScene {
+    clips: Vec<CachedClip>,
+    layer_settings: BTreeMap<i32, LayerSetting>,
+}
+
+impl TimedScene {
+    fn new(plan: &BakePlan) -> Self {
+        let clips = plan
+            .clips
+            .iter()
+            .map(|clip| CachedClip {
+                clip_id: clip.clip_id,
+                layer: clip.layer,
+                start_frame: clip.start_frame,
+                duration_frames: clip.duration_frames,
+                end_frame: clip.end_frame,
+                effects: clip
+                    .effects
+                    .iter()
+                    .map(|effect| CachedEffect {
+                        id: effect.id.clone(),
+                        name: effect.name.clone(),
+                        enabled: effect.enabled,
+                        known: effect.known,
+                        fps: effect.fps,
+                        params: effect
+                            .params
+                            .iter()
+                            .filter(|(_, value)| {
+                                numeric_value(value).is_some()
+                                    || value.as_str().is_some_and(expression::is_expression)
+                            })
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect(),
+                        tracks: effect.tracks.clone(),
+                        expressions: effect.expressions.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        Self {
+            clips,
+            layer_settings: plan.layer_settings.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TimedExpression {
+    scene: Arc<TimedScene>,
+    clip: usize,
+    effect: usize,
+    name: String,
+}
+
+impl TimedExpression {
+    pub(crate) fn last_frame(&self) -> i32 {
+        self.scene.clips[self.clip]
+            .duration_frames
+            .saturating_sub(1)
+            .max(0)
+    }
+
+    pub(crate) fn source(&self) -> Option<&str> {
+        self.scene.clips[self.clip].effects[self.effect].expression_source(&self.name)
+    }
+
+    pub(crate) fn sample(&self, frame: i32) -> f64 {
+        let clip = &self.scene.clips[self.clip];
+        let current_frame = clip.start_frame.saturating_add(frame);
+        let scene = ExpressionScene {
+            clips: &self.scene.clips,
+            active: None,
+            current_frame,
+            layer_settings: &self.scene.layer_settings,
+        };
+        let effect = &clip.effects[self.effect];
+        let value = scene
+            .resolve(
+                self.clip,
+                self.effect,
+                &self.name,
+                &mut HashSet::new(),
+                &mut HashMap::new(),
+            )
+            .map(Value::from)
+            .unwrap_or_else(|| effect.value(&self.name, frame));
+        qt_double(Some(&value)).clamp(-MAX_EVALUATED_VALUE, MAX_EVALUATED_VALUE)
+    }
+}
+
+/// Only build curves for transform fields that timed getvalue can address.
 fn script_base_curve(
-    transform: Option<&CachedEffect>,
+    plan: &BakePlan,
+    clip: usize,
+    transform: Option<(usize, &CachedEffect)>,
 ) -> BTreeMap<String, crate::exo::ScriptCurve> {
     let mut curves = BTreeMap::new();
-    let Some(transform) = transform else {
+    let Some((effect, transform)) = transform else {
         return curves;
     };
-    for (track_name, track) in &transform.tracks {
-        if !track.numeric {
-            continue;
-        }
-        // The curve is keyed by the name obj.getvalue documents (zoom, rx, ry, rz,
-        // alpha), not the transform effect's own parameter names.
-        let name = match track_name.as_str() {
-            "scale" => "zoom",
-            "rotationX" => "rx",
-            "rotationY" => "ry",
-            "rotationZ" => "rz",
-            "opacity" => "alpha",
-            other => other,
+    for (key, name) in [
+        ("x", "x"),
+        ("y", "y"),
+        ("z", "z"),
+        ("rotationX", "rx"),
+        ("rotationY", "ry"),
+        ("rotationZ", "rz"),
+        ("scale", "zoom"),
+        ("opacity", "alpha"),
+        ("aspect", "aspect"),
+        ("cx", "cx"),
+        ("cy", "cy"),
+        ("cz", "cz"),
+    ] {
+        let expression = transform.expression_source(key).map(|_| TimedExpression {
+            scene: Arc::clone(
+                plan.timed_scene
+                    .get_or_init(|| Arc::new(TimedScene::new(plan))),
+            ),
+            clip,
+            effect,
+            name: key.to_owned(),
+        });
+        let points = match transform.tracks.get(key) {
+            Some(track) if track.numeric && !track.points.is_empty() => Arc::clone(&track.points),
+            _ if expression.is_some() => Arc::default(),
+            _ => continue,
         };
-        if track.points.is_empty() {
-            continue;
-        }
-        // The resolved points keep each segment's own interpolation; the script
-        // runtime samples them with the document evaluator.
         curves.insert(
             name.to_owned(),
             crate::exo::ScriptCurve {
                 fps: transform.fps,
-                points: Arc::clone(&track.points),
+                points,
+                expression,
             },
         );
     }
@@ -2206,45 +2346,6 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
         }
     }
     (tracks, checks)
-}
-
-/// Trackbar values off a script effect's `exoTracks`. Object files store every value
-/// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as
-/// often as 15; both read the same here.
-fn script_track_values(value: Option<&Value>) -> Vec<(String, f64)> {
-    let Some(Value::Object(map)) = value else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(name, value)| {
-            let number = value.as_f64().or_else(|| {
-                value.as_str().and_then(|text| {
-                    // The raw form holds `15` or the animated
-                    // `start,end,motion,param`; both carry their leading number.
-                    crate::exo::TrackValue::parse(text).map(|track| track.start)
-                })
-            });
-            number.map(|number| (name.clone(), number))
-        })
-        .collect()
-}
-
-/// Checkbox values off a script effect's `exoChecks`, in the text and JSON forms.
-fn script_check_values(value: Option<&Value>) -> Vec<(String, bool)> {
-    let Some(Value::Object(map)) = value else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(name, value)| {
-            let flag = match value {
-                Value::Bool(flag) => Some(*flag),
-                Value::Number(number) => number.as_f64().map(|number| number != 0.0),
-                Value::String(text) => crate::exo::ExoFilter::parse_check(text),
-                _ => None,
-            };
-            flag.map(|flag| (name.clone(), flag))
-        })
-        .collect()
 }
 
 /// Facts an animation script evaluation needs.
@@ -2407,27 +2508,17 @@ struct ScriptPlanInputs {
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
 /// from the clip's own effect at the current frame, so a trackbar the importer animated
 /// through keyframes feeds the script its interpolated value.
-fn script_render_plan(
-    clip_type: &str,
-    inputs: &ScriptPlanInputs,
-    effects: &[EvaluatedEffect],
-) -> Option<ScriptRenderPlan> {
-    if clip_type != "aviutl_script" {
-        return None;
-    }
-    let effect = effects.iter().find(|effect| effect.id == clip_type)?;
+fn script_render_plan(effect: &EvaluatedEffect, inputs: &ScriptPlanInputs) -> ScriptRenderPlan {
     let value = |name| effect.params.get(name);
     let (tracks, checks) = script_values_at_frame(effect);
     let script_name = match value("exoScript") {
         Some(Value::String(name)) => name.clone(),
         _ => String::new(),
     };
-    let body = match value("scriptBody") {
-        Some(Value::String(body)) => body.clone(),
-        // Without a body there is nothing to run; the clip renders nothing, like a
-        // placeholder whose script was never installed.
-        _ => return None,
-    };
+    let body = value("scriptBody")
+        .and_then(Value::as_str)
+        .expect("selected runnable body")
+        .to_owned();
     let mut string_params: BTreeMap<&str, String> = [
         "exoScriptParameter",
         "scriptDialog",
@@ -2441,7 +2532,7 @@ fn script_render_plan(
             .map(|text| (name, text.to_owned()))
     })
     .collect();
-    Some(ScriptRenderPlan {
+    ScriptRenderPlan {
         script_name,
         body,
         tracks,
@@ -2476,7 +2567,7 @@ fn script_render_plan(
         }),
         camera: inputs.camera,
         pixels: None,
-    })
+    }
 }
 
 fn procedural_object_render_plan(
@@ -4229,6 +4320,29 @@ mod tests {
     }
 
     #[test]
+    fn custom_plan_uses_the_first_runnable_effect() {
+        for enabled in [false, true] {
+            let input = serde_json::to_vec(&json!({"fps":30.0, "clips":[{
+                "id":1, "durationFrames":30, "type":"aviutl_script", "effects":[
+                    {"id":"aviutl_script", "known":true},
+                    {"id":"aviutl_script", "known":true,"params":{"scriptBody":""}},
+                    {"id":"aviutl_script", "known":true,"enabled":enabled,
+                        "params":{"scriptBody":"obj.ox=3", "track0":4}}
+                ]
+            }]}))
+            .unwrap();
+            let mut plan = BakePlan::parse(&input).unwrap();
+            let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+            let script = frame.layers[0].script.as_ref();
+            assert_eq!(script.is_some(), enabled);
+            if let Some(script) = script {
+                assert_eq!(script.body, "obj.ox=3");
+                assert_eq!(script.tracks, [("track0".to_owned(), 4.0)]);
+            }
+        }
+    }
+
+    #[test]
     fn script_clips_carry_their_body_params_and_frame_timing() {
         let input = serde_json::to_vec(&json!({
             "fps": 30.0,
@@ -4388,6 +4502,37 @@ mod tests {
                 .evaluate(&Default::default())
                 .unwrap();
             assert_eq!(result.transform.ox, f64::from(expected));
+        }
+    }
+
+    #[test]
+    fn timed_queries_apply_expressions_at_the_requested_frame() {
+        let input = serde_json::to_vec(&json!({
+            "fps":30.0, "clips":[{"id":1, "layer":0, "startFrame":5, "durationFrames":60,
+            "type":"aviutl_script", "effects":[
+                {"id":"transform", "known":true, "params":{"x":"=value+2", "z":"=time*10", "cx":3, "cy":"=missing+1", "cz":"=above.x"},
+                 "expressions":{"cx":"x+value"},
+                 "keyframes":{"x":[{"frame":0,"value":0,"interp":"linear"},{"frame":30,"value":100}],
+                  "cy":[{"frame":0,"value":7}]}},
+                {"id":"aviutl_anm_script", "known":true, "params":{"scriptBody":"obj.oy = obj.getvalue('x',0.5)"}},
+                {"id":"aviutl_script", "known":true, "params":{"scriptBody":"assert(getvalue('x',0.5)==52 and getvalue('cx',0.5)==55 and getvalue('z',0.5)==5 and getvalue('cy',0.5)==7 and getvalue('cz',0.5)==12)"}}
+            ]}, {"id":2,"layer":1,"startFrame":19,"durationFrames":2,"type":"text",
+            "effects":[{"id":"transform","known":true,"params":{"x":12}}]}]
+        })).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        for current_frame in [5, 20, 35] {
+            let frame = plan.compute_frame(EvaluationKey { current_frame });
+            let layer = &frame.layers[0];
+            assert_eq!(layer.transform.y, 52.0);
+            if current_frame == 20 {
+                assert_eq!(layer.transform.x, 52.0);
+            }
+            layer
+                .script
+                .as_ref()
+                .unwrap()
+                .evaluate(&Default::default())
+                .unwrap();
         }
     }
 
