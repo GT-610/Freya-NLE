@@ -492,9 +492,11 @@ impl Evaluator {
             .with_memory_cap(MEMORY_CAP)
             .build();
         vm.set_loader_input_budget(LOADER_INPUT_BUDGET);
-        // The sandbox keeps the same safe surface the Qt expression host had:
-        // no loader, no io/os/debug, and the math alias plus shortcuts.
+        // Budget exhaustion must unwind to the host, not a Lua error handler.
+        // Remove protected calls before compiling any user expressions.
         for name in [
+            "pcall",
+            "xpcall",
             "load",
             "loadstring",
             "loadfile",
@@ -577,6 +579,28 @@ fn table_global(vm: &mut Vm, name: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expression_budget_exhaustion_returns_to_the_host() {
+        assert_eq!(
+            evaluate("(pcall == nil and xpcall == nil) and 1 or 0", 0.0, 0, 0.0),
+            Some(1.0)
+        );
+        let remaining = Cell::new(100);
+        assert_eq!(
+            evaluate_with_budget(
+                "(function() local n=0; for i=1,1000 do n=n+i end; return n end)()",
+                0.0,
+                0,
+                0.0,
+                Some(&remaining),
+            ),
+            None
+        );
+        assert_eq!(remaining.get(), 0);
+        // The thread-local VM must recover for the next ordinary request.
+        assert_eq!(evaluate("value * 2", 0.0, 0, 12.0), Some(24.0));
+    }
 
     #[test]
     fn evaluates_arithmetic_with_time_and_value_in_scope() {

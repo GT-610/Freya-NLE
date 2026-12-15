@@ -7430,9 +7430,16 @@ mod tests {
         let settings = workspace.object_settings(&catalog).unwrap();
         let row = &settings.effects[1].controls[0];
         assert_eq!(row.expression.as_deref(), Some("value * 2"));
-        assert_eq!(row.value, 24.0);
+        assert_eq!(row.script_readout, Some(24.0));
+        assert_eq!(row.value, 12.0);
         assert_eq!(row.start_value, 12.0);
         assert_eq!(row.end_value, 12.0);
+        assert!(workspace.set_effect_expression(1, "track0", Some("missing + 1")));
+        let settings = workspace.object_settings(&catalog).unwrap();
+        let row = &settings.effects[1].controls[0];
+        assert!(row.expression.is_some());
+        assert_eq!(row.script_readout, None);
+        assert_eq!(row.value, 12.0);
         assert!(workspace.set_effect_expression(1, "track0", None));
         let settings = workspace.object_settings(&catalog).unwrap();
         let row = &settings.effects[1].controls[0];

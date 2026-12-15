@@ -112,7 +112,9 @@ impl SceneRenderPlan {
         let mut values = BTreeMap::new();
         let mut cache = HashMap::new();
         for (i, effect) in clips[index].effects.iter().enumerate() {
-            if !matches!(effect.id.as_str(), "aviutl_script" | "aviutl_anm_script") {
+            if !effect.enabled
+                || !matches!(effect.id.as_str(), "aviutl_script" | "aviutl_anm_script")
+            {
                 continue;
             }
             for name in effect

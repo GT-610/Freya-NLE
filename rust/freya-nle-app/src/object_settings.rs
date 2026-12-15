@@ -61,6 +61,9 @@ pub struct ObjectControl {
     pub keyframed: bool,
     /// Reference expression stored on this parameter, when it has one.
     pub expression: Option<String>,
+    /// A successful script track evaluation, distinct from the stored binding
+    /// and the raw sample used for editing.
+    pub script_readout: Option<f64>,
     pub value: Value,
     pub relative_frame: i32,
     pub clip_duration: i32,
@@ -249,14 +252,15 @@ pub fn project_object_settings(
                         if is_running_script_effect(&effect.id) {
                             let mut rows = script_controls(effect, relative_frame, clip.duration);
                             for row in &mut rows {
-                                if row.expression.is_some()
+                                if effect.enabled
+                                    && row.expression.is_some()
                                     && row.kind == ObjectControlKind::Number
                                     && let Some(name) = &row.param
-                                    && let Some(value) =
-                                        readouts.get(&index).and_then(|values| values.get(name))
                                 {
-                                    // The editable start/end values stay on the raw track.
-                                    row.value = Value::from(*value);
+                                    row.script_readout = readouts
+                                        .get(&index)
+                                        .and_then(|values| values.get(name))
+                                        .copied();
                                 }
                             }
                             rows
@@ -433,6 +437,7 @@ fn script_controls(
                 param: Some(key.clone()),
                 label: label.to_owned(),
                 expression: control_expression(effect, key),
+                script_readout: None,
                 minimum: description
                     .and_then(|d| d.get("min"))
                     .and_then(Value::as_f64),
@@ -599,6 +604,7 @@ fn unsupported_control(param: &str, label: &str, value: Value) -> ObjectControl 
         param: Some(param.to_owned()),
         label: label.to_owned(),
         expression: None,
+        script_readout: None,
         minimum: None,
         maximum: None,
         step: None,
@@ -727,6 +733,7 @@ fn effect_controls(
                     && effect.params.get("linkedVideo").and_then(Value::as_bool) == Some(true),
                 keyframed: track.is_some(),
                 expression: expression.clone(),
+                script_readout: None,
                 value,
                 relative_frame,
                 clip_duration: clip_duration.max(0),
@@ -838,6 +845,7 @@ fn audio_plugin_controls(
                     .unwrap_or(false),
                 keyframed: track.is_some(),
                 expression: None,
+                script_readout: None,
                 value,
                 relative_frame: frame,
                 clip_duration: duration,
@@ -1337,6 +1345,7 @@ mod tests {
             disabled: false,
             keyframed: false,
             expression: None,
+            script_readout: None,
             value: json!(0),
             relative_frame: 0,
             clip_duration: 100,
@@ -1362,6 +1371,38 @@ mod tests {
         assert_eq!(edited["$aviqtlType"], "int");
         assert_eq!(edited["value"], 5);
         assert_eq!(edited["extension"], 7);
+    }
+
+    #[test]
+    fn only_enabled_script_controls_spend_the_inspector_budget() {
+        let expression = format!("value * 2{}", " ".repeat(9990));
+        let effects: Vec<_> = (0..20)
+            .map(|index| {
+                json!({
+                    "id":"aviutl_anm_script", "enabled":index >= 9,
+                    "params":{"track0":12}, "expressions":{"track0":expression}
+                })
+            })
+            .collect();
+        let state = TimelineState::from_json(&serde_json::to_vec(&json!({
+            "version":3, "scenes":[{"id":1,"duration":300}],
+            "clips":[{"id":7,"sceneId":1,"type":"rect","start":10,"duration":100,"effects":effects}]
+        })).unwrap()).unwrap();
+        let document = state.snapshot();
+        let (catalog, _) = EffectCatalog::load();
+        // The selected object is outside the playhead. Disabled effects must
+        // not starve the first enabled one; later ones can still hit the cap.
+        let settings =
+            project_object_settings(&document, &document.clips[0], 1, 0, &catalog, |_| false);
+        assert_eq!(settings.effects[9].controls[0].script_readout, Some(24.0));
+        for i in [0, 19] {
+            let row = &settings.effects[i].controls[0];
+            assert!(row.expression.is_some());
+            assert_eq!(row.script_readout, None);
+            assert_eq!(row.value, 12);
+            assert_eq!(row.start_value, 12);
+            assert_eq!(row.end_value, 12);
+        }
     }
 
     #[test]
