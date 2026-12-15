@@ -29,11 +29,57 @@ pub use encoding::TextEncoding;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,
-    ScriptTrack, dialog_items,
+    ScriptTrack, dialog_items, is_dialog_literal,
 };
 pub use track::TrackValue;
 
+use serde_json::Value;
 use std::fmt::{Display, Formatter};
+
+/// Trackbar values off a script effect's `exoTracks`. Object files store every value
+/// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as
+/// often as 15; both read the same here.
+pub(crate) fn script_track_values(value: Option<&Value>) -> Vec<(String, f64)> {
+    let Some(Value::Object(map)) = value else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| {
+            if !name.starts_with("track") {
+                return None;
+            }
+            let number = value.as_f64().or_else(|| {
+                value.as_str().and_then(|text| {
+                    // The raw form holds `15` or the animated
+                    // `start,end,motion,param`; both carry their leading number.
+                    TrackValue::parse(text).map(|track| track.start)
+                })
+            });
+            number.map(|number| (name.clone(), number))
+        })
+        .collect()
+}
+
+/// Checkbox values off a script effect's `exoChecks`, in the text and JSON forms.
+pub(crate) fn script_check_values(value: Option<&Value>) -> Vec<(String, bool)> {
+    let Some(Value::Object(map)) = value else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| {
+            if !name.starts_with("check") {
+                return None;
+            }
+            let flag = match value {
+                Value::Bool(flag) => Some(*flag),
+                Value::Number(number) => number.as_f64().map(|number| number != 0.0),
+                Value::String(text) => ExoFilter::parse_check(text),
+                _ => None,
+            };
+            flag.map(|flag| (name.clone(), flag))
+        })
+        .collect()
+}
 
 /// Upper bound on object sections. A real project has thousands, not hundreds of thousands;
 /// the limit exists so a malformed file cannot make the parser allocate without bound.

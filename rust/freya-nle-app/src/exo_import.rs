@@ -22,6 +22,7 @@ use freya_nle_core::api::{
 use freya_nle_core::exo::{
     DialogKind, ExoFile, ExoFilter, ExoObject, MAX_SCRIPT_BODY_BYTES, MotionBudget, MotionContext,
     MotionSample, ScriptEntry, TextEncoding, TrackValue, dialog_items, evaluate_motion,
+    is_dialog_literal,
 };
 use serde_json::{Map, Value, json};
 use std::{cell::Cell, collections::BTreeMap};
@@ -193,13 +194,15 @@ pub fn plan_import_with_scripts(
     placement: ImportPlacement,
 ) -> ImportOutcome {
     let mut outcome = ImportOutcome::default();
+    let disabled_bytes = scripts.map_or(0, |catalog| disabled_script_allowance(file, catalog));
     let context = ImportContext {
         encoding: file.encoding,
         fps: file.header.fps(),
         scripts,
         motion_budget: MotionBudget::default(),
         motion_fallbacks: Cell::new(0),
-        script_source_remaining: Cell::new(SCRIPT_SOURCE_BUDGET),
+        script_source_remaining: Cell::new(SCRIPT_SOURCE_BUDGET - disabled_bytes),
+        disabled_source_remaining: Cell::new(disabled_bytes),
         script_metadata: ScriptMetadataBudget {
             remaining: Cell::new(SCRIPT_METADATA_BUDGET),
             omitted: Cell::new(0),
@@ -351,9 +354,7 @@ fn translate_object(
     // ExEdit stores the drawing/transform filter last; everything between the object and it
     // is an effect in evaluation order.
     let filters = &object.filters;
-    let drawing_index = filters
-        .iter()
-        .rposition(|filter| is_drawing_filter(filter.display_name()));
+    let drawing_index = drawing_index(filters);
     let effect_end = drawing_index.unwrap_or(filters.len());
     // ExEdit appends these itself; they carry no artist intent and translating them would add
     // a filter AviUtl never showed in the object's stack.
@@ -825,9 +826,8 @@ impl ScriptMetadataBudget {
 /// variable with the value the object file stored, or the entry's declared default
 /// when it stored none. ExEdit sets these as globals before the script runs.
 ///
-/// Only literal defaults apply — a number, a `0x` colour, a boolean, or a quoted or
-/// bare string. A default that is an expression (`{}`, a constructor) stays out; the
-/// script sees nil there, which is what ExEdit shows before the dialog is touched.
+/// Only literal defaults apply, including nested Lua tables. Calls and computed
+/// expressions are not defaults; an explicit stored value takes precedence.
 pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
     if entry.dialog.is_empty() {
         return None;
@@ -898,13 +898,7 @@ fn literal_default(default: &str) -> Option<String> {
     if trimmed.parse::<f64>().is_ok() {
         return Some(trimmed.to_owned());
     }
-    // Quoted strings keep their quotes; a bare word is a string too. Anything with
-    // structure (braces, calls, operators) is an expression, not a literal.
-    if trimmed.len() >= 2
-        && ['"', '\'']
-            .iter()
-            .any(|&quote| trimmed.starts_with(quote) && trimmed.ends_with(quote))
-    {
+    if trimmed.starts_with(['{', '\'', '"', '[']) && is_dialog_literal(trimmed) {
         return Some(trimmed.to_owned());
     }
     if trimmed
@@ -1014,6 +1008,51 @@ fn capture_source_entries(effect: &mut EffectDocument, filter: &ExoFilter) {
     }
 }
 
+fn script_source<'a>(
+    scripts: &'a ScriptCatalog,
+    filter: &ExoFilter,
+    id: &str,
+) -> Option<(&'a ScriptEntry, &'a str, &'a std::path::Path)> {
+    match (id, filter.display_name()) {
+        ("aviutl_script", "カスタムオブジェクト" | "自定义物件" | "自訂物件") => {
+            scripts.object_script(filter)
+        }
+        ("aviutl_anm_script", "アニメーション効果" | "动画效果" | "動畫效果") => {
+            scripts.animation_script(filter)
+        }
+        _ => None,
+    }
+}
+
+fn drawing_index(filters: &[ExoFilter]) -> Option<usize> {
+    filters
+        .iter()
+        .rposition(|filter| is_drawing_filter(filter.display_name()))
+}
+
+/// Reserve the enabled bodies in import order without copying source or changing
+/// the order in which metadata, motion and diagnostics are produced.
+fn disabled_script_allowance(file: &ExoFile, scripts: &ScriptCatalog) -> usize {
+    let mut free = SCRIPT_SOURCE_BUDGET;
+    for object in &file.objects {
+        let end = drawing_index(&object.filters).unwrap_or(object.filters.len());
+        for (index, filter) in object.filters.iter().take(end).enumerate() {
+            let id = if index == 0 {
+                "aviutl_script"
+            } else {
+                "aviutl_anm_script"
+            };
+            if !filter.is_disabled()
+                && let Some((_, body, _)) = script_source(scripts, filter, id)
+                && body.len() <= MAX_SCRIPT_BODY_BYTES.min(free)
+            {
+                free -= body.len();
+            }
+        }
+    }
+    free
+}
+
 struct ImportContext<'a> {
     encoding: TextEncoding,
     fps: f64,
@@ -1021,6 +1060,7 @@ struct ImportContext<'a> {
     motion_budget: MotionBudget,
     motion_fallbacks: Cell<usize>,
     script_source_remaining: Cell<usize>,
+    disabled_source_remaining: Cell<usize>,
     script_metadata: ScriptMetadataBudget,
 }
 
@@ -1045,16 +1085,7 @@ impl FilterContext<'_> {
         let display = filter.display_name();
         let missing = || placeholder_note(display, filter.script_name());
         let scripts = self.import.scripts.ok_or_else(missing)?;
-        let (entry, body, directory) = match (id, display) {
-            ("aviutl_script", "カスタムオブジェクト" | "自定义物件" | "自訂物件") => {
-                scripts.object_script(filter)
-            }
-            ("aviutl_anm_script", "アニメーション効果" | "动画效果" | "動畫效果") => {
-                scripts.animation_script(filter)
-            }
-            _ => None,
-        }
-        .ok_or_else(missing)?;
+        let (entry, body, directory) = script_source(scripts, filter, id).ok_or_else(missing)?;
         let rejected = |reason: &str| {
             format!(
                 "{display}: ExEdit script {} {reason}, preserved as a disabled placeholder",
@@ -1066,13 +1097,16 @@ impl FilterContext<'_> {
                 "exceeds the {MAX_SCRIPT_BODY_BYTES}-byte script body limit"
             )));
         }
-        let remaining = self
-            .import
-            .script_source_remaining
+        let allowance = if filter.is_disabled() {
+            &self.import.disabled_source_remaining
+        } else {
+            &self.import.script_source_remaining
+        };
+        let remaining = allowance
             .get()
             .checked_sub(body.len())
             .ok_or_else(|| rejected("exceeds the aggregate script source budget"))?;
-        self.import.script_source_remaining.set(remaining);
+        allowance.set(remaining);
         let mut effect = placeholder_effect(filter, self.import.script_metadata.describe(entry));
         effect.id = id.to_owned();
         effect.enabled = !filter.is_disabled();
@@ -2383,14 +2417,69 @@ mod tests {
     }
 
     #[test]
+    fn enabled_animation_takes_priority_over_earlier_disabled_objects() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("full.obj"),
+            "-".repeat(MAX_SCRIPT_BODY_BYTES),
+        )
+        .unwrap();
+        std::fs::write(package.path().join("move.anm"), "obj.ox=2").unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let count = SCRIPT_SOURCE_BUDGET / MAX_SCRIPT_BODY_BYTES;
+        let mut data = "[exedit]\n".to_owned();
+        for i in 0..count {
+            data.push_str(&format!("[{i}]\nstart={f}\nend={f}\nlayer=1\n[{i}.0]\n_name=カスタムオブジェクト\nname=full\n_disable=1\ntrack0=12\n", f=i+1));
+        }
+        data.push_str(&format!(
+            "[{}.1]\n_name=アニメーション効果\nname=move\n",
+            count - 1
+        ));
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.placeholders, 1);
+        assert_eq!(outcome.report.scripts, count);
+        let last = &outcome.clips.last().unwrap().effects;
+        assert_eq!(last[0].params["scriptBody"], "obj.ox=2");
+        assert!(last[0].enabled);
+        assert_eq!(last[1].id, PLACEHOLDER_ID);
+        assert_eq!(last[1].params["exoTracks"]["track0"], "12");
+        assert!(!last[1].enabled);
+    }
+
+    #[test]
+    fn dialog_defaults_exclude_computed_values() {
+        for value in [
+            "{fn()}",
+            "{1 + 2}",
+            "{[key]=1}",
+            "{}, {}",
+            "{}; call()",
+            "'a' .. 'b'",
+        ] {
+            assert_eq!(literal_default(value), None, "{value}");
+        }
+    }
+
+    #[test]
     fn declared_defaults_and_stored_dialog_strings_reach_lua() {
         let package = tempfile::tempdir().unwrap();
         std::fs::write(
             package.path().join("settings.obj"),
             r#"--track0:Size,1,100,20
 --check0:Visible,1
---dialog:Style,style=plain;Title,title="default";Options,options={}
+--dialog:Artist's style,style=plain;Title,title="default";Options,options={1;2};Size,size={1;2;bounds={min=-4;max=5};[4]="a;b"}
 assert(style == "plain" and title == "a;b" and options[2] == "c;d")
+assert(size[2] == 2 and size.bounds.min == -4 and size[4] == "a;b")
 assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
 "#,
         )

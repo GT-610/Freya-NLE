@@ -521,8 +521,45 @@ fn parse_check(builder: &mut EntryBuilder, slot: &str, body: &str) {
     });
 }
 
+/// Accept a single literal string or table, never a call or computed field.
+/// Inspect the Lua parser's flat arena without executing the default.
+pub fn is_dialog_literal(source: &str) -> bool {
+    use luna_core::frontend::ast::{Expr, Stat, UnOp};
+    use luna_core::frontend::parser::parse;
+    use luna_core::version::LuaVersion;
+
+    let Ok(chunk) = parse(format!("return {source}").as_bytes(), LuaVersion::Lua51) else {
+        return false;
+    };
+    let [Stat::Return { exprs, .. }] = chunk.stats.as_slice() else {
+        return false;
+    };
+    matches!(exprs.as_slice(), [id] if matches!(chunk.expr(*id), Expr::Table { .. } | Expr::Str(_)))
+        && chunk.exprs.iter().all(|expr| match expr {
+            Expr::Nil
+            | Expr::True
+            | Expr::False
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Table { .. } => true,
+            Expr::UnOp {
+                op: UnOp::Neg,
+                operand,
+                ..
+            } => {
+                matches!(chunk.expr(*operand), Expr::Int(_) | Expr::Float(_))
+            }
+            _ => false,
+        })
+}
+
 /// Separate ExEdit dialog fields without cutting through Lua strings or tables.
 pub fn dialog_items(block: &str) -> impl Iterator<Item = &str> {
+    split_dialog(block, false)
+}
+
+fn split_dialog(block: &str, labelled: bool) -> impl Iterator<Item = &str> {
     let mut rest = block;
     std::iter::from_fn(move || {
         if rest.is_empty() {
@@ -531,7 +568,13 @@ pub fn dialog_items(block: &str) -> impl Iterator<Item = &str> {
         let bytes = rest.as_bytes();
         let mut state = LexState::Normal;
         let mut depth = 0usize;
-        let mut i = 0;
+        // Directive labels are plain text, not Lua. A malformed field without
+        // a comma must not swallow the next label either.
+        let mut i = if labelled {
+            rest.find([',', ';']).unwrap_or(bytes.len())
+        } else {
+            0
+        };
         while i < bytes.len() {
             let byte = bytes[i];
             match state {
@@ -578,7 +621,7 @@ pub fn dialog_items(block: &str) -> impl Iterator<Item = &str> {
 
 /// `--dialog:label,expr;label,expr;…` — one input per `;`-separated item.
 fn parse_dialog(builder: &mut EntryBuilder, body: &str) {
-    for item in dialog_items(body) {
+    for item in split_dialog(body, true) {
         let item = item.trim();
         if item.is_empty() {
             continue;

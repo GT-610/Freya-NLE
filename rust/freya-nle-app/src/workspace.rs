@@ -10079,6 +10079,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_script_controls_are_editable_without_changing_raw_values() {
+        let state = TimelineState::from_json(
+            br#"{
+            "version":3,"scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"effects":[
+                {"id":"aviutl_script","params":{"exoChecks":{"check0":"100","check1":"bad"},
+                    "exoTracks":{"track0":"12,50,1","track1":"2"},"track1":7}}
+            ]}]}"#,
+        )
+        .unwrap();
+        let mut workspace = WorkspaceModel::new(ProjectSession {
+            document: state.snapshot(),
+            state,
+            path: None,
+            media_directory: None,
+            dirty: false,
+        });
+        workspace.click_clip(1, false);
+        let settings = workspace.object_settings(&EffectCatalog::load().0).unwrap();
+        let controls = &settings.effects[0].controls;
+        assert_eq!(controls.len(), 3);
+        assert_eq!(controls[0].value, 12.0);
+        assert_eq!(controls[1].value, 7);
+        assert_eq!(controls[2].value, true);
+        assert!(workspace.set_effect_parameter_at_frame(0, "check0", 0, json!(false)));
+        let params = &workspace.document().clips[0].effects[0].params;
+        assert_eq!(params["check0"], false);
+        assert_eq!(params["exoChecks"], json!({"check0":"100","check1":"bad"}));
+        assert!(workspace.undo());
+        assert_eq!(
+            workspace.document().clips[0].effects[0].params["check0"],
+            true
+        );
+    }
+
+    #[test]
     fn object_settings_commands_follow_selection_and_preserve_typed_values() {
         let mut workspace = workspace_with_effects();
         workspace.click_clip(1, false);

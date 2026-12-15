@@ -370,17 +370,15 @@ fn script_controls(
     let duration = clip_duration.max(0);
     let frame = relative_frame.clamp(0, duration);
     let mut controls = Vec::new();
-    // Raw groups contain only explicit EXO overrides. Declared defaults are flat.
-    for (group, prefix) in [("exoTracks", "track"), ("exoChecks", "check")] {
-        let raw = effect.params.get(group).and_then(Value::as_object);
-        let keys = raw
-            .into_iter()
-            .flat_map(|map| map.keys())
-            .chain(effect.params.keys().filter(|name| name.starts_with(prefix)))
-            .collect::<std::collections::BTreeSet<_>>();
-        let is_check = group == "exoChecks";
-        for key in keys {
-            let fallback = effect.params.get(key).cloned().unwrap_or(Value::Null);
+    // Import and project loading materialize valid controls. Raw EXO fields
+    // without a typed parameter cannot be edited through the workspace.
+    for prefix in ["track", "check"] {
+        let is_check = prefix == "check";
+        for (key, fallback) in effect
+            .params
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+        {
             let track = effect.keyframes.as_ref().and_then(|tracks| tracks.get(key));
             let ControlSamples {
                 value,
@@ -390,7 +388,7 @@ fn script_controls(
                 start_value,
                 end_value,
                 start_interpolation,
-            } = control_samples(track, &fallback, frame, duration);
+            } = control_samples(track, fallback, frame, duration);
             let description = descriptions.get(key.as_str()).copied();
             let label = description
                 .and_then(|description| description.get("label"))
