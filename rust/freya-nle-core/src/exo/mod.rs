@@ -14,6 +14,7 @@
 
 mod draw;
 mod encoding;
+pub mod mapping;
 mod motion;
 mod script;
 mod track;

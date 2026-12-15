@@ -19,9 +19,8 @@
 //!   loads report the size ExEdit's figure dialog uses (`size` is the drawn half-extent,
 //!   so a figure of size 100 covers 200 px). Of the shipped package's scripts that load
 //!   text, three in eight read `obj.w`/`obj.h` afterwards; those position differently.
-//! - `obj.rand` is deterministic per object, frame, and seed — the property ExEdit
-//!   documents — but the sequence itself is this module's own, so noise textures differ
-//!   from AviUtl's exact output.
+//! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
+//!   so their sequences can differ from the original project's.
 //! - Pixel reads ask the caller for one current-image raster. Writes snapshot
 //!   that raster for subsequent draws; frame-buffer access, other layers and
 //!   movie loads return [`ScriptDrawError::Unsupported`].
