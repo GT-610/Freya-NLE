@@ -18,7 +18,7 @@ use clru::CLruCache;
 use luna_core::runtime::Value;
 use luna_core::version::LuaVersion;
 use luna_core::vm::{HostRootTicket, Vm};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
 
 /// The Qt host rejected anything longer before it reached the parser.
@@ -439,13 +439,38 @@ pub(crate) fn evaluate(
     index: i32,
     current_value: f64,
 ) -> Option<f64> {
-    if expression.len() > MAX_EXPRESSION_LENGTH {
+    evaluate_with_budget(expression, time_seconds, index, current_value, None)
+}
+
+/// Nested expressions share the caller's remaining instructions, while each
+/// invocation still has the normal expression cap. Charge failed calls too.
+pub(crate) fn evaluate_with_budget(
+    expression: &str,
+    time_seconds: f64,
+    index: i32,
+    current_value: f64,
+    remaining: Option<&Cell<i64>>,
+) -> Option<f64> {
+    let allowance = remaining
+        .map_or(INSTRUCTION_BUDGET, Cell::get)
+        .min(INSTRUCTION_BUDGET);
+    if expression.len() > MAX_EXPRESSION_LENGTH || allowance <= 0 {
         return None;
     }
     EVALUATOR.with(|slot| {
         let mut slot = slot.borrow_mut();
         let evaluator = slot.get_or_insert_with(Evaluator::new);
-        evaluator.evaluate(expression, time_seconds, index, current_value)
+        evaluator.vm.set_instr_budget(Some(allowance));
+        let result = evaluator.evaluate(expression, time_seconds, index, current_value);
+        if let Some(remaining) = remaining {
+            let left = evaluator
+                .vm
+                .instr_budget_remaining()
+                .unwrap_or(0)
+                .clamp(0, allowance);
+            remaining.set(remaining.get() - (allowance - left));
+        }
+        result
     })
 }
 
@@ -522,7 +547,6 @@ impl Evaluator {
             }
         };
         let function = ticket.and_then(|ticket| self.vm.read_host(ticket))?;
-        self.vm.set_instr_budget(Some(INSTRUCTION_BUDGET));
         let _ = self.vm.set_global("time", time_seconds);
         let _ = self.vm.set_global("t", time_seconds);
         let _ = self.vm.set_global("index", i64::from(index));

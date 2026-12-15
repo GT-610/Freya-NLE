@@ -198,9 +198,14 @@ impl ScriptCurve {
         if !time_seconds.is_finite() || !self.fps.is_finite() || self.fps <= 0.0 {
             return None;
         }
-        let (first, last) = match (self.points.first(), self.points.last()) {
-            (Some(a), Some(b)) => (point_frame(a), point_frame(b)),
-            _ => (0, self.expression.as_ref()?.last_frame()),
+        // A held keyframe stops changing the input, not the expression clock.
+        let (first, last) = if let Some(expression) = &self.expression {
+            (0, expression.last_frame())
+        } else {
+            (
+                point_frame(self.points.first()?),
+                point_frame(self.points.last()?),
+            )
         };
         // Even finite seconds may overflow when scaled by the frame rate.
         Some(
@@ -211,16 +216,28 @@ impl ScriptCurve {
         )
     }
 
-    fn sample_frame(&self, frame: i32) -> Option<f64> {
-        if let Some(expression) = &self.expression {
-            return Some(expression.sample(frame));
-        }
-        let sampled = crate::keyframe_document::evaluate_resolved_track(
-            &self.points,
-            frame,
-            &serde_json::Value::Null,
-        );
-        crate::bake_plan::numeric_value(&sampled).or_else(|| sampled.as_str()?.parse().ok())
+    fn sample_frame(&self, name: &str, frame: i32, remaining: &Cell<i64>) -> Option<f64> {
+        use crate::bake_plan::MAX_EVALUATED_VALUE;
+        let value = if let Some(expression) = &self.expression {
+            let value = expression.sample(frame, remaining);
+            if remaining.get() <= 0 {
+                return None;
+            }
+            value
+        } else {
+            let sampled = crate::keyframe_document::evaluate_resolved_track(
+                &self.points,
+                frame,
+                &serde_json::Value::Null,
+            );
+            crate::bake_plan::numeric_value(&sampled).or_else(|| sampled.as_str()?.parse().ok())?
+        };
+        let limit = if name == "aspect" {
+            1.0
+        } else {
+            MAX_EVALUATED_VALUE
+        };
+        Some(value.clamp(-limit, limit))
     }
 }
 
@@ -231,7 +248,11 @@ impl ScriptBaseValues {
         let Some(curve) = self.curve.get(name) else {
             return self.constant(name);
         };
-        curve.sample_frame(curve.frame_at(time_seconds)?)
+        curve.sample_frame(
+            name,
+            curve.frame_at(time_seconds)?,
+            &Cell::new(DEFAULT_INSTRUCTION_BUDGET),
+        )
     }
 
     /// The unanimated value of a base field.
@@ -1876,23 +1897,21 @@ fn sampled_curve_value(vm: &mut Vm, function: u32, name: &str, seconds: f64) -> 
     let curves = curves.downcast::<CurveSet>()?;
     let curve = curves.curves.get(name)?;
     let frame = curve.frame_at(seconds)?;
+    let remaining = Cell::new(vm.instr_budget_remaining().unwrap_or(0));
     if curve.expression.is_none() {
-        return curve.sample_frame(frame).map(Value::Float);
+        return curve
+            .sample_frame(name, frame, &remaining)
+            .map(Value::Float);
     }
     let key = (name.to_owned(), frame);
     let mut samples = curves.samples.borrow_mut();
     if let Some(&value) = samples.get(&key) {
         return Some(Value::Float(value));
     }
-    // Charge before invoking the native expression resolver. Exhaustion is
-    // reported as Budget by evaluate_script_draw, not a successful fallback.
-    const EXPRESSION_COST: i64 = 4096;
-    let left = vm.instr_budget_remaining().unwrap_or(0) - EXPRESSION_COST;
-    vm.set_instr_budget(Some(left.max(0)));
-    if left <= 0 {
-        return None;
-    }
-    let value = curve.sample_frame(frame)?;
+    // Return only unspent instructions, even when the nested call fails.
+    let result = curve.sample_frame(name, frame, &remaining);
+    vm.set_instr_budget(Some(remaining.get()));
+    let value = result?;
     samples.insert(key, value);
     Some(Value::Float(value))
 }

@@ -7420,6 +7420,27 @@ mod tests {
     }
 
     #[test]
+    fn script_control_shows_and_clears_expression_without_overwriting_inputs() {
+        let mut workspace = test_workspace_with_script_clip();
+        workspace.switch_scene(2);
+        workspace.selection.replace([3]);
+        let catalog = EffectCatalog::load().0;
+        assert!(workspace.set_effect_parameter_at_frame(1, "track0", 0, json!(12.0)));
+        assert!(workspace.set_effect_expression(1, "track0", Some("value * 2")));
+        let settings = workspace.object_settings(&catalog).unwrap();
+        let row = &settings.effects[1].controls[0];
+        assert_eq!(row.expression.as_deref(), Some("value * 2"));
+        assert_eq!(row.value, 24.0);
+        assert_eq!(row.start_value, 12.0);
+        assert_eq!(row.end_value, 12.0);
+        assert!(workspace.set_effect_expression(1, "track0", None));
+        let settings = workspace.object_settings(&catalog).unwrap();
+        let row = &settings.effects[1].controls[0];
+        assert!(row.expression.is_none());
+        assert_eq!(row.value, 12.0);
+    }
+
+    #[test]
     fn editing_a_running_scripts_flat_parameter_reaches_the_bake() {
         // A script object with the flat value the importer writes; the ordinary
         // parameter edit changes it, and the bake's script plan sees the new value.

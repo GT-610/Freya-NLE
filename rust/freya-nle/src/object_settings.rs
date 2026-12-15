@@ -1640,7 +1640,16 @@ fn push_object_settings_rows(
         let localized_label = localized_effect_metadata(&control.label).into_owned();
         // A parameter driven by a reference expression reads differently from
         // a stored number; the marker keeps the two apart in the row.
-        let localized_label = if control.expression.is_some() {
+        let localized_label = if control.expression.is_some()
+            && control.source_kind == "script"
+            && control.kind == ObjectControlKind::Number
+        {
+            // Keep the result separate from the editable expression inputs.
+            format!(
+                "ƒ {} · {localized_label}",
+                control.display_value_at(&control.value)
+            )
+        } else if control.expression.is_some() {
             format!("{localized_label} ƒ")
         } else {
             localized_label

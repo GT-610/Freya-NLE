@@ -68,6 +68,71 @@ impl SceneRenderPlan {
             .compute_output(EvaluationKey { current_frame }, hidden_layers)
     }
 
+    /// Resolve the selected clip's expression readouts without running scripts,
+    /// decoding media or constructing a render plan for every inactive clip.
+    pub fn script_inspector_expressions(
+        document: &ProjectDocument,
+        clip: &ClipDocument,
+        relative_frame: i32,
+    ) -> BTreeMap<usize, BTreeMap<String, f64>> {
+        let Some(scene) = document
+            .scenes
+            .iter()
+            .find(|scene| scene.id == clip.scene_id)
+        else {
+            return BTreeMap::new();
+        };
+        let current_frame = clip.start.saturating_add(relative_frame);
+        let clips: Vec<_> = document
+            .clips
+            .iter()
+            .filter(|other| {
+                other.scene_id == scene.id
+                    && (other.id == clip.id
+                        || (other.start <= current_frame
+                            && current_frame < other.start.saturating_add(other.duration)))
+            })
+            .map(|other| CachedClip::from_document(other, scene.fps))
+            .collect();
+        let Some(index) = clips.iter().position(|item| item.clip_id == clip.id) else {
+            return BTreeMap::new();
+        };
+        let settings = scene
+            .layer_settings
+            .iter()
+            .map(|s| (s.layer, LayerSetting::from_document(s)))
+            .collect();
+        let inputs = ExpressionScene {
+            clips: &clips,
+            active: None,
+            current_frame,
+            layer_settings: &settings,
+            remaining: Some(&std::cell::Cell::new(100_000)),
+        };
+        let mut values = BTreeMap::new();
+        let mut cache = HashMap::new();
+        for (i, effect) in clips[index].effects.iter().enumerate() {
+            if !matches!(effect.id.as_str(), "aviutl_script" | "aviutl_anm_script") {
+                continue;
+            }
+            for name in effect
+                .expressions
+                .keys()
+                .filter(|name| name.starts_with("track"))
+            {
+                if let Some(value) = inputs.resolve(index, i, name, &mut HashSet::new(), &mut cache)
+                    && value.is_finite()
+                {
+                    values
+                        .entry(i)
+                        .or_insert_with(BTreeMap::new)
+                        .insert(name.clone(), value);
+                }
+            }
+        }
+        values
+    }
+
     /// Returns the number of effects cached by this plan.
     pub fn effect_count(&self) -> usize {
         self.plan.effect_count
@@ -99,7 +164,7 @@ pub struct CameraRenderPlan {
 ///
 /// Far outside anything the interface can set, but small enough that the cast
 /// cannot overflow to infinity.
-const MAX_EVALUATED_VALUE: f64 = 1.0e30;
+pub(crate) const MAX_EVALUATED_VALUE: f64 = 1.0e30;
 
 /// Evaluated transform values for a render layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -555,12 +620,11 @@ pub(crate) fn numeric_value(value: &Value) -> Option<f64> {
 }
 
 fn qt_double(value: Option<&Value>) -> f64 {
-    let Some(value) = value.map(payload) else {
-        return 0.0;
-    };
-    numeric_value(value)
-        .or_else(|| value.as_str().and_then(|value| value.parse::<f64>().ok()))
-        .unwrap_or(0.0)
+    value.and_then(qt_number).unwrap_or(0.0)
+}
+
+fn qt_number(value: &Value) -> Option<f64> {
+    numeric_value(value).or_else(|| payload(value).as_str()?.parse().ok())
 }
 
 fn qt_bool(value: Option<&Value>, fallback: bool) -> bool {
@@ -736,14 +800,17 @@ impl CachedEffect {
         if let Some(value) = self.resolved_expressions.get(name) {
             return Value::from(*value);
         }
-        let base = if let Some(value) = self.numeric_values.get(name) {
+        self.expression_value(name, frame, self.raw_value(name, frame))
+    }
+
+    fn raw_value(&self, name: &str, frame: i32) -> Value {
+        if let Some(value) = self.numeric_values.get(name) {
             Value::from(*value)
         } else if let Some(track) = self.tracks.get(name) {
             track.evaluate(frame)
         } else {
             self.params.get(name).cloned().unwrap_or(Value::Null)
-        };
-        self.expression_value(name, frame, base)
+        }
     }
 
     /// Seconds from the start of the object, which both expression paths use.
@@ -784,14 +851,7 @@ impl CachedEffect {
     /// The frame value without applying the expression, so `$` and sibling
     /// references read real numbers instead of recursing into the expression.
     fn raw_numeric(&self, name: &str, frame: i32) -> Option<f64> {
-        let value = if let Some(value) = self.numeric_values.get(name) {
-            Value::from(*value)
-        } else if let Some(track) = self.tracks.get(name) {
-            track.evaluate(frame)
-        } else {
-            self.params.get(name).cloned()?
-        };
-        numeric_value(&value)
+        numeric_value(&self.raw_value(name, frame))
     }
 
     /// Applies an AviUtl `=expression` stored for `name` on top of the keyframe
@@ -924,6 +984,7 @@ fn resolve_scene_expressions(
         return;
     }
     let scene = ExpressionScene {
+        remaining: None,
         clips,
         active: Some(active),
         current_frame,
@@ -958,6 +1019,7 @@ fn resolve_scene_expressions(
 
 /// The active clips and layer names one frame's references resolve against.
 struct ExpressionScene<'a> {
+    remaining: Option<&'a std::cell::Cell<i64>>,
     clips: &'a [CachedClip],
     active: Option<&'a [usize]>,
     current_frame: i32,
@@ -965,6 +1027,18 @@ struct ExpressionScene<'a> {
 }
 
 impl ExpressionScene<'_> {
+    // Native reference scans and substitutions run outside the Lua VM.
+    fn charge(&self, work: usize) -> Option<()> {
+        if let Some(remaining) = self.remaining {
+            let left = remaining.get().saturating_sub(work as i64).max(0);
+            remaining.set(left);
+            if left == 0 {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     fn relative_frame(&self, clip_index: usize) -> i32 {
         self.clips.get(clip_index).map_or(0, |clip| {
             self.current_frame.saturating_sub(clip.start_frame).max(0)
@@ -979,6 +1053,14 @@ impl ExpressionScene<'_> {
         visiting: &mut HashSet<(usize, usize, String)>,
         cache: &mut HashMap<(usize, usize, String), Option<f64>>,
     ) -> Option<f64> {
+        self.charge(64)?;
+        // Bound the native call stack independently of the instruction count.
+        if let Some(remaining) = self.remaining
+            && visiting.len() >= 64
+        {
+            remaining.set(0);
+            return None;
+        }
         let key = (clip_index, effect_index, name.to_owned());
         if let Some(cached) = cache.get(&key) {
             return *cached;
@@ -989,12 +1071,19 @@ impl ExpressionScene<'_> {
         let resolved = (|| {
             let effect = self.clips.get(clip_index)?.effects.get(effect_index)?;
             let source = effect.expression_source(name)?;
+            self.charge(source.len())?;
             let frame = self.relative_frame(clip_index);
             let substituted = substitute_references(source, &mut |chain| {
                 self.resolve_chain(clip_index, effect_index, name, chain, visiting, cache)
             });
             let value = effect.raw_numeric(name, frame).unwrap_or(0.0);
-            expression::evaluate(&substituted, effect.time_seconds(frame), 0, value)
+            expression::evaluate_with_budget(
+                &substituted,
+                effect.time_seconds(frame),
+                0,
+                value,
+                self.remaining,
+            )
         })();
         visiting.remove(&key);
         cache.insert(key, resolved);
@@ -1012,6 +1101,7 @@ impl ExpressionScene<'_> {
         visiting: &mut HashSet<(usize, usize, String)>,
         cache: &mut HashMap<(usize, usize, String), Option<f64>>,
     ) -> Option<f64> {
+        self.charge(32)?;
         if chain == "$" {
             return self.resolve_parameter(
                 clip_index,
@@ -1028,6 +1118,7 @@ impl ExpressionScene<'_> {
                 self.resolve_parameter(clip_index, effect_index, self_param, param, visiting, cache)
             }
             [scope, param] => {
+                self.charge(self.layer_settings.len())?;
                 if self.is_layer_scope(scope) {
                     let target = self.layer_target(clip_index, scope)?;
                     let target_effect = self.same_effect_on(target, clip_index, effect_index)?;
@@ -1078,6 +1169,7 @@ impl ExpressionScene<'_> {
     }
 
     fn effect_by_name(&self, clip_index: usize, name: &str) -> Option<usize> {
+        self.charge(self.clips.get(clip_index)?.effects.len())?;
         // A reference must resolve to an effect the render loop actually runs;
         // reading a bypassed effect's value would apply a parameter the user
         // turned off.
@@ -1096,6 +1188,7 @@ impl ExpressionScene<'_> {
         source_clip: usize,
         source_effect: usize,
     ) -> Option<usize> {
+        self.charge(self.clips.get(target_clip)?.effects.len())?;
         let source = self.clips.get(source_clip)?.effects.get(source_effect)?;
         self.clips
             .get(target_clip)?
@@ -1124,6 +1217,7 @@ impl ExpressionScene<'_> {
     }
 
     fn layer_target(&self, from_clip: usize, scope: &str) -> Option<usize> {
+        self.charge(self.layer_settings.len() + self.clips.len())?;
         let from_layer = self.clips.get(from_clip)?.layer;
         let lower = scope.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("layer")
@@ -1149,6 +1243,7 @@ impl ExpressionScene<'_> {
         } else {
             digits.parse::<usize>().ok().filter(|count| *count > 0)?
         };
+        self.charge(self.clips.len() * (1 + self.clips.len().max(1).ilog2() as usize))?;
         let layers = self.active_layers();
         let layer = if direction > 0 {
             layers
@@ -1696,6 +1791,24 @@ impl BakePlan {
                 let curves = std::cell::LazyCell::new(|| {
                     Arc::new(script_base_curve(self, index, active_transform))
                 });
+                // Both script kinds see standard drawing, before animation,
+                // group transforms and layer offsets change the composite.
+                let script = custom.map(|effect| {
+                    script_render_plan(
+                        effect,
+                        &ScriptPlanInputs {
+                            layer: clip.layer,
+                            clip_id: clip.clip_id,
+                            frame: relative_frame,
+                            duration_frames: clip.duration_frames,
+                            fps: self.fps,
+                            screen: (self.scene_width, self.scene_height),
+                            transform,
+                            camera: script_camera_at(camera_targets, clip.layer, &camera),
+                            base_curve: Arc::clone(&curves),
+                        },
+                    )
+                });
                 if animate {
                     // An ExEdit animation script mutates the object's own transform the
                     // same way, before any group control or layer nudge.
@@ -1741,22 +1854,6 @@ impl BakePlan {
                     self.fps,
                     &self.scene_timing,
                 );
-                let script = custom.map(|effect| {
-                    script_render_plan(
-                        effect,
-                        &ScriptPlanInputs {
-                            layer: clip.layer,
-                            clip_id: clip.clip_id,
-                            frame: relative_frame,
-                            duration_frames: clip.duration_frames,
-                            fps: self.fps,
-                            screen: (self.scene_width, self.scene_height),
-                            transform,
-                            camera: script_camera_at(camera_targets, clip.layer, &camera),
-                            base_curve: Arc::clone(&curves),
-                        },
-                    )
-                });
                 frame_layers.push(RenderLayerPlan {
                     clip_id: clip.clip_id,
                     clip_type: clip.clip_type.clone(),
@@ -2196,7 +2293,7 @@ impl TimedScene {
                             .params
                             .iter()
                             .filter(|(_, value)| {
-                                numeric_value(value).is_some()
+                                qt_number(value).is_some()
                                     || value.as_str().is_some_and(expression::is_expression)
                             })
                             .map(|(name, value)| (name.clone(), value.clone()))
@@ -2236,10 +2333,11 @@ impl TimedExpression {
         self.scene.clips[self.clip].effects[self.effect].expression_source(&self.name)
     }
 
-    pub(crate) fn sample(&self, frame: i32) -> f64 {
+    pub(crate) fn sample(&self, frame: i32, remaining: &std::cell::Cell<i64>) -> f64 {
         let clip = &self.scene.clips[self.clip];
         let current_frame = clip.start_frame.saturating_add(frame);
         let scene = ExpressionScene {
+            remaining: Some(remaining),
             clips: &self.scene.clips,
             active: None,
             current_frame,
@@ -2255,8 +2353,9 @@ impl TimedExpression {
                 &mut HashMap::new(),
             )
             .map(Value::from)
-            .unwrap_or_else(|| effect.value(&self.name, frame));
-        qt_double(Some(&value)).clamp(-MAX_EVALUATED_VALUE, MAX_EVALUATED_VALUE)
+            // Do not restart a failed inline expression with a fresh allowance.
+            .unwrap_or_else(|| effect.raw_value(&self.name, frame));
+        qt_double(Some(&value))
     }
 }
 
@@ -4503,6 +4602,82 @@ mod tests {
                 .unwrap();
             assert_eq!(result.transform.ox, f64::from(expected));
         }
+    }
+
+    #[test]
+    fn custom_scripts_read_standard_drawing_before_layer_offsets_and_animation() {
+        let input = serde_json::to_vec(&json!({
+            "fps":30.0, "layerSettings":[{"layer":1,"x":20}],
+            "clips":[{"id":1,"layer":1,"durationFrames":60,"type":"aviutl_script","effects":[
+                {"id":"transform","known":true,"params":{"x":10,"y":"12","aspect":"=2"},
+                 "expressions":{"y":"missing + 1"},"keyframes":{"x":[{"frame":0,"value":10}]}},
+                {"id":"aviutl_anm_script","known":true,"params":{"scriptBody":"obj.oy=5"}},
+                {"id":"aviutl_script","known":true,"params":{"scriptBody":"assert(getvalue('x')==10 and getvalue('x',obj.time)==10 and getvalue('y')==12 and getvalue('y',obj.time)==12 and getvalue('aspect')==1 and getvalue('aspect',obj.time)==1)"}}
+            ]}]
+        })).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 15 });
+        let layer = &frame.layers[0];
+        assert_eq!((layer.transform.x, layer.transform.y), (30.0, 17.0));
+        layer
+            .script
+            .as_ref()
+            .unwrap()
+            .evaluate(&Default::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn timed_clocks_follow_clip_bounds_and_aspect_tracks_are_clamped() {
+        let input = serde_json::to_vec(&json!({"fps":30.0,"clips":[{
+            "id":1,"durationFrames":60,"type":"aviutl_script","effects":[
+                {"id":"transform","known":true,"params":{"x":"=time*10","aspect":0},
+                 "keyframes":{"x":[{"frame":10,"value":0},{"frame":30,"value":5}],
+                    "aspect":[{"frame":0,"value":-2},{"frame":15,"value":0.5},{"frame":30,"value":2}]}},
+                {"id":"aviutl_script","known":true,"params":{"scriptBody":"assert(getvalue('x',1.5)==15 and getvalue('x',0)==0 and getvalue('aspect',0)==-1 and getvalue('aspect',0.5)==0.5 and getvalue('aspect',1.5)==1)"}}
+            ]
+        }]})).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 45 });
+        let script = frame.layers[0].script.as_ref().unwrap();
+        assert_eq!(frame.layers[0].transform.x, 15.0);
+        let base = script.base.as_ref().unwrap();
+        assert_eq!(base.value_at("x", 1e308), Some(59.0 / 30.0 * 10.0));
+        assert_eq!(base.value_at("aspect", -1e308), Some(-1.0));
+        script.evaluate(&Default::default()).unwrap();
+    }
+
+    #[test]
+    fn timed_reads_debit_nested_vm_work_but_reuse_the_same_sample() {
+        use crate::exo::{ScriptDrawBudget, ScriptDrawError};
+        let input = serde_json::to_vec(&json!({"fps":30.0,"clips":[{
+            "id":1,"durationFrames":60,"type":"aviutl_script","effects":[
+                {"id":"transform","known":true,"params":{"x":"=y+1",
+                 "y":"=(function() local a=0; for i=1,5000 do a=a+1 end; return a end)()"}},
+                {"id":"aviutl_script","known":true,"params":{"scriptBody":"assert(getvalue('x',0)==5001)"}}
+            ]
+        }]})).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        let mut frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let script = frame.layers[0].script.as_mut().unwrap();
+        let small = ScriptDrawBudget::new(6000);
+        assert_eq!(
+            script.evaluate(&small).unwrap_err(),
+            ScriptDrawError::Budget
+        );
+        script.body = "return".into();
+        assert_eq!(
+            script.evaluate(&small).unwrap_err(),
+            ScriptDrawError::Budget
+        );
+        let budget = ScriptDrawBudget::new(100_000);
+        script.body = "for i=1,100 do assert(getvalue('x',0)==5001) end".into();
+        script.evaluate(&budget).unwrap();
+        script.body = "for i=1,15 do getvalue('x',i/30) end".into();
+        assert_eq!(
+            script.evaluate(&budget).unwrap_err(),
+            ScriptDrawError::Budget
+        );
     }
 
     #[test]

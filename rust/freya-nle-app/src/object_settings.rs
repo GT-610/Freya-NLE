@@ -224,6 +224,13 @@ pub fn project_object_settings(
         .saturating_sub(clip.start)
         .clamp(0, clip.duration.max(0));
     let audio_plugin_mode = clip.clip_type == "audio";
+    let readouts = std::cell::LazyCell::new(|| {
+        freya_nle_core::api::SceneRenderPlan::script_inspector_expressions(
+            document,
+            clip,
+            relative_frame,
+        )
+    });
     let effects = clip
         .effects
         .iter()
@@ -240,7 +247,19 @@ pub fn project_object_settings(
                 controls: metadata.map_or_else(
                     || {
                         if is_running_script_effect(&effect.id) {
-                            script_controls(effect, relative_frame, clip.duration)
+                            let mut rows = script_controls(effect, relative_frame, clip.duration);
+                            for row in &mut rows {
+                                if row.expression.is_some()
+                                    && row.kind == ObjectControlKind::Number
+                                    && let Some(name) = &row.param
+                                    && let Some(value) =
+                                        readouts.get(&index).and_then(|values| values.get(name))
+                                {
+                                    // The editable start/end values stay on the raw track.
+                                    row.value = Value::from(*value);
+                                }
+                            }
+                            rows
                         } else {
                             placeholder_controls(effect)
                         }
@@ -357,6 +376,15 @@ fn control_samples(
     }
 }
 
+fn control_expression(effect: &EffectDocument, name: &str) -> Option<String> {
+    effect
+        .extra
+        .get("expressions")?
+        .get(name)?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Editable controls for a running ExEdit script effect: one Number row per trackbar
 /// and one Boolean row per checkbox, labelled and ranged from the script's declared
 /// parameter model. The flat `track0`/`check0` parameters are what the standard editor
@@ -404,7 +432,7 @@ fn script_controls(
                 source_kind: "script".to_owned(),
                 param: Some(key.clone()),
                 label: label.to_owned(),
-                expression: None,
+                expression: control_expression(effect, key),
                 minimum: description
                     .and_then(|d| d.get("min"))
                     .and_then(Value::as_f64),
@@ -631,15 +659,9 @@ fn effect_controls(
                 })
                 .cloned()
                 .unwrap_or(Value::Null);
-            let expression = param.as_deref().and_then(|name| {
-                effect
-                    .extra
-                    .get("expressions")
-                    .and_then(Value::as_object)
-                    .and_then(|expressions| expressions.get(name))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
+            let expression = param
+                .as_deref()
+                .and_then(|name| control_expression(effect, name));
             let track = param
                 .as_deref()
                 .and_then(|name| effect.keyframes.as_ref()?.get(name));

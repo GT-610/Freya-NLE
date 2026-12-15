@@ -1169,6 +1169,28 @@ fn keyframed_settings(amount: f64, amount_frames: &[i32]) -> ObjectSettings {
 }
 
 #[test]
+fn script_rows_keep_expression_readouts_separate_from_keyframe_inputs() {
+    let mut settings = keyframed_settings(12.0, &[0, 100]);
+    let effect = &mut settings.effects[1];
+    effect.name = "Script".into();
+    effect.id = "aviutl_script".into();
+    let control = &mut effect.controls[0];
+    control.source_kind = "script".into();
+    control.param = Some("track0".into());
+    control.expression = Some("value * 2".into());
+    control.value = json!(24.0);
+    control.end_value = json!(18.0);
+    let rows = object_settings_rows(&settings);
+    let row = rows
+        .iter()
+        .find(|row| row.param_name == "track0" && row.row_kind == "number")
+        .unwrap();
+    assert!(row.has_expression);
+    assert!(row.label.starts_with("ƒ 24.0"));
+    assert_eq!((row.number_value, row.end_number_value), (12.0, 18.0));
+}
+
+#[test]
 fn parameter_preview_rewrites_only_the_edited_parameter_rows() {
     // A live drag refreshes the projected rows in place instead of rebuilding
     // the list. Every numeric control projects a "number" row plus a
