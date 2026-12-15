@@ -16,6 +16,8 @@
 //!
 //! Run the script registration check separately against a package with scripts. The
 //! formula check requires the extended `uf_easing` scripts from the AviUtl CN pack.
+//! Set `AVIUTL_REFERENCE_CN=1` only for the unmodified CN 1.17b corpus to check
+//! its named animations and absolute evaluation floors in addition to percentages.
 
 use freya_nle_app::effect_catalog::EffectCatalog;
 use freya_nle_app::exo_import::{
@@ -133,7 +135,11 @@ fn check_import(
             outcome.clips.len()
         ));
     }
-    if outcome.report.translated + outcome.report.scripts + outcome.report.placeholders == 0
+    if outcome.report.translated
+        + outcome.report.scripts
+        + outcome.report.disabled_scripts
+        + outcome.report.placeholders
+        == 0
         && !outcome.clips.is_empty()
     {
         problems.push("the import reported nothing about what it did".to_owned());
@@ -513,7 +519,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
         animation_draw_free > 0 && animation_mutations * 100 >= animation_draw_free * 15,
         "only {animation_mutations} of {animation_draw_free} draw-free animations mutate"
     );
-    if script_dir.join("基础预设/@动画效果1.anm").is_file() {
+    if std::env::var("AVIUTL_REFERENCE_CN").as_deref() == Ok("1") {
         assert!(
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
@@ -557,11 +563,12 @@ fn shipped_exo_custom_objects_resolve_and_emit_draws() {
             1,
             ImportPlacement::default(),
         );
-        if outcome.report.scripts == 0 {
+        let imported = outcome.report.scripts + outcome.report.disabled_scripts;
+        if imported == 0 {
             continue;
         }
         files_with_scripts += 1;
-        imported_items += outcome.report.scripts;
+        imported_items += imported;
         // Only custom-object plans expose evaluation errors here, not animation effects.
         let mut document = empty_project(&file, &scene);
         document.clips = outcome.clips;

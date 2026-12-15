@@ -100,8 +100,10 @@ pub struct ImportReport {
     pub objects: usize,
     /// Objects whose own filter was translated rather than preserved.
     pub translated: usize,
-    /// Objects kept as ExEdit scripts that run at render time.
+    /// Enabled custom objects and animation effects with stored script bodies.
     pub scripts: usize,
+    /// Disabled scripts with bodies that can be re-enabled without reimporting.
+    pub disabled_scripts: usize,
     /// Filters and objects preserved as disabled placeholders. This counts items, not
     /// objects: one translated object can carry several preserved filters.
     pub placeholders: usize,
@@ -112,11 +114,19 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
+    fn record_script(&mut self, effect: &EffectDocument) {
+        if effect.enabled {
+            self.scripts += 1;
+        } else {
+            self.disabled_scripts += 1;
+        }
+    }
+
     /// One-line summary suitable for the status bar.
     pub fn summary(&self) -> String {
         let mut summary = format!(
-            "Imported {} object(s): {} translated, {} as ExEdit scripts, {} item(s) preserved",
-            self.objects, self.translated, self.scripts, self.placeholders
+            "Imported {} object(s): {} translated, {} enabled ExEdit script(s), {} disabled script(s), {} item(s) preserved",
+            self.objects, self.translated, self.scripts, self.disabled_scripts, self.placeholders
         );
         if !self.notes.is_empty() {
             summary.push_str(&format!(", {} note(s)", self.notes.len()));
@@ -339,7 +349,7 @@ fn translate_object(
             },
             None => match context.running_script(object_filter, "aviutl_script") {
                 Ok(effect) => {
-                    report.scripts += 1;
+                    report.record_script(&effect);
                     ("aviutl_script".to_owned(), effect)
                 }
                 Err(note) => {
@@ -648,7 +658,7 @@ fn translate_filter(
     let Some(mapping): Option<&FilterMapping> = filter_mapping(display) else {
         return match context.running_script(filter, "aviutl_anm_script") {
             Ok(effect) => {
-                report.scripts += 1;
+                report.record_script(&effect);
                 effect
             }
             Err(note) => {
@@ -858,7 +868,8 @@ pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String>
         }
         items.push(format!("{name}={value}"));
     }
-    (!items.is_empty()).then(|| items.join(";"))
+    // A trailing Lua line comment must end before the next assignment.
+    (!items.is_empty()).then(|| items.join(";\n"))
 }
 
 /// Splits a stored dialog block into its name/value pairs.
@@ -1905,6 +1916,7 @@ mod tests {
             objects: 3,
             translated: 2,
             scripts: 0,
+            disabled_scripts: 0,
             placeholders: 1,
             script_descriptions_omitted: 0,
             notes: vec![
@@ -2447,7 +2459,9 @@ mod tests {
             ImportPlacement::default(),
         );
         assert_eq!(outcome.report.placeholders, 1);
-        assert_eq!(outcome.report.scripts, count);
+        assert_eq!(outcome.report.scripts, 1);
+        assert_eq!(outcome.report.disabled_scripts, count - 1);
+        assert!(outcome.report.summary().contains("1 enabled ExEdit script"));
         let last = &outcome.clips.last().unwrap().effects;
         assert_eq!(last[0].params["scriptBody"], "obj.ox=2");
         assert!(last[0].enabled);
@@ -2478,6 +2492,9 @@ mod tests {
             r#"--track0:Size,1,100,20
 --check0:Visible,1
 --dialog:Artist's style,style=plain;Title,title="default";Options,options={1;2};Size,size={1;2;bounds={min=-4;max=5};[4]="a;b"}
+--dialog:A,a={} -- note
+--dialog:B,b=2
+assert(type(a) == "table" and b == 2)
 assert(style == "plain" and title == "a;b" and options[2] == "c;d")
 assert(size[2] == 2 and size.bounds.min == -4 and size[4] == "a;b")
 assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
