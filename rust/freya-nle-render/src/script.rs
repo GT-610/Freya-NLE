@@ -34,6 +34,8 @@ use tiny_skia::{
 
 use crate::text::TextRasterizer;
 
+mod filters;
+
 const MAX_RASTER_DIMENSION: f32 = 8_192.0;
 /// One scene-sized canvas at 8K is already 256 MiB; refuse beyond that.
 const MAX_CANVAS_PIXELS: u64 = 64 * 1024 * 1024;
@@ -168,10 +170,24 @@ fn apply_buffer_transfer(
     text: &TextRasterizer,
     timestamp_seconds: f64,
 ) -> Result<(), ScriptRasterError> {
-    let ScriptBufferTransfer::BufferFromResource {
-        destination,
-        resource,
-    } = &op.transfer;
+    let (destination, resource) = match &op.transfer {
+        ScriptBufferTransfer::BufferFromResource {
+            destination,
+            resource,
+        } => (destination, resource),
+        ScriptBufferTransfer::FilterObject(filter) => {
+            let Some(image) = buffers.remove("obj") else {
+                return Ok(());
+            };
+            let available = buffer_space(buffers, budget.live_limit);
+            if let Some(image) =
+                filters::apply(image, *filter, available, &mut budget.work_remaining)?
+            {
+                buffers.insert("obj".into(), image);
+            }
+            return Ok(());
+        }
+    };
     if matches!(resource, Some(ScriptResource::Buffer { name }) if name == destination) {
         return Ok(());
     }
@@ -1098,22 +1114,10 @@ mod tests {
         assert_eq!(pixel(&frame, 32, 32)[3], 255);
     }
 
-    #[test]
-    fn buffer_reads_replay_the_prefix_and_object_copies_survive_overwrites() {
-        let plan = ScriptRenderPlan {
+    fn script_plan(body: &str) -> ScriptRenderPlan {
+        ScriptRenderPlan {
             script_name: "snapshot".into(),
-            body: r#"
-                load('figure','circle',0x0000ff,4); copybuffer('cache:blue','obj')
-                setoption('drawtarget','tempbuffer')
-                load('figure','circle',0xff0000,4); draw()
-                copybuffer('obj','tmp')
-                copybuffer('tmp','cache:blue')
-                local w,h=getpixel(); assert(w==16 and h==16)
-                assert(getpixel(8,8)==0xff0000)
-                setoption('drawtarget','framebuffer'); draw()
-                copybuffer('obj','tmp'); draw(6,0)
-            "#
-            .into(),
+            body: body.into(),
             tracks: vec![],
             checks: vec![],
             param: None,
@@ -1130,7 +1134,97 @@ mod tests {
             base: None,
             camera: None,
             pixels: None,
-        };
+        }
+    }
+
+    #[test]
+    fn filters_change_only_later_draws_and_reads_and_preserve_cached_images() {
+        let plan = script_plan(
+            r#"
+            load('figure','square',0xff0000,2); draw(-6,0)
+            obj.effect('单色化','color',0x00ff00,'亮度保持',0)
+            copybuffer('cache:green','obj'); draw(-2,0)
+            effect('単色化','色',0x0000ff,'輝度を保持',false)
+            effect('クリッピング','上',1,'下',1)
+            assert(obj.w==4 and obj.h==2)
+            local w,h=getpixel(); assert(w==4 and h==2)
+            assert(getpixel(2,1)==0xff); draw(2,0)
+            copybuffer('obj','cache:green'); draw(6,0)
+        "#,
+        );
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+        assert_eq!(pixel(&frame, 2, 8), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 6, 8), [0, 255, 0, 255]);
+        assert_eq!(pixel(&frame, 10, 8), [0, 0, 255, 255]);
+        assert_eq!(pixel(&frame, 10, 6)[3], 0);
+        assert_eq!(pixel(&frame, 14, 8), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn blur_expands_a_sprite_once_and_charges_temporary_images() {
+        let mut plan = script_plan(
+            r#"
+            local pixels=getpixeldata(); putpixeldata(pixels); draw(-4,0)
+            effect('ぼかし','範囲',1); assert(obj.w==6 and obj.h==6)
+            draw(4,0)
+        "#,
+        );
+        plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 4 * 4 * 4],
+        });
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+        assert_eq!(pixel(&frame, 1, 8)[3], 0);
+        assert_eq!(pixel(&frame, 9, 8), [255, 255, 255, 85]);
+        assert_eq!(pixel(&frame, 12, 8)[3], 255);
+        assert!(matches!(
+            render_sequence(
+                &output.draws,
+                &output.buffer_ops,
+                4 * 4 * 4 + 2 * 6 * 6 * 4 - 1,
+                (16, 16),
+                &text,
+                0.0
+            ),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+    }
+
+    #[test]
+    fn mosaic_averages_premultiplied_blocks_including_the_partial_edge() {
+        let mut plan =
+            script_plan("local p=getpixeldata(); putpixeldata(p); effect('モザイク','サイズ',2)");
+        plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+            width: 3,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255],
+        });
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (3, 1), &text, 0.0).unwrap();
+        assert_eq!(frame.rgba, [255, 0, 0, 128, 255, 0, 0, 128, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn buffer_reads_replay_the_prefix_and_object_copies_survive_overwrites() {
+        let plan = script_plan(
+            r#"
+                load('figure','circle',0x0000ff,4); copybuffer('cache:blue','obj')
+                setoption('drawtarget','tempbuffer')
+                load('figure','circle',0xff0000,4); draw()
+                copybuffer('obj','tmp')
+                copybuffer('tmp','cache:blue')
+                local w,h=getpixel(); assert(w==16 and h==16)
+                assert(getpixel(8,8)==0xff0000)
+                setoption('drawtarget','framebuffer'); draw()
+                copybuffer('obj','tmp'); draw(6,0)
+            "#,
+        );
         let text = text_rasterizer();
         let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
         let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();

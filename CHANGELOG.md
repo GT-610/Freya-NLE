@@ -26,7 +26,12 @@ All notable changes to Freya NLE are documented in this file.
   - Animation effects add offsets and multiply zoom and alpha. Scripts that
     fail, draw or produce non-finite transforms leave the layer untouched.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
-    Named effects, non-affine or nonzero-depth quads, timed trackbar queries, frame-buffer
+  - Classic `rand` returns integers including both endpoints. Negative seeds
+    share the classic sequence; other seeds use Freya clip IDs.
+  - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded
+    image before drawing or copying it. These CPU approximations run once per
+    call; small filtered sprites allow up to 4,096 draws per frame. Other named
+    filters, non-affine or nonzero-depth quads, timed trackbar queries, frame-buffer
     access, movie loading, audio reads and native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script

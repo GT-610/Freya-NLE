@@ -317,7 +317,10 @@ pub const FILTERS: &[FilterMapping] = &[
             param: "color",
         }],
         integers: &[],
-        flags: &[(&["保持亮度", "亮度保持", "輝度を保持", "preserveLuma"], "preserveLuma")],
+        flags: &[(
+            &["保持亮度", "亮度保持", "輝度を保持", "preserveLuma"],
+            "preserveLuma",
+        )],
     },
     FilterMapping {
         effect_id: "diffuse_light",

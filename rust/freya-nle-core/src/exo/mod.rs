@@ -14,6 +14,7 @@
 
 mod draw;
 mod encoding;
+mod filter;
 pub mod mapping;
 mod motion;
 mod script;
@@ -27,6 +28,7 @@ pub use draw::{
     evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
+pub use filter::ScriptFilter;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,

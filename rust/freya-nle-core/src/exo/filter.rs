@@ -1,0 +1,131 @@
+//! Named filters applied to the current script image. Lua uses display units,
+//! not the fixed-point integers found in serialized trackbars.
+
+use super::mapping::FilterMapping;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScriptFilter {
+    Blur {
+        radius: u32,
+        aspect: i32,
+        fixed: bool,
+    },
+    Monochrome {
+        color: u32,
+        strength: f32,
+        preserve_luma: bool,
+    },
+    Clip {
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+    },
+    Mosaic {
+        size: u32,
+    },
+}
+
+impl ScriptFilter {
+    pub(super) fn new(id: &str) -> Option<Self> {
+        Some(match id {
+            "blur" => Self::Blur {
+                radius: 5,
+                aspect: 0,
+                fixed: false,
+            },
+            "monochrome" => Self::Monochrome {
+                color: 0xffffff,
+                strength: 1.0,
+                preserve_luma: true,
+            },
+            "clipping" => Self::Clip {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            "mosaic" => Self::Mosaic { size: 10 },
+            _ => return None,
+        })
+    }
+
+    pub(super) fn set(&mut self, mapping: &FilterMapping, key: &str, value: f64) -> bool {
+        let param = mapping
+            .tracks
+            .iter()
+            .find(|t| t.keys.contains(&key))
+            .map(|t| t.param)
+            .or_else(|| {
+                mapping
+                    .colors
+                    .iter()
+                    .find(|c| c.keys.contains(&key))
+                    .map(|c| c.param)
+            })
+            .or_else(|| {
+                mapping
+                    .flags
+                    .iter()
+                    .find(|(keys, _)| keys.contains(&key))
+                    .map(|(_, name)| *name)
+            })
+            .unwrap_or(key);
+        match (self, param) {
+            (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 500.0) as u32,
+            (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
+                *aspect = value.clamp(-100.0, 100.0) as i32
+            }
+            (Self::Blur { fixed, .. }, "固定大小" | "サイズ固定" | "fixed") => {
+                *fixed = value != 0.0
+            }
+            (Self::Monochrome { color, .. }, "color") => *color = (value as i64 & 0xffffff) as u32,
+            (Self::Monochrome { strength, .. }, "strength") => {
+                *strength = (value.clamp(0.0, 100.0) / 100.0) as f32
+            }
+            (Self::Monochrome { preserve_luma, .. }, "preserveLuma") => {
+                *preserve_luma = value != 0.0
+            }
+            (Self::Clip { left, .. }, "left") => *left = value as u32,
+            (Self::Clip { top, .. }, "top") => *top = value as u32,
+            (Self::Clip { right, .. }, "right") => *right = value as u32,
+            (Self::Clip { bottom, .. }, "bottom") => *bottom = value as u32,
+            (Self::Mosaic { size }, "size") => *size = (value as u32).max(1),
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn blur_radii(radius: u32, aspect: i32) -> (u32, u32) {
+        let aspect = aspect.clamp(-100, 100);
+        let radius = radius.min(500);
+        (
+            radius * (100 + aspect.min(0)) as u32 / 100,
+            radius * (100 - aspect.max(0)) as u32 / 100,
+        )
+    }
+
+    /// Known image sizes must change before Lua reads obj.w/obj.h again.
+    pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::Blur {
+                radius,
+                aspect,
+                fixed: false,
+            } => {
+                let (x, y) = Self::blur_radii(radius, aspect);
+                (width.saturating_add(2 * x), height.saturating_add(2 * y))
+            }
+            Self::Clip {
+                left,
+                top,
+                right,
+                bottom,
+            } => (
+                width.saturating_sub(left).saturating_sub(right),
+                height.saturating_sub(top).saturating_sub(bottom),
+            ),
+            _ => (width, height),
+        }
+    }
+}

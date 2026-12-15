@@ -1040,6 +1040,24 @@ mod tests {
                 .cache_key
         };
         assert_ne!(decode_key(external), decode_key(replaced));
+        let mut filtered = scene.clone();
+        let PreviewContent::Script { plan } = &mut filtered.layers[0].content else {
+            unreachable!()
+        };
+        plan.body = "load('figure','circle',0xff0000,8); effect('单色化','颜色',0x00ff00,'保持亮度',0); draw()".into();
+        let green = decode_scene(
+            filtered,
+            &mut videos,
+            &mut images,
+            &mut native_canvases,
+            &text,
+            &mut errors,
+        );
+        let DecodedContent::Frame(frame) = &green.layers[0].content else {
+            panic!("filtered script should produce pixels");
+        };
+        let center = (50 * 100 + 50) * 4;
+        assert_eq!(&frame.rgba[center..center + 4], &[0, 255, 0, 255]);
         let decoded = decode_scene(
             scene,
             &mut videos,

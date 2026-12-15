@@ -532,6 +532,63 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
 }
 
 #[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_snow_imports_filters_one_sprite_and_renders_repeatable_frames() {
+    use freya_nle_core::exo::{ScriptBufferTransfer, TextEncoding};
+    use freya_nle_render::{TextRasterizer, evaluate_script_layer, rasterize_script_object};
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        TextEncoding::from_legacy_code_page(936),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+        [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=自定义物件\nname=雪@exedit\n\
+        [0.1]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    assert_eq!(outcome.report.scripts, 1, "{:?}", outcome.report);
+    project.clips = outcome.clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let text = TextRasterizer::new();
+    let mut render = |frame| {
+        let scene = planner.evaluate(frame);
+        let script = scene.layers[0].script.as_ref().unwrap();
+        let output = evaluate_script_layer(script, Default::default(), &text).unwrap();
+        assert_eq!(output.draws.len(), 1500);
+        assert_eq!(
+            output
+                .buffer_ops
+                .iter()
+                .filter(|op| matches!(op.transfer, ScriptBufferTransfer::FilterObject(_)))
+                .count(),
+            1
+        );
+        rasterize_script_object(&output, (640, 360), &text, 0.0)
+            .unwrap()
+            .rgba
+    };
+    let first = render(0);
+    assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert!(first != render(15));
+    assert!(first == render(0));
+}
+
+#[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
 fn shipped_exo_custom_objects_resolve_and_emit_draws() {
     let root =
