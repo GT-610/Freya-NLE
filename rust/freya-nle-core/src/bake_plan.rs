@@ -2428,10 +2428,12 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
             && name.starts_with("track")
         {
             tracks.push((name.clone(), number));
-        } else if let Some(flag) = value.as_bool()
-            && name.starts_with("check")
+        } else if name.starts_with("check")
+            && let Some(number) = numeric_value(value)
         {
-            checks.push((name.clone(), flag));
+            // prepare_numeric turns keyframed booleans into 0/1. A zero still
+            // overrides the original exoChecks entry.
+            checks.push((name.clone(), number != 0.0));
         }
     }
     let nested = effect.params.get("exoTracks");
@@ -2554,10 +2556,12 @@ impl EvaluatedTransform {
     /// replaces the object's picture rather than moving it; neither that case nor
     /// an invalid numeric result may leave a partial transform behind.
     pub fn with_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Self {
-        if !output.draws.is_empty() {
+        let m = output.transform;
+        // Pivot and aspect are not applied, but must still be valid Lua numbers.
+        if !output.draws.is_empty() || ![m.cx, m.cy, m.cz, m.aspect].into_iter().all(f64::is_finite)
+        {
             return self;
         }
-        let m = output.transform;
         let mut next = self;
         next.x += m.ox as f32;
         next.y += m.oy as f32;
@@ -4421,6 +4425,31 @@ mod tests {
     }
 
     #[test]
+    fn keyframed_checks_override_nested_values_in_both_script_kinds() {
+        let effect = |id: &str| {
+            json!({
+                "id":id, "known":true,
+                "params":{"scriptBody":"obj.ox = obj.check0 and 8 or 3", "check0":true,
+                          "exoChecks":{"check0":"1"}},
+                "keyframes":{"check0":[{"frame":0,"value":false},{"frame":10,"value":true}]}
+            })
+        };
+        let input = serde_json::to_vec(&json!({"fps":30.0, "clips":[{
+            "id":1, "type":"aviutl_script", "durationFrames":30,
+            "effects":[effect("aviutl_script"), effect("aviutl_anm_script")]
+        }]}))
+        .unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        for (current_frame, checked, offset) in [(0, false, 3.0), (10, true, 8.0)] {
+            let frame = plan.compute_frame(EvaluationKey { current_frame });
+            let layer = &frame.layers[0];
+            let script = layer.script.as_ref().unwrap();
+            assert_eq!(script.checks, [("check0".to_owned(), checked)]);
+            assert_eq!(layer.transform.x, offset);
+        }
+    }
+
+    #[test]
     fn custom_plan_uses_the_first_runnable_effect() {
         for enabled in [false, true] {
             let input = serde_json::to_vec(&json!({"fps":30.0, "clips":[{
@@ -4521,7 +4550,7 @@ mod tests {
                     "id": "aviutl_anm_script",
                     "known": true,
                     "params": {
-                        "scriptBody": "obj.ox = 30; obj.rz = 45; obj.zoom = 0.5; obj.alpha = 0.5",
+                        "scriptBody": "obj.ox = 30; obj.rz = 45; obj.zoom = 0.5; obj.alpha = 0.5; obj.cx = 1e100; obj.cy = 2; obj.cz = 3; obj.aspect = 0.5",
                         "exoTracks": {"track0": "10"}
                     }
                 }]
@@ -4536,6 +4565,11 @@ mod tests {
         assert!((layer.transform.rotation_z - 45.0).abs() < 1e-6);
         assert!((layer.transform.scale_percent - 100.0).abs() < 1e-6);
         assert!((layer.transform.opacity - 0.4).abs() < 1e-6);
+        let t = layer.transform;
+        assert_eq!(
+            (t.pivot_x, t.pivot_y, t.pivot_z, t.aspect),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 
     #[test]
@@ -4721,6 +4755,10 @@ mod tests {
             "obj.ox = 12; obj.ry = 1e100",
             "obj.ox = 12; obj.zoom = 0/0",
             "obj.ox = 12; obj.alpha = 1/0",
+            "obj.ox = 12; obj.cx = 0/0",
+            "obj.ox = 12; obj.cy = 1/0",
+            "obj.ox = 12; obj.cz = -1/0",
+            "obj.ox = 12; obj.aspect = 0/0",
         ] {
             let input = serde_json::to_vec(&json!({
                 "fps": 30.0,

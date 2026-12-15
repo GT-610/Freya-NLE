@@ -4,7 +4,7 @@ use crate::effect_selection::EffectSelection;
 use crate::media_bin::{MediaBin, entry_from_plan, plan_bin_edit, read_media_bin};
 use crate::media_import::{MediaImportKind, plan_media_import};
 use crate::missing_media::{MissingMediaEntry, find_missing_media, plan_media_relink};
-use crate::object_settings::{ObjectSettings, project_object_settings, replace_value_payload};
+use crate::object_settings::{ObjectSettings, project_selection_settings, replace_value_payload};
 use crate::preset_store::PresetStore;
 use crate::project_io::{ProjectDefaults, ProjectSession};
 use crate::selection::{ClipSelection, SelectionBox, control_layer_count};
@@ -302,6 +302,10 @@ impl WorkspaceModel {
 
     pub fn selected_clip_count(&self) -> usize {
         self.selected_clips().len()
+    }
+
+    pub fn selected_clip_ids(&self) -> &[i32] {
+        self.selection.ids()
     }
 
     /// What a timeline clip calls itself.
@@ -699,12 +703,13 @@ impl WorkspaceModel {
 
     pub fn object_settings(&self, catalog: &EffectCatalog) -> Option<ObjectSettings> {
         let clip = self.selected_clip_document()?;
-        Some(project_object_settings(
+        Some(project_selection_settings(
             &self.project.document,
             clip,
             self.selected_scene,
             self.playhead,
             catalog,
+            self.selected_clip_ids().len() == 1,
             |index| self.effect_is_selected(index),
         ))
     }

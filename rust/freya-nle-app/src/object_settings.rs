@@ -223,6 +223,26 @@ pub fn project_object_settings(
     catalog: &EffectCatalog,
     effect_is_selected: impl Fn(usize) -> bool,
 ) -> ObjectSettings {
+    project_selection_settings(
+        document,
+        clip,
+        current_scene,
+        playhead,
+        catalog,
+        true,
+        effect_is_selected,
+    )
+}
+
+pub(crate) fn project_selection_settings(
+    document: &ProjectDocument,
+    clip: &ClipDocument,
+    current_scene: i32,
+    playhead: i32,
+    catalog: &EffectCatalog,
+    single_clip: bool,
+    effect_is_selected: impl Fn(usize) -> bool,
+) -> ObjectSettings {
     let relative_frame = playhead
         .saturating_sub(clip.start)
         .clamp(0, clip.duration.max(0));
@@ -252,7 +272,10 @@ pub fn project_object_settings(
                         if is_running_script_effect(&effect.id) {
                             let mut rows = script_controls(effect, relative_frame, clip.duration);
                             for row in &mut rows {
-                                if effect.enabled
+                                // The primary clip's result cannot represent a selection,
+                                // even when the raw values on all clips agree.
+                                if single_clip
+                                    && effect.enabled
                                     && row.expression.is_some()
                                     && row.kind == ObjectControlKind::Number
                                     && let Some(name) = &row.param

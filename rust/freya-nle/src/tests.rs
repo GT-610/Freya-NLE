@@ -1209,6 +1209,52 @@ fn script_rows_keep_expression_readouts_separate_from_keyframe_inputs() {
 }
 
 #[test]
+fn mixed_object_settings_hide_primary_only_script_readouts() {
+    use crate::object_settings::{object_settings_sync_key, sync_object_settings};
+    use slint::{ModelRc, VecModel};
+    i_slint_backend_testing::init_no_event_loop();
+    let window = crate::ObjectSettingsWindow::new().unwrap();
+    window.set_effects(ModelRc::new(VecModel::default()));
+    window.set_setting_rows(ModelRc::new(VecModel::default()));
+    let clip = |id, value| {
+        json!({
+            "id":id,"sceneId":1,"type":"aviutl_script","layer":0,"start":(id-1)*30,"duration":30,
+            "effects":[{"id":"aviutl_script","params":{"track0":value},"expressions":{"track0":"value * 2"}}]
+        })
+    };
+    let input = serde_json::to_vec(&json!({
+        "version":3,"scenes":[{"id":1,"duration":120}],"clips":[clip(1,12),clip(2,18)]
+    }))
+    .unwrap();
+    let mut model = ApplicationModel::default();
+    model.add_project_session(ProjectSession::from_json(&input).unwrap());
+    let catalog = EffectCatalog::load().0;
+    let track = |model: &ApplicationModel| {
+        sync_object_settings(&window, model, &catalog);
+        window
+            .get_setting_rows()
+            .iter()
+            .find(|row| row.param_name == "track0" && row.row_kind == "number")
+            .unwrap()
+    };
+    model.current_workspace_mut().unwrap().click_clip(1, false);
+    let single = object_settings_sync_key(&model);
+    assert!(track(&model).label.starts_with("ƒ 24.0"));
+    // Keep the primary clip, document revision and playhead unchanged.
+    model
+        .current_workspace_mut()
+        .unwrap()
+        .select_layer_contents(0);
+    assert_ne!(object_settings_sync_key(&model), single);
+    let row = track(&model);
+    assert!(row.mixed && row.has_expression);
+    assert!(!row.label.contains('ƒ'));
+    assert_eq!(row.number_value, 12.0);
+    model.current_workspace_mut().unwrap().click_clip(1, false);
+    assert!(track(&model).label.starts_with("ƒ 24.0"));
+}
+
+#[test]
 fn parameter_preview_rewrites_only_the_edited_parameter_rows() {
     // A live drag refreshes the projected rows in place instead of rebuilding
     // the list. Every numeric control projects a "number" row plus a

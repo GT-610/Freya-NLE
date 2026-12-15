@@ -30,6 +30,7 @@ pub(super) struct ObjectSettingsSyncKey {
     pub(super) document_revision: u64,
     pub(super) clip_id: i32,
     pub(super) playhead: i32,
+    pub(super) clip_selection: Vec<i32>,
     pub(super) effect_selection: Vec<bool>,
 }
 
@@ -1009,6 +1010,7 @@ pub(super) fn object_settings_sync_key(model: &ApplicationModel) -> Option<Objec
         document_revision: workspace.document_revision(),
         clip_id: clip.id,
         playhead: workspace.playhead(),
+        clip_selection: workspace.selected_clip_ids().to_vec(),
         effect_selection: (0..if clip.clip_type == "audio" {
             clip.audio_plugins.len()
         } else {
