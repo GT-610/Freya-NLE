@@ -297,6 +297,12 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
             second_value
         };
     }
+    // An interior keyframe is an authored value, not the preceding segment's
+    // fallback. This matters for nonnumeric controls such as checkboxes, for
+    // which interpolation cannot produce a value at the exact endpoint.
+    if frame == second_frame {
+        return second_value;
+    }
     if let (Some(first_number), Some(second_number)) = (
         payload(&first_value).as_f64(),
         payload(&second_value).as_f64(),
@@ -1293,5 +1299,23 @@ mod tests {
             5,
         );
         assert_eq!(color, "#ff7f007f");
+    }
+
+    #[test]
+    fn evaluates_authored_boolean_at_an_interior_keyframe() {
+        let track = json!({
+            "start": {"frame": 0, "value": false, "interp": "linear"},
+            "points": [
+                {"frame": 10, "value": true, "interp": "linear"},
+                {"frame": 20, "value": false, "interp": "linear"}
+            ]
+        });
+        assert_eq!(evaluate_document_track(&track, &json!(false), 20, 9), false);
+        assert_eq!(evaluate_document_track(&track, &json!(false), 20, 10), true);
+        assert_eq!(evaluate_document_track(&track, &json!(false), 20, 11), true);
+        assert_eq!(
+            evaluate_document_track(&track, &json!(false), 20, 20),
+            false
+        );
     }
 }
