@@ -557,11 +557,58 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 406
-                && animation_draw_free >= 211
-                && animation_mutations >= 45
-                && filtered_animations >= 20,
+            evaluated >= 409
+                && animation_draw_free >= 213
+                && animation_mutations >= 46
+                && filtered_animations >= 22,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_fill_uses_the_default_or_saved_color() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        freya_nle_core::exo::TextEncoding::from_legacy_code_page(936),
+    );
+    let (catalog, _) = EffectCatalog::load();
+    for (parameter, expected) in [("", 0xffffff), ("param=local color=0x234567;", 0x234567)] {
+        let file = ExoFile::parse(
+            format!(
+                "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+        [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
+        [0.1]\n_name=动画效果\nname=填充@动画效果1\n{parameter}\n\
+        [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let scene = scene_for(&file);
+        let mut project = empty_project(&file, &scene);
+        project.clips = plan_import_with_scripts(
+            &file,
+            &scene,
+            &project,
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        )
+        .clips;
+        let mut planner =
+            freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+        let frame = planner.evaluate(0);
+        let fill = frame.layers[0]
+            .effects
+            .iter()
+            .find(|e| e.id == "aviutl_gradient")
+            .unwrap();
+        assert_eq!(
+            fill.params["gradient"]["colors"],
+            serde_json::json!([expected, expected])
         );
     }
 }

@@ -832,7 +832,60 @@ impl ScriptMetadataBudget {
     }
 }
 
-/// Composes the `--dialog` value block an ExEdit object carries: every dialog
+/// Classic --color, --file and --param are alternatives to --dialog.
+/// Re-emit typed values, not arbitrary source from a path or colour.
+fn single_control_values(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
+    if let Some(default) = entry.color {
+        let stored = filter.script_parameter().and_then(|block| {
+            let pairs = parse_dialog_values(block);
+            let value = pairs.get("color").map_or(block, String::as_str).trim();
+            let value = value.trim_matches(['\'', '"']);
+            if let Some(hex) = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                value.parse().ok()
+            }
+        });
+        let color = stored.or_else(|| filter.color("color")).unwrap_or(default);
+        return Some(format!("color=0x{color:06x}"));
+    }
+    if entry.file {
+        if let Some(block) = filter.script_parameter() {
+            let pairs = parse_dialog_values(block);
+            let value = pairs.get("file").map_or(block, String::as_str).trim();
+            if value.starts_with(['\'', '"', '[']) && is_dialog_literal(value) {
+                return Some(format!("file={value}"));
+            }
+            if !pairs.contains_key("file") {
+                return Some(format!("file={}", Value::from(block)));
+            }
+        }
+        return filter
+            .value("file")
+            .map(|path| format!("file={}", Value::from(path)));
+    }
+    let mut params = parse_dialog_values(entry.param.as_deref()?);
+    if let Some(block) = filter.script_parameter() {
+        params.extend(parse_dialog_values(block));
+    }
+    let items = params
+        .into_iter()
+        .filter_map(|(name, value)| {
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            Some(format!("{name}={}", literal_default(&value)?))
+        })
+        .collect::<Vec<_>>();
+    (!items.is_empty()).then(|| items.join(";\n"))
+}
+
+/// Composes the parameter block an ExEdit object carries: every dialog
 /// variable with the value the object file stored, or the entry's declared default
 /// when it stored none. ExEdit sets these as globals before the script runs.
 ///
@@ -840,7 +893,7 @@ impl ScriptMetadataBudget {
 /// expressions are not defaults; an explicit stored value takes precedence.
 pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
     if entry.dialog.is_empty() {
-        return None;
+        return single_control_values(entry, filter);
     }
     let stored = filter
         .script_parameter()
@@ -2471,6 +2524,42 @@ mod tests {
     }
 
     #[test]
+    fn classic_single_control_parameters_reach_the_script_as_typed_values() {
+        use freya_nle_core::exo::ScriptFile;
+        let compose = |declaration: &str, key: &str, value: &str| {
+            let script =
+                ScriptFile::parse(format!("@example\n--{declaration}\nobj.draw()").as_bytes());
+            let filter = ExoFilter::new([(key.into(), value.into())]);
+            compose_dialog(&script.entries[0], &filter)
+        };
+        for (key, value, expected) in [
+            ("param", "", "color=0x001122"),
+            ("param", "local color=0x00ff00;", "color=0x00ff00"),
+            ("param", "color=255;", "color=0x0000ff"),
+            ("color", "010203", "color=0x010203"),
+            ("param", "color=fn()", "color=0x001122"),
+        ] {
+            assert_eq!(
+                compose("color:0x001122", key, value).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            compose("file:", "param", r#"local file="a;b.png";"#).as_deref(),
+            Some(r#"file="a;b.png""#)
+        );
+        assert_eq!(
+            compose("file:", "file", r#"C:\x\a"b.png"#).as_deref(),
+            Some(r#"file="C:\\x\\a\"b.png""#)
+        );
+        assert_eq!(compose("file:", "param", "file=fn()").as_deref(), None);
+        assert_eq!(
+            compose("param:dx=10;dy=20;bad=f()", "param", "local dx=-5;obj.x=7").as_deref(),
+            Some("dx=-5;\ndy=20")
+        );
+    }
+
+    #[test]
     fn dialog_defaults_exclude_computed_values() {
         for value in [
             "{fn()}",
@@ -2636,13 +2725,13 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/dot.obj"),
-            "--track0:半径,0,100,20\nobj.load(\"figure\",\"円\",0xff0000,obj.track0)\nobj.draw()\n",
+            "--track0:半径,0,100,20\n--color:0x123456\nobj.load(\"figure\",\"円\",color,obj.track0)\nobj.draw()\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
         let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
                     [0]\nstart=1\nend=30\nlayer=2\n\
-                    [0.0]\n_name=カスタムオブジェクト\nname=dot\ntrack0=15,73,1\ncheck0=100\n\
+                    [0.0]\n_name=カスタムオブジェクト\nname=dot\ntrack0=15,73,1\ncheck0=100\nparam=color=0xff0000;\n\
                     [0.1]\n_name=標準描画\nX=10.0\nY=20.0\n";
         let file = ExoFile::parse(data.as_bytes()).unwrap();
         let (catalog, _) = EffectCatalog::load();
