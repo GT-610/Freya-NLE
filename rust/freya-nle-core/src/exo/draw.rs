@@ -22,7 +22,7 @@
 //! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
 //!   so their sequences can differ from the original project's.
 //! - Pixel reads ask the caller for one current-image raster. Writes snapshot
-//!   that raster for subsequent draws; frame-buffer access, other layers and
+//!   that raster for subsequent draws; frame-buffer access, other layers' pixels and
 //!   movie loads return [`ScriptDrawError::Unsupported`].
 //!
 //! The obj field set and units come from ExEdit's Lua reference (`lua.txt`): rotations
@@ -348,8 +348,9 @@ pub(crate) struct ScriptStack {
 }
 
 /// A standalone script has no neighbouring filters.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Hash)]
 pub struct ScriptOptions {
+    pub(crate) layers: Option<crate::bake_plan::ScriptLayers>,
     pub(crate) stack: Arc<ScriptStack>,
     pub(crate) effect_index: usize,
     /// Filter-local modes, without ExEdit's extra motion flags.
@@ -1043,6 +1044,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     }
     let tracks = Value::Table(tracks.build());
     let end_time = f64::from(context.totalframe - 1) / context.fps;
+    let options = vm.create_userdata(context.options.clone());
     let getvalue = vm.native_with(
         getvalue,
         Box::new([
@@ -1051,9 +1053,11 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
             curve_table,
             Value::Float(context.time()),
             Value::Float(end_time),
+            options,
+            Value::Float(context.fps),
+            Value::Int(context.layer.into()),
         ]),
     );
-    let options = vm.create_userdata(context.options.clone());
     let getoption = vm.native_with(
         getoption,
         Box::new([
@@ -2037,7 +2041,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         }
     };
     let target = vm.nat_arg(function, arguments, 0);
-    let name = match target {
+    let mut name = match target {
         Value::Str(name) if matches!(name.as_bytes(), b"0" | b"1" | b"2" | b"3") => {
             format!("track.track{}", name.as_bytes()[0] as char)
         }
@@ -2049,7 +2053,46 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             format!("track.track{}", index as i64)
         }
     };
-    let value = if let Some(track) = name.strip_prefix("track.") {
+    if !name.starts_with("track.") {
+        name.make_ascii_lowercase();
+    }
+    let mut field_name = name.as_str();
+    if let Some((layer, key)) = name
+        .strip_prefix("layer")
+        .and_then(|rest| rest.split_once('.'))
+    {
+        let Ok(layer @ 1..=100) = layer.parse::<i32>() else {
+            return Ok(0);
+        };
+        let seconds = time
+            .or_else(|| number_of(vm.nat_upval(function, 3)))
+            .unwrap_or_default();
+        let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
+        let offset = (seconds * fps).round() as i32;
+        let Value::Userdata(data) = vm.nat_upval(function, 5) else {
+            return Err(host_error(vm, "script options lost"));
+        };
+        let options = data.downcast::<ScriptOptions>().expect("host options");
+        if let Some(layers) = &options.layers {
+            let remaining = Cell::new(vm.instr_budget_remaining().unwrap_or(0));
+            let sampled = layers.sample(layer, key, offset, seconds, &remaining);
+            vm.set_instr_budget(Some(remaining.get()));
+            return Ok(match sampled {
+                Some(value) => vm.nat_return(function, &[Value::Float(value)]),
+                None => 0,
+            });
+        }
+        // In a standalone invocation the caller is the only known object.
+        if number_of(vm.nat_upval(function, 7)) != Some(f64::from(layer))
+            || offset < 0
+            || offset
+                > (number_of(vm.nat_upval(function, 4)).unwrap_or_default() * fps).round() as i32
+        {
+            return Ok(0);
+        }
+        field_name = key;
+    }
+    let value = if let Some(track) = field_name.strip_prefix("track.") {
         if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, &name, t)) {
             sampled
         } else if let Value::Table(tracks) = vm.nat_upval(function, 0) {
@@ -2057,16 +2100,16 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         } else {
             Value::Nil
         }
-    } else if name == "time" {
+    } else if field_name == "time" {
         time.map_or_else(|| vm.nat_upval(function, 3), Value::Float)
     } else if matches!(
-        name.as_str(),
+        field_name,
         "x" | "y" | "z" | "rx" | "ry" | "rz" | "cx" | "cy" | "cz" | "zoom" | "aspect" | "alpha"
     ) {
-        if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, &name, t)) {
+        if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, field_name, t)) {
             sampled
         } else if let Value::Table(base) = vm.nat_upval(function, 1) {
-            field(vm, base, &name)
+            field(vm, base, field_name)
         } else {
             Value::Nil
         }
@@ -3359,6 +3402,9 @@ mod tests {
             r#"
             assert(obj.x==120 and obj.y==-40 and obj.z==0)
             assert(obj.getvalue("x") == 120)
+            assert(getvalue('X')==120 and getvalue('layer1.X')==120)
+            assert(select('#', getvalue('layer0.x'))==0 and getvalue('layer101.x')==nil)
+            assert(getvalue('layer7.x')==nil and getvalue('layer1.x',-1)==nil)
             assert(obj.getvalue("y") == -40)
             assert(obj.getvalue("rz") == 45)
             -- getvalue's zoom is 100-based, unlike obj.zoom's 1.0.
@@ -3496,13 +3542,12 @@ mod tests {
     }
 
     #[test]
-    fn effect_pairs_layer_targets_and_sections_fail_by_name() {
+    fn invalid_sections_and_unknown_getvalue_targets_fail_by_name() {
         for body in [
             "obj.getvalue(\"x\", 0.5, 'invalid')",
             "obj.getvalue(\"ぼかし\", \"範囲\")",
             "getvalue('x','item')",
             "obj.getvalue(\"pos\")",
-            "obj.getvalue(\"layer7.x\")",
         ] {
             let error = evaluate(body).unwrap_err();
             assert!(

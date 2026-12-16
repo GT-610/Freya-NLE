@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 const FRAME_BUCKET_SIZE: i32 = 120;
@@ -1460,6 +1461,13 @@ fn finite_f32(value: f64) -> f32 {
 }
 
 impl BakePlan {
+    fn timed_scene(&self) -> Arc<TimedScene> {
+        Arc::clone(
+            self.timed_scene
+                .get_or_init(|| Arc::new(TimedScene::new(self))),
+        )
+    }
+
     fn from_document(
         document: &ProjectDocument,
         scene_id: i32,
@@ -1845,6 +1853,10 @@ impl BakePlan {
                         effect,
                         &ScriptPlanInputs {
                             stack: Arc::clone(&stack),
+                            layers: ScriptLayers {
+                                scene: self.timed_scene(),
+                                start: clip.start_frame,
+                            },
                             track_modes: script_track_modes(
                                 &clip.effects[effect.effect_index],
                                 relative_frame,
@@ -2329,15 +2341,18 @@ fn counter_text(
 struct TimedScene {
     clips: Vec<CachedClip>,
     layer_settings: BTreeMap<i32, LayerSetting>,
+    visual_layers: BTreeMap<i32, Vec<usize>>,
+    fingerprint: u64,
 }
 
 impl TimedScene {
     fn new(plan: &BakePlan) -> Self {
-        let clips = plan
+        let clips: Vec<_> = plan
             .clips
             .iter()
             .map(|clip| CachedClip {
                 clip_id: clip.clip_id,
+                clip_type: clip.clip_type.clone(),
                 layer: clip.layer,
                 start_frame: clip.start_frame,
                 duration_frames: clip.duration_frames,
@@ -2368,10 +2383,131 @@ impl TimedScene {
                 ..Default::default()
             })
             .collect();
+        // A deferred script may construct a layer name dynamically. Hash
+        // numeric scene inputs once per plan, not once per script or frame.
+        let mut hash = DefaultHasher::new();
+        let mut visual_layers = BTreeMap::<i32, Vec<usize>>::new();
+        for (index, clip) in clips.iter().enumerate() {
+            if clip.clip_type != "audio" && !is_control_object(&clip.clip_type) {
+                visual_layers.entry(clip.layer).or_default().push(index);
+            }
+            (
+                clip.clip_id,
+                &clip.clip_type,
+                clip.layer,
+                clip.start_frame,
+                clip.end_frame,
+            )
+                .hash(&mut hash);
+            for effect in &clip.effects {
+                (
+                    &effect.id,
+                    &effect.name,
+                    effect.enabled,
+                    effect.known,
+                    &effect.params,
+                    &effect.expressions,
+                )
+                    .hash(&mut hash);
+                for (name, track) in &effect.tracks {
+                    (name, &track.points, &track.fallback).hash(&mut hash);
+                }
+            }
+        }
+        for (layer, settings) in &plan.layer_settings {
+            (layer, &settings.name).hash(&mut hash);
+        }
         Self {
+            fingerprint: hash.finish(),
+            visual_layers,
             clips,
             layer_settings: plan.layer_settings.clone(),
         }
+    }
+}
+
+/// A layer query starts on the caller's clock, then locates the visual
+/// clip at that absolute frame. Never run scripts on the referenced layer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScriptLayers {
+    scene: Arc<TimedScene>,
+    start: i32,
+}
+
+impl Hash for ScriptLayers {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.scene.fingerprint, self.start).hash(state);
+    }
+}
+
+impl ScriptLayers {
+    pub(crate) fn sample(
+        &self,
+        layer: i32,
+        key: &str,
+        offset: i32,
+        seconds: f64,
+        remaining: &std::cell::Cell<i64>,
+    ) -> Option<f64> {
+        let current_frame = self.start.checked_add(offset)?;
+        let scene = ExpressionScene {
+            remaining: Some(remaining),
+            clips: &self.scene.clips,
+            active: None,
+            current_frame,
+            layer_settings: &self.scene.layer_settings,
+        };
+        let candidates = self.scene.visual_layers.get(&(layer - 1))?;
+        scene.charge(candidates.len())?;
+        let index = candidates.iter().copied().find(|&index| {
+            let clip = &scene.clips[index];
+            clip.start_frame <= current_frame && current_frame < clip.end_frame
+        })?;
+        // The classic time branch checks that a target exists, but still
+        // subtracts the querying object's start rather than the target's.
+        if key == "time" {
+            return Some(seconds);
+        }
+        let clip = &scene.clips[index];
+        scene.charge(clip.effects.len())?;
+        let effect_index = clip
+            .effects
+            .iter()
+            .rposition(|e| e.enabled && e.known && e.id == "transform");
+        let (name, default) = match key {
+            "zoom" => ("scale", 100.0),
+            "alpha" => ("opacity", 1.0),
+            "rx" => ("rotationX", 0.0),
+            "ry" => ("rotationY", 0.0),
+            "rz" => ("rotationZ", 0.0),
+            "x" | "y" | "z" | "cx" | "cy" | "cz" | "aspect" => (key, 0.0),
+            _ => return None,
+        };
+        let Some(effect_index) = effect_index else {
+            return Some(default);
+        };
+        let effect = &clip.effects[effect_index];
+        if !effect.params.contains_key(name) && !effect.tracks.contains_key(name) {
+            return Some(default);
+        }
+        let frame = scene.relative_frame(index);
+        let value = if effect.expression_source(name).is_some() {
+            TimedExpression {
+                scene: self.scene.clone(),
+                clip: index,
+                effect: effect_index,
+                name: name.to_owned(),
+            }
+            .sample(frame, remaining)
+        } else {
+            qt_double(Some(&effect.raw_value(name, frame)))
+        };
+        let limit = if name == "aspect" {
+            1.0
+        } else {
+            MAX_EVALUATED_VALUE
+        };
+        Some(value.clamp(-limit, limit))
     }
 }
 
@@ -2460,10 +2596,7 @@ fn script_curve(
     key: &str,
 ) -> Option<crate::exo::ScriptCurve> {
     let expression = source.expression_source(key).map(|_| TimedExpression {
-        scene: Arc::clone(
-            plan.timed_scene
-                .get_or_init(|| Arc::new(TimedScene::new(plan))),
-        ),
+        scene: plan.timed_scene(),
         clip,
         effect,
         name: key.to_owned(),
@@ -2690,6 +2823,10 @@ fn apply_animation_scripts(
         );
         let context = crate::exo::ScriptDrawContext {
             options: crate::exo::ScriptOptions {
+                layers: Some(ScriptLayers {
+                    scene: inputs.plan.timed_scene(),
+                    start: inputs.plan.clips[inputs.clip_index].start_frame,
+                }),
                 stack: inputs.stack.clone(),
                 effect_index: effect.effect_index,
                 track_modes: script_track_modes(
@@ -2985,6 +3122,7 @@ impl EvaluatedTransform {
 /// signature small.
 #[derive(Debug, Clone)]
 struct ScriptPlanInputs {
+    layers: ScriptLayers,
     track_modes: [u8; 4],
     stack: Arc<crate::exo::ScriptStack>,
     saving: bool,
@@ -3029,6 +3167,7 @@ fn script_render_plan(effect: &EvaluatedEffect, inputs: &ScriptPlanInputs) -> Sc
     .collect();
     ScriptRenderPlan {
         options: crate::exo::ScriptOptions {
+            layers: Some(inputs.layers.clone()),
             stack: inputs.stack.clone(),
             effect_index: effect.effect_index,
             track_modes: inputs.track_modes,
@@ -5067,6 +5206,47 @@ mod tests {
         let layer = frame.layers.first().expect("clip is active");
         // Both read the original X of zero; their offsets add.
         assert!((layer.transform.x - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scripts_read_other_layers_at_the_requested_frame_without_running_them() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 10.0,
+            "width": 640,
+            "height": 360,
+            "clips": [
+                {"id": 1, "layer": 0, "startFrame": 0, "durationFrames": 20,
+                 "type": "aviutl_script", "effects": [
+                    {"id": "transform", "known": true, "params": {"x": 0}},
+                    {"id":"aviutl_anm_script", "known":true,"params":{"scriptBody":"obj.ox=getvalue('layer2.x'); obj.oy=getvalue('layer2.y',0.8)"}},
+                    {"id": "aviutl_script", "known": true, "params": {
+                        "scriptBody": "assert(getvalue('layer2.x') == 20 and getvalue('layer2.x',0) == 0 and getvalue('layer2.x',-3) == nil); assert(getvalue('layer2.x',1.5)==70 and getvalue('layer2.x',2)==nil and getvalue('layer1.x')==0); obj.ox = getvalue('layer2.x')"
+                    }}]},
+                {"id": 2, "layer": 1, "startFrame": 0, "durationFrames": 15,
+                 "type": "video", "effects": [
+                    {"id":"aviutl_anm_script", "known":true,"params":{"scriptBody":"obj.ox=100"}},
+                    {"id": "transform", "known": true,
+                     "params": {"x": 0,"y":"=time*10"},
+                     "keyframes": {"x": [{"frame": 0, "value": 0}, {"frame": 10, "value": 20}]}}
+                 ]},
+                {"id":3,"layer":1,"startFrame":15,"durationFrames":5,"type":"rect","effects":[{"id":"transform","known":true,"params":{"x":70}}]}
+            ]
+        })).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 10 });
+        let source = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 1)
+            .expect("script source");
+        assert_eq!((source.transform.x, source.transform.y), (20.0, 8.0));
+        let output = source
+            .script
+            .as_ref()
+            .expect("script plan")
+            .evaluate(&Default::default())
+            .expect("layer query evaluates");
+        assert_eq!(output.transform.ox, 20.0);
     }
 
     #[test]

@@ -1964,6 +1964,49 @@ mod tests {
     }
 
     #[test]
+    fn script_cache_is_invalidated_by_edits_on_a_referenced_layer() {
+        let mut doc = document(json!({
+            "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"layer":0,
+                "effects":[{"id":"aviutl_script","params":{"scriptBody":"obj.oy=getvalue('layer2.x')"}}]},
+                {"id":2,"sceneId":1,"type":"rect","duration":30,"layer":1,"effects":[{"id":"transform","params":{"x":4}},{"id":"rect"}]}]
+        }));
+        let mut planner = PreviewPlanner::new(&doc, None);
+        let mut keys = Vec::new();
+        for x in [4, 4, 9] {
+            doc.clips
+                .iter_mut()
+                .find(|c| c.id == 2)
+                .unwrap()
+                .effects
+                .iter_mut()
+                .find(|e| e.id == "transform")
+                .unwrap()
+                .params
+                .insert("x".into(), json!(x));
+            planner.rebuild(&doc, None);
+            let planned = planner.build(&doc, 1, 0).unwrap();
+            let source = planned
+                .scene
+                .layers
+                .iter()
+                .find(|l| l.clip_id == 1)
+                .unwrap();
+            keys.push(source.render_cache_key());
+            let PreviewContent::Script { plan } = &source.content else {
+                panic!()
+            };
+            assert_eq!(
+                plan.evaluate(&Default::default()).unwrap().transform.oy,
+                f64::from(x)
+            );
+        }
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
+    }
+
+    #[test]
     fn getinfo_saving_tracks_the_planner_mode_for_both_script_kinds() {
         let document = document(json!({
             "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
