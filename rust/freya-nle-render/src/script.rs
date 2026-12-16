@@ -1196,6 +1196,34 @@ mod tests {
     }
 
     #[test]
+    fn luma_key_uses_one_sided_ramps_and_inclusive_hard_edges() {
+        let text = text_rasterizer();
+        let coverage = |mode, threshold, blur| {
+            let mut plan = script_plan(&format!(
+                "local p=getpixeldata(); putpixeldata(p); effect('亮度键','type',{mode},'基础亮度',{threshold},'模糊',{blur})"
+            ));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 5,
+                height: 1,
+                rgba: vec![
+                    0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 255, 255, 255, 128, 0, 0, 0,
+                    0,
+                ],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            let frame = rasterize_script_object(&output, (5, 1), &text, 0.0).unwrap();
+            [0, 1, 2, 3, 4].map(|x| pixel(&frame, x, 0)[3])
+        };
+        assert_eq!(coverage(0, 2048, 2048), [0, 128, 255, 128, 0]);
+        assert_eq!(coverage(1, 0, 4096), [255, 191, 127, 0, 0]);
+        assert_eq!(coverage(2, 2048, 2048), [0, 128, 254, 0, 0]);
+        assert_eq!(coverage(3, 2048, 1020), [0, 255, 255, 0, 0]);
+        assert_eq!(coverage(2, 2056, 0), [0, 0, 255, 0, 0]);
+        assert_eq!(coverage(0, 4096, 0), [0, 0, 0, 128, 0]);
+        assert_eq!(coverage(1, -1, 0), [0; 5]);
+    }
+
+    #[test]
     fn color_correction_scales_luma_and_chroma_about_mid_gray() {
         let text = text_rasterizer();
         let render = |call: &str| {

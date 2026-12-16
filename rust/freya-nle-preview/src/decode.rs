@@ -991,6 +991,10 @@ mod tests {
         };
         let original = render("", "");
         for body in [
+            "effect('亮度键')",
+            "effect('ルミナンスキー','基準輝度',0,'ぼかし',4096,'type',1)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',12); effect('亮度键','type',2,'模糊',2000)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',12); effect('亮度键','type',3,'模糊',640)",
             "effect('色调修正','色相',-72.3,'色度',130,'发光度',80,'对比度',120,'亮度',110)",
             "effect('色調補正','明るさ',43,'飽和する',1)",
             "effect('Color correction','saturation',0)",

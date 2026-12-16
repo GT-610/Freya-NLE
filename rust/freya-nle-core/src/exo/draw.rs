@@ -2863,6 +2863,8 @@ mod tests {
             "effect('渐变','blend',10)",
             "effect('渐变','type',2)",
             "effect('渐变','blend',0.5)",
+            "effect('亮度键','type',4)",
+            "effect('亮度键','type',1.5)",
             "for i=1,129 do effect('モザイク') end",
         ] {
             assert!(

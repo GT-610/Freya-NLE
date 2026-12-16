@@ -92,6 +92,11 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    LumaKey {
+        threshold: i32,
+        feather: u32,
+        mode: u8,
+    },
     ColorCorrection(ScriptColorCorrection),
     Gradient(ScriptGradient),
     Blur {
@@ -131,6 +136,11 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "luminance_key" => Self::LumaKey {
+                threshold: 2048,
+                feather: 512,
+                mode: 0,
+            },
             "color_correction" => Self::ColorCorrection(ScriptColorCorrection {
                 brightness: 1000,
                 contrast: 1000,
@@ -205,6 +215,17 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::LumaKey { threshold, .. }, "threshold") => {
+                *threshold = value.clamp(-4096.0, 8192.0) as i32
+            }
+            (Self::LumaKey { feather, .. }, "blend" | "blur") => {
+                *feather = value.clamp(0.0, 4096.0) as u32
+            }
+            (Self::LumaKey { mode, .. }, "type")
+                if value.fract() == 0.0 && (0.0..=3.0).contains(&value) =>
+            {
+                *mode = value as u8
+            }
             (Self::ColorCorrection(c), name) => {
                 let track = (value.clamp(0.0, 200.0) * 10.0).round() as i32;
                 match name {

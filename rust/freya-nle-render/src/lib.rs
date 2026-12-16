@@ -502,6 +502,15 @@ fn apply_visual_effects(
                 }
                 color = vec4<f32>(mix(color.rgb, gray, first.y), color.a);
             }
+            case 46u: {
+                let dy = round(4096.0 * dot(color.rgb, vec3<f32>(0.299,0.587,0.114))) - first.y;
+                let distance = select(select(dy, -dy, first.w == 1.0), -abs(dy), first.w >= 2.0);
+                var coverage = step(-first.z, distance);
+                if first.z > 0.0 && first.w != 3.0 {
+                    coverage = clamp(1.0 + distance / first.z, 0.0, 1.0);
+                }
+                color.a *= coverage;
+            }
             case 45u: {
                 // Classic ExEdit adjusts 12-bit Y and the two signed colour
                 // differences. Its hue rotation uses the larger component,

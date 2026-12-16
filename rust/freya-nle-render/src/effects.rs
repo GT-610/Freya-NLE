@@ -38,6 +38,11 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditLumaKey {
+        threshold: f32,
+        feather: f32,
+        mode: u8,
+    },
     ExEditColorCorrection([f32; 5]),
     ExEditGradient(freya_nle_core::exo::ScriptGradient),
     Fade {
@@ -364,6 +369,13 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditLumaKey {
+                threshold,
+                feather,
+                mode,
+            } => {
+                values[..4].copy_from_slice(&[46.0, threshold, feather, f32::from(mode)]);
+            }
             Self::ExEditColorCorrection(coefficients) => {
                 values[0] = 45.0;
                 values[1..6].copy_from_slice(&coefficients);

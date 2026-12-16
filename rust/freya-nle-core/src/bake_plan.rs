@@ -2574,6 +2574,18 @@ fn apply_animation_scripts(
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
     let (id, params) = match filter {
+        ScriptFilter::LumaKey {
+            threshold,
+            feather,
+            mode,
+        } => (
+            "aviutl_luma_key",
+            BTreeMap::from([
+                ("threshold".into(), Value::from(threshold)),
+                ("feather".into(), Value::from(feather)),
+                ("mode".into(), Value::from(mode)),
+            ]),
+        ),
         ScriptFilter::ColorCorrection(correction) => (
             "aviutl_color_correction",
             BTreeMap::from([(

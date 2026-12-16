@@ -29,6 +29,34 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::LumaKey {
+            threshold,
+            feather,
+            mode,
+        } => {
+            // Threshold is the fully retained end of the ramp. Both band
+            // modes use feather as a half-width; mode 3 has hard edges.
+            for p in image.data_mut().as_chunks_mut::<4>().0 {
+                if p[3] == 0 {
+                    continue;
+                }
+                let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / f32::from(p[3]));
+                let dy = (4096.0 * (0.299 * r + 0.587 * g + 0.114 * b)).round() - threshold as f32;
+                let distance = match mode {
+                    0 => dy,
+                    1 => -dy,
+                    _ => -dy.abs(),
+                };
+                let coverage = if feather == 0 || mode == 3 {
+                    f32::from(distance >= -(feather as f32))
+                } else {
+                    (1.0 + distance / feather as f32).clamp(0.0, 1.0)
+                };
+                for channel in p {
+                    *channel = (f32::from(*channel) * coverage).round() as u8;
+                }
+            }
+        }
         ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
         ScriptFilter::Gradient(g) => gradient(&mut image, g),
         ScriptFilter::Monochrome {

@@ -719,6 +719,11 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_luma_key" => Some(VisualEffect::ExEditLumaKey {
+                threshold: evaluated_effect_number(effect, "threshold", 2048.0),
+                feather: evaluated_effect_number(effect, "feather", 512.0),
+                mode: evaluated_effect_number(effect, "mode", 0.0) as u8,
+            }),
             "aviutl_color_correction" => effect
                 .params
                 .get("coefficients")
