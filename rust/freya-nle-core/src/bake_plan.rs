@@ -2574,6 +2574,10 @@ fn apply_animation_scripts(
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
     let (id, params) = match filter {
+        ScriptFilter::Gradient(gradient) => (
+            "aviutl_gradient",
+            BTreeMap::from([("gradient".into(), serde_json::json!(gradient))]),
+        ),
         ScriptFilter::Blur { radius, .. } => (
             "blur",
             BTreeMap::from([("size".into(), Value::from(radius))]),

@@ -2860,6 +2860,9 @@ mod tests {
             "effect('Blur','size',0/0)",
             "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
+            "effect('渐变','blend',10)",
+            "effect('渐变','type',2)",
+            "effect('渐变','blend',0.5)",
             "for i=1,129 do effect('モザイク') end",
         ] {
             assert!(

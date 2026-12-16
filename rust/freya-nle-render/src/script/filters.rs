@@ -29,6 +29,7 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::Gradient(g) => gradient(&mut image, g),
         ScriptFilter::Monochrome {
             color,
             strength,
@@ -174,6 +175,61 @@ pub(super) fn apply(
         }
     }
     Ok(Some(image))
+}
+
+fn gradient(image: &mut Pixmap, g: freya_nle_core::exo::ScriptGradient) {
+    let [start, end] = g.stops();
+    let [nx, ny] = ScriptFilter::clip_normal(g.angle);
+    let w = image.width() as usize;
+    let x0 = 0.5 - w as f32 * 0.5 - g.center[0];
+    let y0 = 0.5 - image.height() as f32 * 0.5 - g.center[1];
+    for (y, row) in image.data_mut().chunks_exact_mut(4 * w).enumerate() {
+        let dy = y0 + y as f32;
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if p[3] == 0 {
+                continue;
+            }
+            let dx = x0 + x as f32;
+            let d = if g.radial {
+                dx.hypot(dy)
+            } else {
+                -(dx * nx + dy * ny)
+            };
+            let t = if g.width == 0.0 {
+                f32::from(d >= 0.0)
+            } else {
+                (d / g.width + if g.radial { 0.0 } else { 0.5 }).clamp(0.0, 1.0)
+            };
+            let tint = |i: usize| start[i] + (end[i] - start[i]) * t;
+            let strength = tint(3);
+            let alpha = f32::from(p[3]);
+            let light_delta = if matches!(g.blend, 8 | 9) {
+                let delta = |i: usize| tint(i) - f32::from(p[i]) / alpha;
+                0.299 * delta(0) + 0.587 * delta(1) + 0.114 * delta(2)
+            } else {
+                0.0
+            };
+            for (i, channel) in p[..3].iter_mut().enumerate() {
+                let base = f32::from(*channel) / alpha;
+                let color = tint(i);
+                let blended = match g.blend {
+                    1 => base + color,
+                    2 => base - color,
+                    3 => base * color,
+                    4 => 1.0 - (1.0 - base) * (1.0 - color),
+                    5 if base < 0.5 => 2.0 * base * color,
+                    5 => 1.0 - 2.0 * (1.0 - base) * (1.0 - color),
+                    6 => base.max(color),
+                    7 => base.min(color),
+                    8 => base + light_delta,
+                    9 => color - light_delta,
+                    _ => color,
+                };
+                *channel =
+                    ((base + (blended - base) * strength).clamp(0.0, 1.0) * alpha).round() as u8;
+            }
+        }
+    }
 }
 
 fn copy_rows(

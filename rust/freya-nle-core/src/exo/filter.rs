@@ -28,8 +28,39 @@ pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping
     }
 }
 
+/// Script gradients use offsets in pixels, not normalized catalogue positions.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScriptGradient {
+    pub center: [f32; 2],
+    pub angle: f32,
+    pub width: f32,
+    pub strength: f32,
+    pub colors: [u32; 2],
+    pub disabled: [bool; 2],
+    pub radial: bool,
+    pub blend: u8,
+}
+
+impl ScriptGradient {
+    /// Disabled endpoints fade the other tint into the existing image,
+    /// rather than interpolating towards transparent black.
+    pub fn stops(self) -> [[f32; 4]; 2] {
+        [0, 1].map(|i| {
+            let color = self.colors[if self.disabled[i] { 1 - i } else { i }];
+            let [_, r, g, b] = color.to_be_bytes();
+            [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                if self.disabled[i] { 0.0 } else { self.strength },
+            ]
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    Gradient(ScriptGradient),
     Blur {
         radius: u32,
         aspect: i32,
@@ -67,6 +98,16 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "gradient" => Self::Gradient(ScriptGradient {
+                center: [0.0; 2],
+                angle: 0.0,
+                width: 100.0,
+                strength: 1.0,
+                colors: [0, 0xffffff],
+                disabled: [false; 2],
+                radial: false,
+                blend: 0,
+            }),
             "blur" => Self::Blur {
                 radius: 5,
                 aspect: 0,
@@ -123,6 +164,25 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::Gradient(g), "centerX") => g.center[0] = value as f32,
+            (Self::Gradient(g), "centerY") => g.center[1] = value as f32,
+            (Self::Gradient(g), "angle") => g.angle = (value % 360.0) as f32,
+            (Self::Gradient(g), "width") => g.width = value.max(0.0) as f32,
+            (Self::Gradient(g), "strength") => {
+                g.strength = (value.clamp(0.0, 100.0) / 100.0) as f32
+            }
+            (Self::Gradient(g), "color" | "color2") => {
+                g.colors[usize::from(param == "color2")] = (value as i64 & 0xffffff) as u32
+            }
+            (Self::Gradient(g), "no_color" | "no_color2") => {
+                g.disabled[usize::from(param == "no_color2")] = value != 0.0
+            }
+            (Self::Gradient(g), "type") if value == 0.0 || value == 1.0 => g.radial = value == 1.0,
+            (Self::Gradient(g), "blend")
+                if value.fract() == 0.0 && (0.0..=9.0).contains(&value) =>
+            {
+                g.blend = value as u8
+            }
             (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 500.0) as u32,
             (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
                 *aspect = value.clamp(-100.0, 100.0) as i32

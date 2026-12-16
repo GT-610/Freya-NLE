@@ -562,6 +562,34 @@ fn apply_visual_effects(
                 let range_mask = smoothstep(first.z, first.z * 0.5, hue_difference);
                 color = vec4<f32>(mix(color.rgb, third.rgb, range_mask * first.w), color.a);
             }
+            case 44u: {
+                let delta = (uv - 0.5) * target_size - first.yz;
+                let radial = second.z >= 16.0;
+                let mode = u32(second.z) & 15u;
+                let distance = select(-dot(delta, second.xy), length(delta), radial);
+                var t = step(0.0, distance);
+                if first.w > 0.0 {
+                    t = clamp(distance / first.w + select(0.5, 0.0, radial), 0.0, 1.0);
+                }
+                let tint = mix(third, fourth, t);
+                let base_rgb = color.rgb;
+                var blended = tint.rgb;
+                switch mode {
+                    case 1u: { blended = base_rgb + tint.rgb; }
+                    case 2u: { blended = base_rgb - tint.rgb; }
+                    case 3u: { blended = base_rgb * tint.rgb; }
+                    case 4u: { blended = 1.0 - (1.0 - base_rgb) * (1.0 - tint.rgb); }
+                    case 5u: { blended = blend_overlay(base_rgb, tint.rgb); }
+                    case 6u: { blended = max(base_rgb, tint.rgb); }
+                    case 7u: { blended = min(base_rgb, tint.rgb); }
+                    case 8u, 9u: {
+                        let delta_y = dot(tint.rgb - base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+                        blended = select(base_rgb + delta_y, tint.rgb - delta_y, mode == 9u);
+                    }
+                    default: {}
+                }
+                color = vec4<f32>(mix(base_rgb, blended, tint.a), color.a);
+            }
             case 9u: {
                 let offset = uv - first.zw;
                 var t = 0.0;

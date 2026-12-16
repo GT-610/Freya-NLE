@@ -765,6 +765,11 @@ fn layer_visual_effects(
                 strength: evaluated_effect_number(effect, "strength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
             }),
+            "aviutl_gradient" => effect
+                .params
+                .get("gradient")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .map(VisualEffect::ExEditGradient),
             "gradient" => Some(VisualEffect::Gradient {
                 strength: evaluated_effect_number(effect, "strength", 100.0) / 100.0,
                 center: [
