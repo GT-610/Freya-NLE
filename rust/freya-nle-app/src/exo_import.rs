@@ -2665,14 +2665,14 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/zoom.anm"),
-            "--track0:倍率,0,400,100\nobj.zoom = obj.track0 / 100\n",
+            "--track0:倍率,0,400,100\nassert(getoption('track_mode',0)==1 and getoption('track_mode',1)==5)\nobj.zoom = obj.track0 / 100\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
         let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
                     [0]\nstart=1\nend=30\nlayer=1\n\
                     [0.0]\n_name=テキスト\ntext=4F4D4F4D\nsize=2\n\
-                    [0.1]\n_name=アニメーション効果\nname=zoom\ntrack0=150,208,1\n\
+                    [0.1]\n_name=アニメーション効果\nname=zoom\ntrack0=150,208,1\ntrack1=3,3,37\n\
                     [0.2]\n_name=標準描画\nX=0.0\nY=0.0\n";
         let file = ExoFile::parse(data.as_bytes()).unwrap();
         let (catalog, _) = EffectCatalog::load();
@@ -2725,7 +2725,7 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/dot.obj"),
-            "--track0:半径,0,100,20\n--color:0x123456\nobj.load(\"figure\",\"円\",color,obj.track0)\nobj.draw()\n",
+            "--track0:半径,0,100,20\n--color:0x123456\nassert(getoption('track_mode')==1)\nobj.load(\"figure\",\"円\",color,obj.track0)\nobj.draw()\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());

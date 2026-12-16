@@ -352,6 +352,8 @@ pub(crate) struct ScriptStack {
 pub struct ScriptOptions {
     pub(crate) stack: Arc<ScriptStack>,
     pub(crate) effect_index: usize,
+    /// Filter-local modes, without ExEdit's extra motion flags.
+    pub(crate) track_modes: [u8; 4],
 }
 
 impl LuaUserdata for ScriptOptions {}
@@ -1924,6 +1926,19 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.getoption expects an option name"))?;
     match name.as_str() {
+        "track_mode" => {
+            let index = match vm.nat_arg(function, arguments, 1) {
+                Value::Nil => 0,
+                v => number_of(v)
+                    .filter(|v| v.fract() == 0.0)
+                    .ok_or_else(|| unsupported_error(vm, "obj.getoption(\"track_mode\", index)"))?
+                    as i64,
+            };
+            let Some(&mode) = options.track_modes.get(index as usize) else {
+                return Ok(0);
+            };
+            Ok(vm.nat_return(function, &[Value::Int(mode.into())]))
+        }
         "camera_param" => {
             let camera = vm.nat_upval(function, 1);
             Ok(vm.nat_return(function, &[camera]))
@@ -3341,6 +3356,8 @@ mod tests {
             r#"
             assert(obj.getvalue(0) == 3.5)
             assert(obj.getvalue("track.speed") == 12)
+            assert(getoption("track_mode")==0 and getoption("track_mode",3)==0)
+            assert(select('#',getoption('track_mode',4))==0 and getoption('track_mode',-1)==nil)
             -- A value the object does not carry reads as nil.
             assert(obj.getvalue(3) == nil)
             "#,

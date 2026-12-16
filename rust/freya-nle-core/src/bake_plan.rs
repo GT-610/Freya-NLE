@@ -1845,6 +1845,10 @@ impl BakePlan {
                         effect,
                         &ScriptPlanInputs {
                             stack: Arc::clone(&stack),
+                            track_modes: script_track_modes(
+                                &clip.effects[effect.effect_index],
+                                relative_frame,
+                            ),
                             saving: self.saving,
                             layer: clip.layer,
                             clip_id: clip.clip_id,
@@ -1866,6 +1870,7 @@ impl BakePlan {
                         &mut transform,
                         AnimationScriptInputs {
                             stack: Arc::clone(&stack),
+                            effects: &clip.effects,
                             saving: self.saving,
                             clip_id: clip.clip_id,
                             // Logical dimensions exclude our transparent raster padding.
@@ -2465,6 +2470,75 @@ fn script_base_curve(
     curves
 }
 
+/// Prefer the retained motion number. A sampled script and a native linear
+/// track can have identical keyframes but different modes in ExEdit.
+fn script_track_modes(effect: &CachedEffect, frame: i32) -> [u8; 4] {
+    use crate::keyframe_document::point_frame;
+    let mode = |motion: &str| {
+        motion
+            .split('@')
+            .next()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .map(|id| (id & 15) as u8)
+    };
+    ["track0", "track1", "track2", "track3"].map(|name| {
+        let raw = effect
+            .params
+            .get("exoTracks")
+            .and_then(|tracks| tracks.get(name))
+            .and_then(Value::as_str)
+            .and_then(crate::exo::TrackValue::parse);
+        let original = raw
+            .as_ref()
+            .and_then(|track| track.motion.as_deref())
+            .and_then(mode);
+        let Some(track) = effect
+            .tracks
+            .get(name)
+            .filter(|track| track.points.len() >= 2)
+        else {
+            // Equal endpoints can be folded to a constant at import time.
+            // A deleted animated track must not resurrect its old mode.
+            return if raw
+                .as_ref()
+                .is_some_and(|track| track.end == Some(track.start))
+            {
+                original.unwrap_or(0)
+            } else {
+                0
+            };
+        };
+        let points = &track.points;
+        if let Some(saved) = points
+            .last()
+            .and_then(|point| point.get("options"))
+            .and_then(|opts| opts.get("exoMotion"))
+            .and_then(Value::as_str)
+            .and_then(mode)
+        {
+            return saved;
+        }
+        let index = points
+            .partition_point(|p| point_frame(p) <= frame)
+            .saturating_sub(1)
+            .min(points.len() - 2);
+        match points[index]
+            .get("interp")
+            .and_then(Value::as_str)
+            .unwrap_or("linear")
+        {
+            "linear" => 1,
+            "none" => 3,
+            "random" => 6,
+            "alternate" => 8,
+            name if name.starts_with("ease_") => 7,
+            _ => 2,
+        }
+    })
+}
+
 type ScriptTrackValues = (Vec<(String, f64)>, Vec<(String, bool)>);
 
 /// A script effect's track and check values at this frame: the flat, typed
@@ -2507,7 +2581,8 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 
 /// Facts an animation script evaluation needs.
 #[derive(Debug, Clone)]
-struct AnimationScriptInputs {
+struct AnimationScriptInputs<'a> {
+    effects: &'a [CachedEffect],
     stack: Arc<crate::exo::ScriptStack>,
     saving: bool,
     clip_id: i32,
@@ -2533,7 +2608,7 @@ struct AnimationScriptInputs {
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
-    inputs: AnimationScriptInputs,
+    inputs: AnimationScriptInputs<'_>,
     budget: &mut crate::exo::ScriptDrawBudget,
 ) {
     // The curve is threaded through the inputs; the evaluator effects are per-frame
@@ -2579,6 +2654,7 @@ fn apply_animation_scripts(
             options: crate::exo::ScriptOptions {
                 stack: inputs.stack.clone(),
                 effect_index: effect.effect_index,
+                track_modes: script_track_modes(&inputs.effects[effect.effect_index], inputs.frame),
             },
             saving: inputs.saving,
             base: Some(&base),
@@ -2868,6 +2944,7 @@ impl EvaluatedTransform {
 /// signature small.
 #[derive(Debug, Clone)]
 struct ScriptPlanInputs {
+    track_modes: [u8; 4],
     stack: Arc<crate::exo::ScriptStack>,
     saving: bool,
     layer: i32,
@@ -2913,6 +2990,7 @@ fn script_render_plan(effect: &EvaluatedEffect, inputs: &ScriptPlanInputs) -> Sc
         options: crate::exo::ScriptOptions {
             stack: inputs.stack.clone(),
             effect_index: effect.effect_index,
+            track_modes: inputs.track_modes,
         },
         saving: inputs.saving,
         script_name,
@@ -4815,6 +4893,28 @@ mod tests {
             .evaluate(&crate::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn script_track_modes_follow_edits_instead_of_stale_raw_ranges() {
+        let mut effect = CachedEffect::default();
+        effect.params.insert(
+            "exoTracks".into(),
+            json!({"track0":"0,2,5", "track1":"0,2,5", "track2":"3,3,37"}),
+        );
+        let points = json!([{"frame":0,"value":0,"interp":"none"},{"frame":4,"value":1,"interp":"random"},{"frame":8,"value":2}]);
+        effect.tracks.insert(
+            "track0".into(),
+            ResolvedTrack::from_document_track(&points, json!(0), 9),
+        );
+        let sampled = json!([{"frame":0,"value":0},{"frame":8,"value":2,"options":{"exoMotion":"31@curve@file"}}]);
+        effect.tracks.insert(
+            "track3".into(),
+            ResolvedTrack::from_document_track(&sampled, json!(0), 9),
+        );
+        assert_eq!(script_track_modes(&effect, 3), [3, 0, 5, 15]);
+        assert_eq!(script_track_modes(&effect, 4), [6, 0, 5, 15]);
+        assert_eq!(script_track_modes(&effect, 8), [6, 0, 5, 15]);
     }
 
     #[test]
