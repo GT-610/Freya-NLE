@@ -593,11 +593,15 @@ fn draw_transform(draw: &ScriptDraw, center: Point) -> Transform {
 fn blend_mode(blend: ScriptBlend) -> BlendMode {
     match blend {
         ScriptBlend::Normal => BlendMode::SourceOver,
-        // ExEdit's 減算 has no tiny-skia mode; Difference is the nearest neighbour.
-        ScriptBlend::Subtract => BlendMode::Difference,
         ScriptBlend::Add => BlendMode::Plus,
         ScriptBlend::Multiply => BlendMode::Multiply,
         ScriptBlend::Screen => BlendMode::Screen,
+        ScriptBlend::Overlay => BlendMode::Overlay,
+        ScriptBlend::Lighten => BlendMode::Lighten,
+        ScriptBlend::Darken => BlendMode::Darken,
+        ScriptBlend::Subtract | ScriptBlend::Luma | ScriptBlend::ColorDifference => {
+            BlendMode::SourceOver
+        }
         ScriptBlend::AlphaAdd
         | ScriptBlend::AlphaMax
         | ScriptBlend::AlphaSub
@@ -1593,6 +1597,35 @@ mod tests {
         let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
         assert_eq!(pixel(&frame, 8, 8), [255, 0, 0, 255]);
         assert_eq!(pixel(&frame, 14, 8), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn numbered_blends_use_source_color_outside_the_overlap() {
+        let text = text_rasterizer();
+        for (mode, expected) in [
+            (2, [0, 64, 128]),
+            (5, [96, 65, 161]),
+            (6, [192, 128, 192]),
+            (7, [64, 64, 64]),
+            (8, [50, 114, 178]),
+            (9, [206, 78, 78]),
+        ] {
+            let plan = script_plan(&format!(
+                "load('figure','square',0x4080c0,5);draw(-2,0);setoption('blend',{mode});load('figure','square',0xc04040,5);draw(2,0)"
+            ));
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+            assert_eq!(pixel(&frame, 4, 8), [64, 128, 192, 255]);
+            assert_eq!(pixel(&frame, 11, 8), [192, 64, 64, 255]);
+            let center = pixel(&frame, 8, 8);
+            assert!(
+                center[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1),
+                "mode {mode}: {center:?}"
+            );
+        }
     }
 
     #[test]

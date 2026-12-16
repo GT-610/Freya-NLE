@@ -587,6 +587,11 @@ pub enum ScriptBlend {
     Subtract,
     Multiply,
     Screen,
+    Overlay,
+    Lighten,
+    Darken,
+    Luma,
+    ColorDifference,
     /// Virtual-buffer-only alpha compositors from ExEdit's extended API.
     AlphaAdd,
     AlphaMax,
@@ -2532,9 +2537,19 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     match name.as_bytes() {
         b"blend" => {
             let blend = match number_of(value) {
-                Some(mode) if mode.fract() == 0.0 && (0.0..=4.0).contains(&mode) => {
-                    ["normal", "add", "sub", "multiply", "screen"][mode as usize].to_owned()
-                }
+                Some(mode) if mode.fract() == 0.0 && (0.0..=9.0).contains(&mode) => [
+                    "normal",
+                    "add",
+                    "sub",
+                    "multiply",
+                    "screen",
+                    "overlay",
+                    "lighten",
+                    "darken",
+                    "luma",
+                    "color_difference",
+                ][mode as usize]
+                    .to_owned(),
                 Some(mode) => {
                     return Err(unsupported_error(
                         vm,
@@ -2835,6 +2850,11 @@ fn read_blend(vm: &mut Vm, table: Gc<Table>, target: ScriptDrawTarget) -> Script
         Some("sub") | Some("subtract") => ScriptBlend::Subtract,
         Some("mul") | Some("multiply") => ScriptBlend::Multiply,
         Some("screen") => ScriptBlend::Screen,
+        Some("overlay") => ScriptBlend::Overlay,
+        Some("lighten") => ScriptBlend::Lighten,
+        Some("darken") => ScriptBlend::Darken,
+        Some("luma") => ScriptBlend::Luma,
+        Some("color_difference") => ScriptBlend::ColorDifference,
         Some("alpha_add") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaAdd,
         Some("alpha_max") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaMax,
         Some("alpha_sub") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaSub,
@@ -3258,7 +3278,7 @@ mod tests {
 
     #[test]
     fn classic_numbered_blend_modes_are_snapshotted() {
-        let output = evaluate("for i=0,4 do setoption('blend',i); draw() end").unwrap();
+        let output = evaluate("for i=0,9 do setoption('blend',i); draw() end").unwrap();
         assert_eq!(
             output.draws.iter().map(|d| d.blend).collect::<Vec<_>>(),
             [
@@ -3266,9 +3286,18 @@ mod tests {
                 ScriptBlend::Add,
                 ScriptBlend::Subtract,
                 ScriptBlend::Multiply,
-                ScriptBlend::Screen
+                ScriptBlend::Screen,
+                ScriptBlend::Overlay,
+                ScriptBlend::Lighten,
+                ScriptBlend::Darken,
+                ScriptBlend::Luma,
+                ScriptBlend::ColorDifference,
             ]
         );
+        assert!(matches!(
+            evaluate("setoption('blend',10)"),
+            Err(ScriptDrawError::Unsupported(_))
+        ));
     }
 
     #[test]

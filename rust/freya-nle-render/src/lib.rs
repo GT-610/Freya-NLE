@@ -610,13 +610,7 @@ fn apply_visual_effects(
                     case 2u: { blended = base_rgb - tint.rgb; }
                     case 3u: { blended = base_rgb * tint.rgb; }
                     case 4u: { blended = 1.0 - (1.0 - base_rgb) * (1.0 - tint.rgb); }
-                    case 5u: { blended = blend_overlay(base_rgb, tint.rgb); }
-                    case 6u: { blended = max(base_rgb, tint.rgb); }
-                    case 7u: { blended = min(base_rgb, tint.rgb); }
-                    case 8u, 9u: {
-                        let delta_y = dot(tint.rgb - base_rgb, vec3<f32>(0.299, 0.587, 0.114));
-                        blended = select(base_rgb + delta_y, tint.rgb - delta_y, mode == 9u);
-                    }
+                    case 5u, 6u, 7u, 8u, 9u: { blended = exedit_mix(mode, base_rgb, tint.rgb); }
                     default: {}
                 }
                 color = vec4<f32>(mix(base_rgb, blended, tint.a), color.a);
@@ -1449,7 +1443,10 @@ fn effect_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
         var alpha = a + dst.a*(1.0-a);
         switch u32(first.y) {
             case 1u: { rgb = s+d; alpha = min(a+dst.a,1.0); }
-            case 2u: { rgb = d+s-2.0*min(d*a,s*dst.a); }
+            case 2u, 5u, 6u, 7u, 8u, 9u: {
+                let blended = exedit_mix(u32(first.y), dst.rgb, src.rgb);
+                rgb = s*(1.0-dst.a)+d*(1.0-a)+blended*a*dst.a;
+            }
             case 3u: { rgb = s*(1.0-dst.a)+d*(1.0-a)+s*d; }
             case 4u: { rgb = s+d-s*d; }
             default: {}
@@ -1571,6 +1568,20 @@ fn blend_overlay(base: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
         1.0 - 2.0 * (1.0 - base) * (1.0 - blend),
         base >= vec3<f32>(0.5)
     );
+}
+
+fn exedit_mix(mode: u32, base: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
+    switch mode {
+        case 2u: { return max(base - src, vec3<f32>(0.0)); }
+        case 5u: { return blend_overlay(base, src); }
+        case 6u: { return max(base, src); }
+        case 7u: { return min(base, src); }
+        case 8u, 9u: {
+            let delta_y = dot(src - base, vec3<f32>(0.299, 0.587, 0.114));
+            return select(base + delta_y, src - delta_y, mode == 9u);
+        }
+        default: { return src; }
+    }
 }
 
 fn blend_soft_light_channel(base: f32, blend: f32) -> f32 {

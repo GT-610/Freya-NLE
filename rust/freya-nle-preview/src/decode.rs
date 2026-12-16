@@ -1001,7 +1001,7 @@ mod tests {
         let original = render("", "");
         // The same calls on the CPU sprite and on the layer must see the
         // filtered object, not the result of blending previous draws.
-        for mode in [0, 1, 2, 3, 4] {
+        for mode in 0..=9 {
             let body = format!(
                 "draw(); effect('反转','亮度反转',1); setoption('blend',{mode}); draw(0,0,0,1,0.5); effect('反转','色相反转',1); draw(0,0,0,1,0.25)"
             );

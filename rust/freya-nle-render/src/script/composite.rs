@@ -8,6 +8,9 @@ pub(super) fn needs_scratch(mode: ScriptBlend) -> bool {
             | ScriptBlend::AlphaMax
             | ScriptBlend::AlphaSub
             | ScriptBlend::AlphaAdd2
+            | ScriptBlend::Subtract
+            | ScriptBlend::Luma
+            | ScriptBlend::ColorDifference
     )
 }
 
@@ -61,6 +64,13 @@ pub(super) fn stamp(
 /// Inputs and output are premultiplied. Colour weights use the unclamped
 /// sum even if the output alpha saturates or takes the larger input.
 fn composite(mode: ScriptBlend, src: [u8; 4], dst: &mut [u8; 4]) {
+    if matches!(
+        mode,
+        ScriptBlend::Subtract | ScriptBlend::Luma | ScriptBlend::ColorDifference
+    ) {
+        blend_overlap(mode, src, dst);
+        return;
+    }
     let (s, d) = (u32::from(src[3]), u32::from(dst[3]));
     if mode == ScriptBlend::AlphaSub {
         if d == 0 {
@@ -87,6 +97,33 @@ fn composite(mode: ScriptBlend, src: [u8; 4], dst: &mut [u8; 4]) {
     for i in 0..3 {
         let color = u32::from(src[i]) * 255 + u32::from(dst[i]) * weight;
         dst[i] = ((color * alpha + sum / 2) / sum).min(alpha) as u8;
+    }
+    dst[3] = alpha as u8;
+}
+
+/// Use straight colour only where the two images overlap. Keep source-only
+/// and backdrop-only coverage premultiplied, including antialiased edges.
+fn blend_overlap(mode: ScriptBlend, src: [u8; 4], dst: &mut [u8; 4]) {
+    if dst[3] == 0 {
+        *dst = src;
+        return;
+    }
+    let (s, d) = (f32::from(src[3]), f32::from(dst[3]));
+    let delta = [0, 1, 2].map(|i| f32::from(src[i]) / s - f32::from(dst[i]) / d);
+    let y = 0.299 * delta[0] + 0.587 * delta[1] + 0.114 * delta[2];
+    let overlap = s * d / 255.0;
+    let alpha = (s + d - overlap).round();
+    for i in 0..3 {
+        let (a, b) = (f32::from(src[i]), f32::from(dst[i]));
+        let mixed = match mode {
+            ScriptBlend::Subtract => (-delta[i]).max(0.0),
+            ScriptBlend::Luma => b / d + y,
+            ScriptBlend::ColorDifference => a / s - y,
+            _ => unreachable!(),
+        };
+        dst[i] = (a * (1.0 - d / 255.0) + b * (1.0 - s / 255.0) + mixed * overlap)
+            .round()
+            .clamp(0.0, alpha) as u8;
     }
     dst[3] = alpha as u8;
 }

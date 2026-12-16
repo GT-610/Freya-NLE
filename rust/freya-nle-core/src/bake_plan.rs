@@ -2928,6 +2928,11 @@ fn animation_draw_passes(
             ScriptBlend::Subtract => 2,
             ScriptBlend::Multiply => 3,
             ScriptBlend::Screen => 4,
+            ScriptBlend::Overlay => 5,
+            ScriptBlend::Lighten => 6,
+            ScriptBlend::Darken => 7,
+            ScriptBlend::Luma => 8,
+            ScriptBlend::ColorDifference => 9,
             ScriptBlend::AlphaAdd
             | ScriptBlend::AlphaMax
             | ScriptBlend::AlphaSub
