@@ -92,6 +92,11 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    DirectionalBlur {
+        radius: u32,
+        angle: f32,
+        fixed: bool,
+    },
     LumaKey {
         threshold: i32,
         feather: u32,
@@ -136,6 +141,11 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "directional_blur" => Self::DirectionalBlur {
+                radius: 20,
+                angle: 50.0,
+                fixed: false,
+            },
             "luminance_key" => Self::LumaKey {
                 threshold: 2048,
                 feather: 512,
@@ -215,6 +225,12 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::DirectionalBlur { radius, .. }, "length") => {
+                *radius = value.clamp(0.0, 500.0) as u32
+            }
+            (Self::DirectionalBlur { angle, .. }, "angle") => {
+                *angle = ((value.clamp(-3600.0, 3600.0) * 10.0).round() / 10.0) as f32
+            }
             (Self::LumaKey { threshold, .. }, "threshold") => {
                 *threshold = value.clamp(-4096.0, 8192.0) as i32
             }
@@ -261,9 +277,10 @@ impl ScriptFilter {
             (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
                 *aspect = value.clamp(-100.0, 100.0) as i32
             }
-            (Self::Blur { fixed, .. }, "固定大小" | "サイズ固定" | "fixed") => {
-                *fixed = value != 0.0
-            }
+            (
+                Self::Blur { fixed, .. } | Self::DirectionalBlur { fixed, .. },
+                "固定大小" | "サイズ固定" | "fixed",
+            ) => *fixed = value != 0.0,
             (Self::Monochrome { color, .. }, "color") => *color = (value as i64 & 0xffffff) as u32,
             (Self::Monochrome { strength, .. }, "strength") => {
                 *strength = (value.clamp(0.0, 100.0) / 100.0) as f32
@@ -311,6 +328,14 @@ impl ScriptFilter {
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::DirectionalBlur {
+                radius,
+                fixed: false,
+                ..
+            } => {
+                let pad = 2 * radius.min(500);
+                (width.saturating_add(pad), height.saturating_add(pad))
+            }
             Self::Blur {
                 radius,
                 aspect,

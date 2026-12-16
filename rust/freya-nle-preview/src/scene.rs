@@ -719,6 +719,11 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_directional_blur" => Some(VisualEffect::ExEditDirectionalBlur {
+                radius: evaluated_effect_number(effect, "radius", 20.0).clamp(0.0, 500.0) as u32,
+                angle: evaluated_effect_number(effect, "angle", 50.0),
+                fixed: evaluated_effect_bool(effect, "fixed", false),
+            }),
             "aviutl_luma_key" => Some(VisualEffect::ExEditLumaKey {
                 threshold: evaluated_effect_number(effect, "threshold", 2048.0),
                 feather: evaluated_effect_number(effect, "feather", 512.0),

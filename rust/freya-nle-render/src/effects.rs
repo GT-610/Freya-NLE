@@ -38,6 +38,11 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditDirectionalBlur {
+        radius: u32,
+        angle: f32,
+        fixed: bool,
+    },
     ExEditLumaKey {
         threshold: f32,
         feather: f32,
@@ -334,6 +339,7 @@ impl VisualEffect {
                 | Self::Blur { .. }
                 | Self::BorderBlur { .. }
                 | Self::DirectionalBlur { .. }
+                | Self::ExEditDirectionalBlur { .. }
                 | Self::RadialBlur { .. }
                 | Self::MotionBlur { .. }
                 | Self::LensBlur { .. }
@@ -369,6 +375,21 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditDirectionalBlur {
+                radius,
+                angle,
+                fixed,
+            } => {
+                let ([dx, dy], half) = directional_kernel(radius, angle);
+                values[..6].copy_from_slice(&[
+                    47.0,
+                    dx as f32,
+                    dy as f32,
+                    half as f32,
+                    f32::from(fixed),
+                    if fixed { 0.0 } else { radius.min(500) as f32 },
+                ]);
+            }
             Self::ExEditLumaKey {
                 threshold,
                 feather,
@@ -894,6 +915,20 @@ impl VisualEffect {
         }
         Some(hasher.finish())
     }
+}
+
+/// Classic direction blur uses 16.16 displacements. Oversample short lines
+/// and increase the stride for long lines so the kernel has at most 257 taps.
+pub(crate) fn directional_kernel(radius: u32, angle: f32) -> ([i32; 2], i32) {
+    let radius = radius.min(500) as i32;
+    let half = match radius {
+        0..=15 => radius * 4,
+        16..=31 => radius * 2,
+        _ => radius.min(128),
+    };
+    let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+    let step = [-sin, cos].map(|v| (v * 65536.0) as i32 * radius / half.max(1));
+    (step, half)
 }
 
 pub(crate) fn encode_effect_pass(effect: &VisualEffect, pass_index: usize) -> Vec<f32> {

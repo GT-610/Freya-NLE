@@ -1196,6 +1196,49 @@ mod tests {
     }
 
     #[test]
+    fn directional_blur_weights_repeated_taps_and_clips_fixed_edges() {
+        use freya_nle_core::exo::ScriptFilter;
+        let mut source = Pixmap::new(1, 1).unwrap();
+        source.data_mut().copy_from_slice(&[128, 0, 0, 128]);
+        let apply = |angle, fixed, budget| {
+            filters::apply(
+                source.clone(),
+                ScriptFilter::DirectionalBlur {
+                    radius: 1,
+                    angle,
+                    fixed,
+                },
+                1024,
+                &mut { budget },
+            )
+        };
+        assert_eq!(
+            apply(0.0, true, 1024).unwrap().unwrap().data(),
+            source.data()
+        );
+        let vertical = apply(0.0, false, 1024).unwrap().unwrap();
+        let horizontal = apply(90.0, false, 1024).unwrap().unwrap();
+        let alpha = |map: &Pixmap| {
+            map.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| {
+                    assert_eq!(p[0], p[3]);
+                    p[3]
+                })
+                .collect::<Vec<_>>()
+        };
+        // Rounding +0.5 up gives three samples from +1 and two from -1.
+        assert_eq!(alpha(&vertical), [0, 43, 0, 0, 57, 0, 0, 28, 0]);
+        assert_eq!(alpha(&horizontal), [0, 0, 0, 43, 57, 28, 0, 0, 0]);
+        assert!(matches!(
+            apply(0.0, false, 107),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+    }
+
+    #[test]
     fn luma_key_uses_one_sided_ramps_and_inclusive_hard_edges() {
         let text = text_rasterizer();
         let coverage = |mode, threshold, blur| {

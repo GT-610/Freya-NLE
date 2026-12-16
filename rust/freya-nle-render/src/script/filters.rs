@@ -19,7 +19,7 @@ pub(super) fn apply(
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Blur { .. } => 2 * bytes,
-        ScriptFilter::Clip { .. } => bytes,
+        ScriptFilter::Clip { .. } | ScriptFilter::DirectionalBlur { .. } => bytes,
         _ => 0,
     };
     if image.data().len() + extra > available {
@@ -29,6 +29,56 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::DirectionalBlur {
+            radius,
+            angle,
+            fixed,
+        } => {
+            if radius == 0 {
+                return Ok(Some(image));
+            }
+            let (step, half) = crate::effects::directional_kernel(radius, angle);
+            // Merge repeated coordinates on oversampled lines before charging work.
+            let mut taps = Vec::<([i32; 2], u32)>::new();
+            for i in -half..=half {
+                let pos = step.map(|v| (v * i + 32768) >> 16);
+                if let Some((last, n)) = taps.last_mut()
+                    && *last == pos
+                {
+                    *n += 1;
+                } else {
+                    taps.push((pos, 1));
+                }
+            }
+            *work = work
+                .checked_sub(bytes.saturating_mul(taps.len() - 1))
+                .ok_or(ScriptRasterError::BufferBudget)?;
+            let mut dest = new_buffer(w, h, bytes)?;
+            let pad = if fixed { 0 } else { radius.min(500) as i32 };
+            let src = image.data().as_chunks::<4>().0;
+            for (y, row) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0;
+                    for &([dx, dy], weight) in &taps {
+                        let sx = (x as i32 - pad + dx) as u32;
+                        let sy = (y as i32 - pad + dy) as u32;
+                        if sx < image.width() && sy < image.height() {
+                            count += weight;
+                            let sample = src[(sy * image.width() + sx) as usize];
+                            for i in 0..4 {
+                                sum[i] += u32::from(sample[i]) * weight;
+                            }
+                        }
+                    }
+                    if !fixed {
+                        count = (2 * half + 1) as u32;
+                    }
+                    *pixel = sum.map(|v| ((v + count / 2) / count) as u8);
+                }
+            }
+            image = dest;
+        }
         ScriptFilter::LumaKey {
             threshold,
             feather,

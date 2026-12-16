@@ -976,7 +976,7 @@ mod tests {
                 "{animation}"
             );
             let mut errors = Vec::new();
-            let decoded = decode_scene(
+            let mut decoded = decode_scene(
                 plan.scene,
                 &mut HashMap::new(),
                 &mut ImageCache::default(),
@@ -985,12 +985,25 @@ mod tests {
                 &mut errors,
             );
             assert!(errors.is_empty(), "{errors:?}");
+            // The decoded object fills 16x16. Leave a margin so an expanded
+            // kernel cannot pass by clipping at the original texture bounds.
+            decoded.width = 32;
+            decoded.height = 32;
             generation += 1;
             surface.compose(&decoded, generation);
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        let halo = render("", "effect('方向模糊','范围',3,'角度',90)");
+        let outside = (16 * 32 + 7) * 4;
+        assert!(halo[outside] > original[outside]);
+        let fixed = render("", "effect('方向模糊','范围',3,'角度',90,'固定大小',1)");
+        assert_eq!(fixed[outside], original[outside]);
         for body in [
+            "effect('方向模糊','范围',3,'角度',0)",
+            "effect('方向模糊','范围',6,'角度',90)",
+            "effect('方向ブラー','範囲',3,'角度',-28,'サイズ固定',1)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',10); effect('方向模糊','范围',2,'角度',30); effect('方向模糊','范围',3,'角度',120); effect('反转','上下翻转',1)",
             "effect('亮度键')",
             "effect('ルミナンスキー','基準輝度',0,'ぼかし',4096,'type',1)",
             "effect('渐变','color',0,'color2',0xffffff,'宽',12); effect('亮度键','type',2,'模糊',2000)",
@@ -1008,10 +1021,13 @@ mod tests {
             let cpu = render(body, "");
             let gpu = render("", body);
             assert!(cpu != original, "no change: {body}");
+            // The CPU path has already drawn into a 16x16 canvas, so only
+            // compare the common region. The halo is checked separately.
             let (index, error) = cpu
                 .iter()
                 .zip(&gpu)
                 .enumerate()
+                .filter(|(i, _)| (8..24).contains(&(i / 4 % 32)) && (8..24).contains(&(i / 128)))
                 .map(|(i, (a, b))| (i, a.abs_diff(*b)))
                 .max_by_key(|&(_, error)| error)
                 .unwrap();

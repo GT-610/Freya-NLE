@@ -2574,6 +2574,18 @@ fn apply_animation_scripts(
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
     let (id, params) = match filter {
+        ScriptFilter::DirectionalBlur {
+            radius,
+            angle,
+            fixed,
+        } => (
+            "aviutl_directional_blur",
+            BTreeMap::from([
+                ("radius".into(), Value::from(radius)),
+                ("angle".into(), Value::from(angle)),
+                ("fixed".into(), Value::from(fixed)),
+            ]),
+        ),
         ScriptFilter::LumaKey {
             threshold,
             feather,
