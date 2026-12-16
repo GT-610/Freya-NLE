@@ -587,6 +587,11 @@ pub enum ScriptBlend {
     Subtract,
     Multiply,
     Screen,
+    /// Virtual-buffer-only alpha compositors from ExEdit's extended API.
+    AlphaAdd,
+    AlphaMax,
+    AlphaSub,
+    AlphaAdd2,
 }
 
 /// Where `obj.setoption("drawtarget", …)` asked a draw to land.
@@ -1238,8 +1243,8 @@ fn collect_output(
                 Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
                 _ => None,
             };
-            let blend = read_blend(vm, record);
             let target = read_target(vm, record);
+            let blend = read_blend(vm, record, target);
             let font = match field(vm, record, "font") {
                 Value::Table(font) => read_font(vm, font, &mut pool)?,
                 _ => ScriptFont::default(),
@@ -1277,7 +1282,7 @@ fn collect_output(
                 font,
                 resource: Some(resource),
                 quad: None,
-                blend: read_blend(vm, state),
+                blend: read_blend(vm, state, ScriptDrawTarget::Frame),
                 target: ScriptDrawTarget::Frame,
             });
         }
@@ -2824,12 +2829,16 @@ fn read_string(vm: &mut Vm, table: Gc<Table>, name: &str) -> Option<String> {
     }
 }
 
-fn read_blend(vm: &mut Vm, table: Gc<Table>) -> ScriptBlend {
+fn read_blend(vm: &mut Vm, table: Gc<Table>, target: ScriptDrawTarget) -> ScriptBlend {
     match read_string(vm, table, "blend").as_deref() {
         Some("add") => ScriptBlend::Add,
         Some("sub") | Some("subtract") => ScriptBlend::Subtract,
         Some("mul") | Some("multiply") => ScriptBlend::Multiply,
         Some("screen") => ScriptBlend::Screen,
+        Some("alpha_add") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaAdd,
+        Some("alpha_max") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaMax,
+        Some("alpha_sub") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaSub,
+        Some("alpha_add2") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaAdd2,
         _ => ScriptBlend::Normal,
     }
 }

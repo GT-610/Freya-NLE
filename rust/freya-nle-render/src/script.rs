@@ -34,6 +34,7 @@ use tiny_skia::{
 
 use crate::text::TextRasterizer;
 
+mod composite;
 mod filters;
 
 const MAX_RASTER_DIMENSION: f32 = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as f32;
@@ -97,6 +98,7 @@ fn stamp_draw(
     text: &TextRasterizer,
     timestamp_seconds: f64,
     buffers: &BTreeMap<Arc<str>, Pixmap>,
+    budget: &mut BufferBudget,
 ) -> Result<(), ScriptRasterError> {
     if let Some(quad) = draw.quad {
         if quad.points.iter().any(|point| point[2] != 0.0) {
@@ -119,13 +121,51 @@ fn stamp_draw(
             }
         }
     }
+    let mut stamp =
+        |bounds: Rect, paint: &dyn Fn(&mut Pixmap, Point) -> Result<(), ScriptRasterError>| {
+            if composite::needs_scratch(draw.blend) {
+                let mut available = buffer_space(buffers, budget.live_limit);
+                if draw.target == ScriptDrawTarget::Temp {
+                    available = available.saturating_sub(canvas.data().len());
+                }
+                composite::stamp(
+                    canvas,
+                    draw,
+                    center,
+                    bounds,
+                    (available, &mut budget.work_remaining),
+                    paint,
+                )
+            } else {
+                paint(canvas, center)
+            }
+        };
+    let mut texture = |source: &Pixmap| {
+        let bounds = if let Some(quad) = draw.quad {
+            let points = quad
+                .points
+                .map(|p| Point::from_xy(p[0] as f32, p[1] as f32));
+            Rect::from_points(&points)
+        } else {
+            let (w, h) = (source.width() as f32, source.height() as f32);
+            let (x, y) = texture_origin(draw, w, h);
+            Rect::from_xywh(x, y, w, h)
+        }
+        .ok_or(ScriptRasterError::InvalidDimensions)?;
+        stamp(bounds, &|canvas, center| {
+            stamp_pixmap(canvas, draw, center, source, draw.quad)
+        })
+    };
     match &draw.resource {
-        Some(ScriptResource::Figure { .. }) if draw.quad.is_none() => {
-            draw_figure(canvas, draw, center)?
+        Some(ScriptResource::Figure { size, line, .. }) if draw.quad.is_none() => {
+            let r = (size.max(0.0) + line.max(0.0) * 0.5) as f32;
+            if let Some(bounds) = Rect::from_ltrb(-r, -r, r, r) {
+                stamp(bounds, &|canvas, center| draw_figure(canvas, draw, center))?;
+            }
         }
         Some(ScriptResource::Buffer { name }) => {
             if let Some(source) = buffers.get(name) {
-                stamp_pixmap(canvas, draw, center, source, draw.quad)?;
+                texture(source)?;
             }
         }
         Some(resource) => {
@@ -136,7 +176,7 @@ fn stamp_draw(
                 &draw.font,
                 MAX_BUFFER_BYTES,
             )? {
-                stamp_pixmap(canvas, draw, center, &source, draw.quad)?;
+                texture(&source)?;
             }
         }
         None => (),
@@ -486,11 +526,20 @@ fn render_sequence(
                 text,
                 timestamp_seconds,
                 &buffers,
+                &mut budget,
             )?;
             buffers.insert("tmp".into(), buffer);
             continue;
         }
-        stamp_draw(&mut canvas, draw, center, text, timestamp_seconds, &buffers)?;
+        stamp_draw(
+            &mut canvas,
+            draw,
+            center,
+            text,
+            timestamp_seconds,
+            &buffers,
+            &mut budget,
+        )?;
     }
     for op in ops {
         apply_buffer_transfer(&mut buffers, op, &mut budget, text, timestamp_seconds)?;
@@ -549,6 +598,10 @@ fn blend_mode(blend: ScriptBlend) -> BlendMode {
         ScriptBlend::Add => BlendMode::Plus,
         ScriptBlend::Multiply => BlendMode::Multiply,
         ScriptBlend::Screen => BlendMode::Screen,
+        ScriptBlend::AlphaAdd
+        | ScriptBlend::AlphaMax
+        | ScriptBlend::AlphaSub
+        | ScriptBlend::AlphaAdd2 => BlendMode::SourceOver,
     }
 }
 
@@ -820,6 +873,16 @@ fn figure_pixmap(draw: &ScriptDraw, available: usize) -> Result<Pixmap, ScriptRa
     Ok(map)
 }
 
+fn texture_origin(draw: &ScriptDraw, source_width: f32, source_height: f32) -> (f32, f32) {
+    match draw.resource {
+        Some(ScriptResource::Text { align, .. }) if (0..9).contains(&align) => (
+            -(align % 3) as f32 * source_width / 2.0,
+            -(align / 3) as f32 * source_height / 2.0,
+        ),
+        _ => (-source_width / 2.0, -source_height / 2.0),
+    }
+}
+
 /// Places a source pixmap either whole under the draw transform (no quad) or mapped
 /// onto the quad through the affine its corners define.
 fn stamp_pixmap(
@@ -830,13 +893,7 @@ fn stamp_pixmap(
     quad: Option<ScriptQuad>,
 ) -> Result<(), ScriptRasterError> {
     let (source_width, source_height) = (source.width() as f32, source.height() as f32);
-    let (left, top) = match draw.resource {
-        Some(ScriptResource::Text { align, .. }) if (0..9).contains(&align) => (
-            -(align % 3) as f32 * source_width / 2.0,
-            -(align / 3) as f32 * source_height / 2.0,
-        ),
-        _ => (-source_width / 2.0, -source_height / 2.0),
-    };
+    let (left, top) = texture_origin(draw, source_width, source_height);
     let (pattern_transform, coverage) = match quad {
         None => (Transform::from_translate(left, top), None),
         Some(quad) => {
@@ -1536,6 +1593,58 @@ mod tests {
         let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
         assert_eq!(pixel(&frame, 8, 8), [255, 0, 0, 255]);
         assert_eq!(pixel(&frame, 14, 8), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn virtual_alpha_modes_keep_distinct_alpha_and_color_contracts() {
+        let text = text_rasterizer();
+        let modes = [
+            ("alpha_add", [153, 0, 102, 255]),
+            ("alpha_max", [153, 0, 102, 192]),
+            ("alpha_sub", [255, 0, 0, 64]),
+            ("alpha_add2", [109, 0, 146, 255]),
+        ];
+        for (mode, expected) in modes {
+            let plan = script_plan(&format!(
+                "setoption('drawtarget','tempbuffer',4,2); load('tempbuffer'); pixeloption('type','rgb');
+                 putpixel(2,1,255,0,0,192); putpixel(0,0,0,255,0,255); draw();
+                 setoption('blend','{mode}'); putpixel(2,1,0,0,255,128); putpixel(0,0,0,0,0,0); draw();
+                 load('tempbuffer')"
+            ));
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            let frame = rasterize_script_object(&output, (4, 2), &text, 0.0).unwrap();
+            assert_eq!(pixel(&frame, 2, 1), expected, "{mode}");
+            assert_eq!(pixel(&frame, 0, 0), [0, 255, 0, 255]);
+            assert_eq!(output.draws[2].blend, ScriptBlend::Normal);
+            assert_eq!(output.draws[2].target, ScriptDrawTarget::Frame);
+        }
+    }
+
+    #[test]
+    fn alpha_mask_scratch_is_clipped_and_charged_per_draw() {
+        let text = text_rasterizer();
+        let plan = script_plan(
+            "setoption('drawtarget','tempbuffer',64,64);setoption('blend','alpha_add');load('figure','square',0xff0000,2);draw(31,0);draw(-31,0);load('tempbuffer')",
+        );
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let render = |limit| {
+            render_sequence(
+                &output.draws,
+                &output.buffer_ops,
+                limit,
+                (64, 64),
+                &text,
+                0.0,
+            )
+        };
+        let full = 64 * 64 * 4;
+        let image = render(full * 2 + 2 * 4 * 6 * 4).unwrap();
+        assert_eq!(image.canvas.pixel(63, 32).unwrap().red(), 255);
+        assert_eq!(image.canvas.pixel(0, 32).unwrap().red(), 255);
+        assert!(matches!(
+            render(full * 2 + 2 * 4 * 6 * 4 - 1),
+            Err(ScriptRasterError::BufferBudget)
+        ));
     }
 
     #[test]

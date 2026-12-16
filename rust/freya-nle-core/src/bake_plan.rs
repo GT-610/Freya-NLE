@@ -2928,6 +2928,10 @@ fn animation_draw_passes(
             ScriptBlend::Subtract => 2,
             ScriptBlend::Multiply => 3,
             ScriptBlend::Screen => 4,
+            ScriptBlend::AlphaAdd
+            | ScriptBlend::AlphaMax
+            | ScriptBlend::AlphaSub
+            | ScriptBlend::AlphaAdd2 => return None,
         };
         passes.push(EvaluatedEffect {
             effect_index,
