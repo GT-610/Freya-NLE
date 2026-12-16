@@ -707,6 +707,8 @@ pub struct ScriptBufferRequest {
 /// What one evaluation produced.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScriptDrawOutput {
+    /// The last draw was supplied by the host, not an explicit frame draw.
+    pub implicit_draw: bool,
     /// Draws in emission order. ExEdit draws an object that called `obj.draw` at least
     /// once only through those calls, so this list is the whole picture.
     pub draws: Vec<ScriptDraw>,
@@ -731,7 +733,7 @@ pub fn evaluate_script_draw(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, None)
+    evaluate(body, context, budget, None, None)
 }
 
 /// Unlike a custom object, an animation starts with the clip's existing image.
@@ -740,7 +742,7 @@ pub fn evaluate_script_animation(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, Some((0, 0)))
+    evaluate(body, context, budget, Some((0, 0)), None)
 }
 
 pub(crate) fn evaluate(
@@ -748,8 +750,10 @@ pub(crate) fn evaluate(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
     layer_size: Option<(u32, u32)>,
+    image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    if context.pixels.as_ref().is_some_and(|p| !p.valid())
+    if image.as_ref().is_some_and(|p| !p.valid())
+        || context.pixels.as_ref().is_some_and(|p| !p.valid())
         || body.len() > MAX_SCRIPT_BODY_BYTES
         || !context.fps.is_finite()
         || context.fps <= 0.0
@@ -764,7 +768,7 @@ pub(crate) fn evaluate(
     let [local, root] = directories.each_ref().map(Option::as_deref);
     let search = [local, root.filter(|&root| Some(root) != local)];
 
-    let cap = if context.pixels.is_some() {
+    let cap = if context.pixels.is_some() || image.is_some() {
         RASTER_INSTRUCTION_BUDGET
     } else {
         DEFAULT_INSTRUCTION_BUDGET
@@ -790,6 +794,7 @@ pub(crate) fn evaluate(
         search,
         budget.image_decoder,
         layer_size,
+        image,
     );
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
@@ -808,6 +813,7 @@ fn run_frame(
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
     layer_size: Option<(u32, u32)>,
+    image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     let search = search.map(|directory| {
         directory
@@ -847,6 +853,13 @@ fn run_frame(
         }
     }
     let obj = build_obj_table(vm, context, state);
+    // The input object exists from instruction one. Keep the retry slot free
+    // for reads after a filter, load, or buffer transfer.
+    if let Some(image) = image {
+        let data = PixelData::shared(vm, state, image);
+        let resource = pixel_resource(vm, data);
+        set_table_field(vm, state, "resource", resource).map_err(|e| runtime_error(vm, &e))?;
+    }
     if let Some((width, height)) = layer_size {
         set_table_field(vm, obj, "w", Value::Int(width.into()))
             .map_err(|e| runtime_error(vm, &e))?;
@@ -1277,6 +1290,7 @@ fn collect_output(
             _ => None,
         };
         if let Some(resource) = resource {
+            output.implicit_draw = true;
             let font = match field(vm, state, "font") {
                 Value::Table(font) => read_font(vm, font, &mut pool)?,
                 _ => ScriptFont::default(),
@@ -2101,11 +2115,14 @@ impl LuaUserdata for CopyBudget {}
 
 impl PixelData {
     fn new(vm: &mut Vm, state: Gc<Table>, image: ScriptPixels) -> Self {
+        Self::shared(vm, state, Arc::new(image))
+    }
+    fn shared(vm: &mut Vm, state: Gc<Table>, image: Arc<ScriptPixels>) -> Self {
         let Value::Userdata(budget) = field(vm, state, "copy_budget") else {
             unreachable!("host budget")
         };
         Self {
-            image: Arc::new(image),
+            image,
             remaining: budget
                 .downcast::<CopyBudget>()
                 .expect("host budget")
@@ -3325,6 +3342,7 @@ mod tests {
             &context(),
             &ScriptDrawBudget::default(),
             Some((10, 15)),
+            None,
         )
         .unwrap();
         assert_eq!((output.transform.ox, output.transform.oy), (1098.0, 2015.0));
@@ -3341,6 +3359,7 @@ mod tests {
             &context(),
             &ScriptDrawBudget::default(),
             Some((10, 15)),
+            None,
         )
         .unwrap();
         assert_eq!((output.transform.ox, output.transform.oy), (16.0, 21.0));

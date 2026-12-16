@@ -34,8 +34,10 @@ use tiny_skia::{
 
 use crate::text::TextRasterizer;
 
+mod animation;
 mod composite;
 mod filters;
+pub use animation::rasterize_animation;
 
 const MAX_RASTER_DIMENSION: f32 = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as f32;
 /// One scene-sized canvas at 8K is already 256 MiB; refuse beyond that.
@@ -1111,6 +1113,7 @@ mod tests {
 
     fn output(draws: Vec<ScriptDraw>) -> ScriptDrawOutput {
         ScriptDrawOutput {
+            implicit_draw: false,
             draws,
             effects: Vec::new(),
             options: Vec::new(),

@@ -1,6 +1,6 @@
 use freya_nle_core::api::{
-    CameraRenderPlan, MediaPlaybackPlan, ProceduralObjectRenderPlan, ScriptRenderPlan,
-    ShapeRenderPlan, TextRenderPlan,
+    AnimationRasterPlan, CameraRenderPlan, MediaPlaybackPlan, ProceduralObjectRenderPlan,
+    ScriptRenderPlan, ShapeRenderPlan, TextRenderPlan,
 };
 use freya_nle_core::exo::ScriptDrawBudget;
 use freya_nle_media::{VideoDecoder, VideoFrame, decode_image};
@@ -67,6 +67,8 @@ pub struct PreviewScene {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewSource {
     pub clip_id: i32,
+    /// CPU animation prefix and number of baked GPU passes it replaces on success.
+    pub animation: Option<(Box<AnimationRasterPlan>, usize)>,
     pub content: PreviewContent,
     pub timeline_layer: i32,
     pub transform: LayerTransform,
@@ -80,6 +82,13 @@ impl PreviewSource {
     pub fn render_cache_key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.clip_id.hash(&mut hasher);
+        if let Some((plan, passes)) = &self.animation {
+            passes.hash(&mut hasher);
+            for step in &plan.scripts {
+                step.replay.hash(&mut hasher);
+                hash_script_plan(&step.script, &mut hasher);
+            }
+        }
         match &self.content {
             PreviewContent::Media { path, kind, .. } => {
                 path.hash(&mut hasher);
@@ -757,13 +766,14 @@ fn decode_scene(
         let label = source.label();
         let PreviewSource {
             clip_id,
+            animation,
             content,
             timeline_layer,
-            transform,
+            mut transform,
             blend_mode,
             crop,
             mask,
-            effects,
+            mut effects,
         } = source;
         let decoded = match content {
             PreviewContent::Scene { scene } => DecodedContent::Scene(Box::new(decode_scene(
@@ -775,12 +785,43 @@ fn decode_scene(
                 errors,
             ))),
             content => match decode_source(&content, videos, images, native_canvases, text) {
-                Ok(frame) => {
-                    if matches!(content, PreviewContent::Script { .. }) {
+                Ok(mut frame) => {
+                    if let Some((plan, passes)) = &animation {
+                        let size = match &content {
+                            PreviewContent::Shape { plan, .. } => {
+                                Some((plan.width.round() as u32, plan.height.round() as u32))
+                            }
+                            _ => None,
+                        };
+                        match freya_nle_render::rasterize_animation(plan, &frame, size, text) {
+                            Ok((next, delta)) if *passes <= effects.len() => {
+                                frame = Arc::new(next);
+                                effects.drain(..*passes);
+                                transform.x += delta.x;
+                                transform.y += delta.y;
+                                transform.z += delta.z;
+                                transform.rotation_x_degrees += delta.rotation_x;
+                                transform.rotation_y_degrees += delta.rotation_y;
+                                transform.rotation_z_degrees += delta.rotation_z;
+                                transform.scale_percent = (transform.scale_percent
+                                    * (delta.scale_percent / 100.0))
+                                    .clamp(0.0, 1.0e6);
+                                transform.opacity *= delta.opacity;
+                            }
+                            Ok(_) => errors
+                                .push(format!("clip #{clip_id}: invalid animation pass count")),
+                            Err(error) => {
+                                errors.push(format!("clip #{clip_id} ({label}) animation: {error}"))
+                            }
+                        }
+                    }
+                    if animation.is_some() || matches!(content, PreviewContent::Script { .. }) {
                         // A module or image can change without changing the plan or
                         // presentation time. Stamp fresh decodes, not every repaint.
                         let mut stamp = DefaultHasher::new();
                         cache_key.hash(&mut stamp);
+                        frame.width.hash(&mut stamp);
+                        frame.height.hash(&mut stamp);
                         frame.rgba.hash(&mut stamp);
                         cache_key = stamp.finish();
                     }
@@ -948,6 +989,120 @@ mod tests {
         }
     }
 
+    fn animation_scene(bodies: &[&str]) -> PreviewScene {
+        use freya_nle_core::api::TimelineState;
+        use serde_json::json;
+        let mut effects = vec![
+            json!({"id":"rect","params":{"sizeW":8,"sizeH":6,"color":"#ff0000"}}),
+            json!({"id":"transform","params":{"x":10,"opacity":0.8}}),
+        ];
+        effects.extend(
+            bodies.iter().map(
+                |body| json!({"id":"aviutl_anm_script","params":{"scriptBody":body,"track0":5}}),
+            ),
+        );
+        let doc = TimelineState::from_json(&serde_json::to_vec(&json!({
+            "version":3, "settings":{"width":32,"height":24,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":30,"width":32,"height":24}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,"effects":effects}]
+        })).unwrap()).unwrap().snapshot();
+        let plan = crate::PreviewPlanner::new(&doc, None)
+            .build(&doc, 1, 3)
+            .unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        plan.scene
+    }
+
+    fn decode_animation(scene: PreviewScene, errors: &mut Vec<String>) -> DecodedLayer {
+        decode_scene(
+            scene,
+            &mut HashMap::new(),
+            &mut ImageCache::default(),
+            &mut HashMap::new(),
+            &TextRasterizer::new(),
+            errors,
+        )
+        .layers
+        .remove(0)
+    }
+
+    #[test]
+    fn animation_pixels_observe_the_filter_stack_and_logical_shape_size() {
+        let scene = animation_scene(&[
+            "obj.ox=2; effect('Monochrome','color',0x00ff00,'preserveLuma',false)",
+            "local w,h=getpixel(); assert(w==8 and h==6 and obj.w==8 and obj.h==6); assert(getpixel(4,3)==0x00ff00); obj.ox=getvalue('x')+obj.track0; obj.alpha=0.5; putpixel(0,0,0x123456,1)",
+            "assert(getpixel(0,0)==0x123456); copypixel(7,5,0,0); obj.oy=obj.frame",
+            "effect('Blur','size',2)",
+        ]);
+        let (animation, passes) = scene.layers[0].animation.as_ref().unwrap();
+        assert_eq!((animation.scripts.len(), *passes), (3, 1));
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            (
+                layer.transform.x,
+                layer.transform.y,
+                layer.transform.opacity
+            ),
+            (27.0, 3.0, 0.4)
+        );
+        assert!(matches!(
+            layer.effects.as_slice(),
+            [VisualEffect::ExEditBlur { .. }]
+        ));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 6));
+        assert_eq!(&frame.rgba[..4], &[0x12, 0x34, 0x56, 255]);
+        assert_eq!(&frame.rgba[47 * 4..], &frame.rgba[..4]);
+        assert_eq!(&frame.rgba[4..8], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn animation_pixels_retry_after_a_filter_and_preserve_draw_snapshots() {
+        let scene = animation_scene(&[
+            "effect('Monochrome','color',0x0000ff,'preserveLuma',false); assert(getpixel(4,3)==0x0000ff); draw(-5,0); putpixel(4,3,0x00ff00,1); draw(5,0)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (32, 24));
+        for (x, expected) in [
+            (11, [0, 0, 255, 255]),
+            (16, [0, 0, 0, 0]),
+            (21, [0, 255, 0, 255]),
+        ] {
+            let i = (12 * 32 + x) * 4;
+            assert_eq!(&frame.rgba[i..i + 4], &expected);
+        }
+    }
+
+    #[test]
+    fn animation_pixels_roll_back_failed_writes_and_retain_baked_filters() {
+        let mut errors = Vec::new();
+        let scene = animation_scene(&[
+            "obj.ox=2; effect('Blur','size',1)",
+            "putpixel(0,0,0,1); obj.ox=99; error('stop here')",
+        ]);
+        let layer = decode_animation(scene, &mut errors);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("stop here"), "{errors:?}");
+        assert_eq!(layer.transform.x, 12.0);
+        assert_eq!(layer.effects.len(), 1);
+        let original = decode_animation(animation_scene(&[]), &mut errors);
+        let (DecodedContent::Frame(actual), DecodedContent::Frame(expected)) =
+            (layer.content, original.content)
+        else {
+            unreachable!()
+        };
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn script_image_and_animation_filters_match_on_gpu() {
@@ -976,7 +1131,7 @@ mod tests {
             let plan = planner.build(&document, 1, 0).unwrap();
             assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
             assert_eq!(
-                plan.scene.layers[0].effects.is_empty(),
+                plan.scene.layers[0].effects.is_empty() && plan.scene.layers[0].animation.is_none(),
                 animation.is_empty(),
                 "{animation}"
             );
@@ -999,6 +1154,13 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        let painted = render(
+            "",
+            "assert(getpixel(8,8)==0x4180ba); putpixel(8,8,0xff0000,1)",
+        );
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&painted[center..center + 4], &[255, 0, 0, 255]);
+        assert_eq!(render("", ""), original);
         // The same calls on the CPU sprite and on the layer must see the
         // filtered object, not the result of blending previous draws.
         for mode in 0..=9 {
@@ -1028,6 +1190,25 @@ mod tests {
         // high enough threshold to leave the synthetic circle visible.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let tiles = std::path::Path::new(&root).join("script/[Auls]/@Auls动画效果.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(tiles).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let flip = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "分割反转")
+                .unwrap();
+            let body = format!(
+                "obj.track0=2; obj.track1=2; local h_rev,v_rev=1,0;\n{}",
+                flip.source(&source).unwrap()
+            );
+            let flipped = render("putpixel(2,5,0xff0000,1)", &body);
+            let red = |x: usize| flipped[((8 + 5) * 32 + 8 + x) * 4];
+            assert_eq!(red(5), 255);
+            assert!(red(2) < 100);
             for name in [
                 "MBL flare风",
                 "MBL flare风 ver2",
@@ -1132,6 +1313,7 @@ mod tests {
             opaque_background: false,
             layers: vec![PreviewSource {
                 clip_id: 3,
+                animation: None,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
                         options: Default::default(),
@@ -1260,6 +1442,7 @@ mod tests {
         // The label names the script, which is what a decode error will quote.
         let label = {
             let source = PreviewSource {
+                animation: None,
                 clip_id: 3,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
@@ -1307,6 +1490,7 @@ mod tests {
             opaque_background: false,
             layers: vec![PreviewSource {
                 clip_id: 4,
+                animation: None,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
                         options: Default::default(),
@@ -1505,6 +1689,7 @@ mod tests {
 
     fn shape_source(red: u8) -> PreviewSource {
         PreviewSource {
+            animation: None,
             clip_id: 4,
             content: PreviewContent::Shape {
                 plan: ShapeRenderPlan {
@@ -1661,6 +1846,7 @@ mod tests {
 
     fn text_source(content: &str) -> PreviewSource {
         PreviewSource {
+            animation: None,
             clip_id: 5,
             content: PreviewContent::Text {
                 plan: TextRenderPlan {
@@ -1737,6 +1923,7 @@ mod tests {
             opaque_background: false,
             layers: vec![PreviewSource {
                 clip_id: 9,
+                animation: None,
                 content: PreviewContent::Scene {
                     scene: Box::new(PreviewScene {
                         instance_key: 22,

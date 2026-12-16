@@ -532,8 +532,54 @@ impl PreviewPlanner {
             } else {
                 None
             };
+            let animation = layer.animation.and_then(|plan| {
+                let last = plan.scripts.last()?.effect_index();
+                let mut passes = 0;
+                for effect in layer.effects.iter().take_while(|e| e.effect_index <= last) {
+                    let count = layer_visual_effects(
+                        std::slice::from_ref(effect),
+                        layer.relative_frame,
+                        layer.duration_frames,
+                        fps,
+                        &self.native_definitions,
+                        &mut Vec::new(),
+                    )
+                    .len();
+                    if count != 0
+                        && !plan
+                            .scripts
+                            .iter()
+                            .any(|s| s.effect_index() == effect.effect_index)
+                    {
+                        self.warn_once(
+                            warnings,
+                            format!(
+                                "clip #{} animation needs pixels after GPU effect {}",
+                                layer.clip_id, effect.id
+                            ),
+                        );
+                        return None;
+                    }
+                    passes += count;
+                }
+                if matches!(
+                    content,
+                    PreviewContent::Scene { .. } | PreviewContent::NativeCanvas { .. }
+                ) {
+                    self.warn_once(
+                        warnings,
+                        format!(
+                            "clip #{} animation needs a GPU-rendered object",
+                            layer.clip_id
+                        ),
+                    );
+                    return None;
+                }
+                Some((plan, passes))
+            });
             sources.push(PreviewSource {
                 clip_id: layer.clip_id,
+                animation,
                 content,
                 timeline_layer: layer.timeline_layer,
                 transform: LayerTransform {
