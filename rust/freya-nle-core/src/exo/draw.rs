@@ -59,7 +59,8 @@ const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OPTIONS: i64 = 64;
 /// Cumulative host-side pixel copies per evaluation. Lua's heap budget does
 /// not account for native byte vectors, including copy-on-write snapshots.
-const MAX_PIXEL_BYTES: usize = 8192 * 8192 * 4;
+const MAX_PIXEL_BYTES: usize = MAX_SCRIPT_DIMENSION as usize * MAX_SCRIPT_DIMENSION as usize * 4;
+pub const MAX_SCRIPT_DIMENSION: i64 = 8192;
 /// Buffer transfers one evaluation may sequence. Matches the draw cap: a transfer
 /// rides between draws, so exceeding it is a runaway, not a big scene.
 const MAX_BUFFER_OPS: i64 = MAX_DRAWS;
@@ -288,8 +289,8 @@ pub struct ScriptPixels {
 
 impl ScriptPixels {
     fn valid(&self) -> bool {
-        (1..=8192).contains(&self.width)
-            && (1..=8192).contains(&self.height)
+        (1..=MAX_SCRIPT_DIMENSION).contains(&self.width)
+            && (1..=MAX_SCRIPT_DIMENSION).contains(&self.height)
             && self.rgba.len() == (self.width * self.height * 4) as usize
     }
 }
@@ -340,6 +341,8 @@ impl ScriptCamera {
 /// Inputs for one frame of one custom object.
 #[derive(Debug)]
 pub struct ScriptDrawContext<'a> {
+    /// True for output frames, false in interactive preview.
+    pub saving: bool,
     /// The scene camera covering this layer, if one is active.
     pub camera: Option<ScriptCamera>,
     /// The script entry's own identifier (`設定@uf_easing`), as `script_name` reads.
@@ -795,6 +798,7 @@ fn run_frame(
         "copybuffer",
         "drawpoly",
         "setfont",
+        "getinfo",
         "getoption",
         "getvalue",
         "setanchor",
@@ -901,12 +905,11 @@ fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
         .build()
 }
 
-const STUBS: [&str; 10] = [
+const STUBS: [&str; 9] = [
     "putpixel",
     "copypixel",
     "mes",
     "getaudio",
-    "getinfo",
     "getfont",
     "multiobject",
     "setregion",
@@ -926,6 +929,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
+    let getinfo = vm.native_with(getinfo, Box::new([state_arg, Value::Bool(context.saving)]));
     let rand = vm.native_with(
         rand,
         Box::new([
@@ -1054,6 +1058,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("drawpoly", drawpoly)
         .with("copybuffer", copybuffer)
         .with("setanchor", setanchor)
+        .with("getinfo", getinfo)
         .with("getvalue", getvalue)
         .with("getoption", getoption)
         .with("rand", rand);
@@ -1910,6 +1915,30 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     }
 }
 
+fn getinfo(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let name = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.getinfo expects an information name"))?;
+    let value = match name.as_str() {
+        "saving" | "保存中" => vm.nat_upval(function, 1),
+        "image_max" => {
+            let limit = Value::Int(MAX_SCRIPT_DIMENSION);
+            return Ok(vm.nat_return(function, &[limit, limit]));
+        }
+        "script_path" => {
+            let mut path = read_string(vm, state, "module_dir")
+                .or_else(|| read_string(vm, state, "module_root"))
+                .unwrap_or_default();
+            if !path.is_empty() && !path.ends_with(['/', '\\']) {
+                path.push(std::path::MAIN_SEPARATOR);
+            }
+            Value::Str(vm.intern_str(&path))
+        }
+        _ => return Err(unsupported_error(vm, &format!("obj.getinfo({name:?})"))),
+    };
+    Ok(vm.nat_return(function, &[value]))
+}
+
 /// Timed queries require an actual curve or a known constant transform. A
 /// trackbar's current sample alone cannot answer a history query.
 fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
@@ -2300,7 +2329,12 @@ fn exedit_random(base: i32, frame: i32) -> i32 {
 /// native absolute paths must exist, and relative paths accept either separator.
 fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<String> {
     if Path::new(path).is_absolute() {
-        return Path::new(path).is_file().then(|| path.to_owned());
+        if Path::new(path).is_file() {
+            return Some(path.to_owned());
+        }
+        // A classic script often appends a Windows suffix to script_path.
+        let normalized = path.replace('\\', "/");
+        return Path::new(&normalized).is_file().then_some(normalized);
     }
     if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
         return None;
@@ -2635,6 +2669,7 @@ mod tests {
 
     fn context() -> ScriptDrawContext<'static> {
         ScriptDrawContext {
+            saving: false,
             module_dir: None,
             module_root: None,
             module_encoding: None,
@@ -3399,7 +3434,10 @@ mod tests {
             ..context()
         };
         let output = evaluate_script_draw(
-            "assert(obj.load(\"image\", \"texture\\\\dot.png\") == true)\nobj.draw()",
+            r#"assert(obj.load("image", "texture\\dot.png") == true)
+               assert(obj.load("image",getinfo("script_path").."texture\\dot.png"))
+               local w,h=obj.getinfo("image_max"); assert(w==8192 and h==8192)
+               assert(getinfo("saving")==false); obj.draw()"#,
             &context,
             &ScriptDrawBudget::default(),
         )

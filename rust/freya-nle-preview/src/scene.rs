@@ -27,6 +27,7 @@ struct SceneAudioClock {
 }
 
 pub struct PreviewPlanner {
+    saving: bool,
     plans: BTreeMap<i32, SceneRenderPlan>,
     project_directory: Option<PathBuf>,
     native_definitions: BTreeMap<String, NativeRenderDefinition>,
@@ -58,6 +59,7 @@ impl PreviewPlanner {
     /// project the backup was taken from.
     pub fn with_media_directory(_document: &ProjectDocument, directory: Option<PathBuf>) -> Self {
         Self {
+            saving: false,
             plans: BTreeMap::new(),
             project_directory: directory,
             native_definitions: BTreeMap::new(),
@@ -65,6 +67,14 @@ impl PreviewPlanner {
             warned_effects: BTreeSet::new(),
             warned_objects: BTreeSet::new(),
             warned_scene_problems: BTreeSet::new(),
+        }
+    }
+
+    /// Export planners use the output path even for nested scenes and retries.
+    pub fn set_exporting(&mut self, saving: bool) {
+        self.saving = saving;
+        for plan in self.plans.values_mut() {
+            plan.set_exporting(saving);
         }
     }
 
@@ -115,7 +125,8 @@ impl PreviewPlanner {
         match self.plans.entry(scene_id) {
             std::collections::btree_map::Entry::Occupied(entry) => Some(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let plan = SceneRenderPlan::from_document(document, scene_id).ok()?;
+                let mut plan = SceneRenderPlan::from_document(document, scene_id).ok()?;
+                plan.set_exporting(self.saving);
                 Some(entry.insert(plan))
             }
         }
@@ -1950,6 +1961,34 @@ mod tests {
             .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn getinfo_saving_tracks_the_planner_mode_for_both_script_kinds() {
+        let document = document(json!({
+            "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"layer":0,
+                "effects":[{"id":"aviutl_script","params":{"scriptBody":"obj.oy=getinfo('saving') and 15 or 3"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=obj.getinfo('saving') and 10 or 2"}}]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for (saving, rebuild) in [(false, false), (true, false), (true, true), (false, false)] {
+            planner.set_exporting(saving);
+            if rebuild {
+                planner.rebuild(&document, None);
+            }
+            let frame = planner.build(&document, 1, 0).unwrap();
+            let layer = &frame.scene.layers[0];
+            assert_eq!(layer.transform.x, if saving { 10.0 } else { 2.0 });
+            let PreviewContent::Script { plan } = &layer.content else {
+                panic!()
+            };
+            assert_eq!(
+                plan.evaluate(&Default::default()).unwrap().transform.oy,
+                if saving { 15.0 } else { 3.0 }
+            );
+        }
     }
 
     #[test]

@@ -411,6 +411,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
             let mut context = freya_nle_core::exo::ScriptDrawContext {
+                saving: false,
                 base: Some(&base),
                 camera: None,
                 pixels: None,
@@ -557,8 +558,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 421
-                && animation_draw_free >= 219
+            evaluated >= 422
+                && animation_draw_free >= 220
                 && animation_mutations >= 48
                 && filtered_animations >= 28,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"

@@ -52,6 +52,11 @@ impl SceneRenderPlan {
         })
     }
 
+    /// The same mode applies to animation evaluation and deferred object scripts.
+    pub fn set_exporting(&mut self, saving: bool) {
+        self.plan.saving = saving;
+    }
+
     /// Evaluates active render and audio layers at an absolute scene frame.
     pub fn evaluate(&mut self, current_frame: i32) -> SceneFramePlan {
         self.plan.compute_frame(EvaluationKey { current_frame })
@@ -292,6 +297,7 @@ pub struct RenderLayerPlan {
 /// draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptRenderPlan {
+    pub saving: bool,
     /// Display name of the script entry, for error reports.
     pub script_name: String,
     /// The Lua body, decoded.
@@ -348,6 +354,7 @@ impl ScriptRenderPlan {
     /// The evaluation context for this frame; `evaluate` and the pixel retry share it.
     fn context(&self) -> crate::exo::ScriptDrawContext<'_> {
         crate::exo::ScriptDrawContext {
+            saving: self.saving,
             base: self.base.as_ref(),
             camera: self.camera,
             script_name: self.script_name.clone(),
@@ -1367,6 +1374,7 @@ struct EvaluationKey {
 }
 
 struct BakePlan {
+    saving: bool,
     fps: f64,
     scene_width: i32,
     scene_height: i32,
@@ -1483,6 +1491,7 @@ impl BakePlan {
             }
         }
         Self {
+            saving: false,
             fps,
             scene_width,
             scene_height,
@@ -1799,6 +1808,7 @@ impl BakePlan {
                     script_render_plan(
                         effect,
                         &ScriptPlanInputs {
+                            saving: self.saving,
                             layer: clip.layer,
                             clip_id: clip.clip_id,
                             frame: relative_frame,
@@ -1818,6 +1828,7 @@ impl BakePlan {
                         &mut evaluated_effects,
                         &mut transform,
                         AnimationScriptInputs {
+                            saving: self.saving,
                             clip_id: clip.clip_id,
                             // Logical dimensions exclude our transparent raster padding.
                             object_size: shape
@@ -2459,6 +2470,7 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 /// Facts an animation script evaluation needs.
 #[derive(Debug, Clone)]
 struct AnimationScriptInputs {
+    saving: bool,
     clip_id: i32,
     object_size: (u32, u32),
     layer: i32,
@@ -2525,6 +2537,7 @@ fn apply_animation_scripts(
         let dialog = value("scriptDialog").and_then(Value::as_str);
         let (tracks, checks) = script_values_at_frame(effect);
         let context = crate::exo::ScriptDrawContext {
+            saving: inputs.saving,
             base: Some(&base),
             camera: inputs.camera,
             script_name: value("exoScript")
@@ -2812,6 +2825,7 @@ impl EvaluatedTransform {
 /// signature small.
 #[derive(Debug, Clone)]
 struct ScriptPlanInputs {
+    saving: bool,
     layer: i32,
     clip_id: i32,
     frame: i32,
@@ -2852,6 +2866,7 @@ fn script_render_plan(effect: &EvaluatedEffect, inputs: &ScriptPlanInputs) -> Sc
     })
     .collect();
     ScriptRenderPlan {
+        saving: inputs.saving,
         script_name,
         body,
         tracks,
