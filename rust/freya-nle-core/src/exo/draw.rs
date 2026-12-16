@@ -2073,16 +2073,17 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     let Value::Table(current) = field(vm, state, "resource") else {
         // No sprite was loaded. Only an animation can target the underlying
-        // layer, and its visual pass cannot crop or blur one axis separately.
+        // layer, and its visual pass cannot crop the layer yet.
         if !matches!(field(vm, state, "animation"), Value::Bool(true))
             || matches!(filter, ScriptFilter::Clip { .. })
-            || matches!(filter, ScriptFilter::Blur { aspect, .. } if aspect != 0)
         {
             return Err(unsupported(vm));
         }
         if matches!(
             filter,
-            ScriptFilter::DirectionalBlur { fixed: false, .. } | ScriptFilter::RgbSplit(_)
+            ScriptFilter::DirectionalBlur { fixed: false, .. }
+                | ScriptFilter::RgbSplit(_)
+                | ScriptFilter::Blur { fixed: false, .. }
         ) {
             let obj = obj_table(vm, state)?;
             let w = read_number(vm, obj, "w").unwrap_or_default() as u32;
@@ -2858,6 +2859,22 @@ mod tests {
         assert_eq!(output.options.len(), 2);
         assert_eq!(output.options[0].0.as_ref(), "billboard");
         assert_eq!(output.options[0].1, ScriptEffectValue::Bool(true));
+    }
+
+    #[test]
+    fn blur_uses_tenths_of_percent_and_updates_both_script_sizes() {
+        let body = "effect('模糊','范围',1500,'长宽比',-45.6,'发光强度',100); effect('Blur','fixed',true); obj.ox=obj.w; obj.oy=obj.h";
+        let output = super::evaluate(
+            body,
+            &context(),
+            &ScriptDrawBudget::default(),
+            Some((10, 15)),
+        )
+        .unwrap();
+        assert_eq!((output.transform.ox, output.transform.oy), (1098.0, 2015.0));
+        let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
+        let t = &output.draws[0].transform;
+        assert_eq!((t.ox, t.oy), (1108.0, 2020.0));
     }
 
     #[test]

@@ -719,6 +719,12 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_blur" => Some(VisualEffect::ExEditBlur {
+                radii: ["radiusX", "radiusY"]
+                    .map(|key| evaluated_effect_number(effect, key, 5.0).clamp(0.0, 1000.0) as u32),
+                glow: evaluated_effect_number(effect, "glow", 0.0).clamp(0.0, 60.0) as u32,
+                fixed: evaluated_effect_bool(effect, "fixed", false),
+            }),
             "aviutl_rgb_split" => Some(VisualEffect::ExEditRgbSplit {
                 displacement: ["dx", "dy"]
                     .map(|k| evaluated_effect_number(effect, k, 0.0).clamp(-2000.0, 2000.0) as i32),
@@ -2020,9 +2026,10 @@ mod tests {
                         strength: 0.25,
                         preserve_luma: false
                     },
-                    VisualEffect::Blur {
-                        size: (frame + 1) as f32,
-                        quality: 1.0
+                    VisualEffect::ExEditBlur {
+                        radii: [(frame + 1) as u32; 2],
+                        glow: 0,
+                        fixed: false
                     },
                     VisualEffect::Blur {
                         size: 8.0,
@@ -2041,7 +2048,7 @@ mod tests {
             "obj.effect('unknown')",
             "obj.draw()",
             "obj.ox=0/0",
-            "obj.effect('模糊','aspect',23)",
+            "obj.effect('模糊','aspect',0/0)",
             "for i=1,128 do effect() end",
         ] {
             let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
@@ -2060,9 +2067,10 @@ mod tests {
             assert_eq!(layer.transform.x, 6.0, "{tail}");
             assert_eq!(
                 layer.effects,
-                [VisualEffect::Blur {
-                    size: 4.0,
-                    quality: 1.0
+                [VisualEffect::ExEditBlur {
+                    radii: [4; 2],
+                    glow: 0,
+                    fixed: false
                 }],
                 "{tail}"
             );

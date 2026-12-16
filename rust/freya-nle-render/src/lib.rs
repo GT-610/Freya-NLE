@@ -1429,6 +1429,46 @@ fn split_sample(pos: vec2<i32>) -> vec4<f32> {
 @fragment
 fn effect_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let first = effect_chain.values[0];
+    if first.x == 49.0 {
+        let second = effect_chain.values[1];
+        let origin = vec2<i32>(input.position.xy) - vec2<i32>(second.yz);
+        let radius = i32(first.y);
+        if radius == 0 { return textureLoad(layer_texture, origin, 0); }
+        let axis = select(vec2<i32>(1,0), vec2<i32>(0,1), first.z > 0.5);
+        let size = vec2<i32>(textureDimensions(layer_texture));
+        var total = vec4<f32>(0.0);
+        var count = 0.0;
+        for (var i = -radius; i <= radius; i++) {
+            let pos = origin + i*axis;
+            if all(pos >= vec2<i32>(0)) && all(pos < size) {
+                let p = textureLoad(layer_texture,pos,0);
+                var rgb = p.rgb;
+                if first.w > 0.0 {
+                    // Keep logarithmic luma and signed chroma in the unorm
+                    // intermediates; converting back to RGB here clips highlights.
+                    if second.w == 0.0 {
+                        let y = dot(rgb,vec3<f32>(0.299,0.587,0.114));
+                        let c = round((rgb.br-y)*vec2<f32>(256.0/1.772,256.0/1.402));
+                        rgb = vec3<f32>(y,min(c+128.0,vec2<f32>(255.0))/255.0);
+                    }
+                    rgb.x = exp(first.w * rgb.x);
+                }
+                total += vec4<f32>(rgb*p.a,p.a);
+                count += 1.0;
+            }
+        }
+        if total.a == 0.0 { return vec4<f32>(0.0); }
+        var rgb = total.rgb/total.a;
+        if first.w > 0.0 {
+            rgb.x = log(rgb.x)/first.w;
+            if effect_chain.values[2].x > 0.5 {
+                let c = (rgb.yz*255.0-128.0)/256.0;
+                rgb = rgb.x + vec3<f32>(1.402*c.y,-0.344136*c.x-0.714136*c.y,1.772*c.x);
+            }
+        }
+        let divisor = select(2.0*first.y+1.0,count,second.x>0.5);
+        return vec4<f32>(rgb,total.a/divisor);
+    }
     if first.x == 48.0 {
         let origin = vec2<i32>(input.position.xy) - vec2<i32>(effect_chain.values[1].yz);
         let offsets = effect_chain.values[2];
@@ -2759,6 +2799,11 @@ fn effect_pass_values(effect: &VisualEffect, index: usize, cropped: bool) -> Vec
 
 fn effect_padding(effect: &VisualEffect) -> [u32; 2] {
     match effect {
+        VisualEffect::ExEditBlur {
+            radii,
+            fixed: false,
+            ..
+        } => radii.map(|v| v.min(1000)),
         VisualEffect::ExEditRgbSplit { displacement, .. } => {
             displacement.map(|v| v.unsigned_abs().min(2000))
         }

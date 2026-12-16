@@ -18,7 +18,11 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
-        ScriptFilter::Blur { .. } => 2 * bytes,
+        ScriptFilter::Blur { radius: 0, .. } => 0,
+        // Output pixmap, one float pixel per destination and a reusable scanline.
+        ScriptFilter::Blur { .. } => {
+            bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
+        }
         ScriptFilter::Clip { .. }
         | ScriptFilter::DirectionalBlur { .. }
         | ScriptFilter::RgbSplit(_) => bytes,
@@ -279,10 +283,12 @@ pub(super) fn apply(
                 }
             }
         }
+        ScriptFilter::Blur { radius: 0, .. } => (),
         ScriptFilter::Blur {
             radius,
             aspect,
             fixed,
+            glow,
         } => {
             let (rx, ry) = ScriptFilter::blur_radii(radius, aspect);
             let mut dest = new_buffer(w, h, bytes)?;
@@ -294,9 +300,7 @@ pub(super) fn apply(
                 offset,
                 (image.width(), image.height()),
             );
-            let mut scratch = new_buffer(w, h, bytes)?;
-            box_pass(&dest, &mut scratch, rx as usize, false);
-            box_pass(&scratch, &mut dest, ry as usize, true);
+            blur(&mut dest, [rx, ry], fixed, glow);
             image = dest;
         }
     }
@@ -412,27 +416,132 @@ fn copy_rows(
     }
 }
 
-/// Sliding sums with transparent padding: time is linear even for large radii.
-fn box_pass(src: &Pixmap, dst: &mut Pixmap, radius: usize, vertical: bool) {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let (lines, len, stride, line_step) = if vertical { (w, h, w, 1) } else { (h, w, 1, w) };
-    let divisor = (radius * 2 + 1) as u32;
-    for line in 0..lines {
-        let index = |i: usize| (line * line_step + i * stride) * 4;
-        let mut sum = [0u32; 4];
-        for i in 0..len + radius {
-            for (c, total) in sum.iter_mut().enumerate() {
-                if i < len {
-                    *total += u32::from(src.data()[index(i) + c]);
+/// Alpha-weighted colour in float scratch space keeps faint halos alive across
+/// all four passes. Only luma is averaged in the exponential domain.
+fn blur(image: &mut Pixmap, radii: [u32; 2], fixed: bool, glow: u32) {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let k = crate::effects::blur_exponent(glow);
+    let mut pixels = image
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            let [r, g, b, a] = p.map(f32::from);
+            if k == 0.0 || a == 0.0 {
+                return [r, g, b, a];
+            }
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            let chroma = |d: f32| (d / a * 256.0).round().clamp(-128.0, 127.0) * a / 256.0;
+            [
+                (k * y / a).exp() * a,
+                chroma((b - y) / 1.772),
+                chroma((r - y) / 1.402),
+                a,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut line = vec![[0.0; 4]; w.max(h)];
+    for (radius, vertical) in crate::effects::blur_passes(radii) {
+        let r = radius as usize;
+        let (lines, len, stride, step) = if vertical { (w, h, w, 1) } else { (h, w, 1, w) };
+        for j in 0..lines {
+            let at = |i: usize| j * step + i * stride;
+            for (i, p) in line[..len].iter_mut().enumerate() {
+                *p = pixels[at(i)];
+            }
+            let mut sum = [0.0_f64; 4];
+            let mut end = 0;
+            for i in 0..len {
+                let start = i.saturating_sub(r);
+                while end < (i + r + 1).min(len) {
+                    for (s, v) in sum.iter_mut().zip(line[end]) {
+                        *s += f64::from(v);
+                    }
+                    end += 1;
                 }
-                if i > radius * 2 {
-                    *total -= u32::from(src.data()[index(i - radius * 2 - 1) + c]);
+                if start > 0 {
+                    for (s, v) in sum.iter_mut().zip(line[start - 1]) {
+                        *s -= f64::from(v);
+                    }
                 }
-                if i >= radius {
-                    dst.data_mut()[index(i - radius) + c] =
-                        ((*total + divisor / 2) / divisor) as u8;
-                }
+                let count = if fixed { end - start } else { 2 * r + 1 };
+                pixels[at(i)] = sum.map(|v| (v / count as f64) as f32);
             }
         }
+    }
+    for (p, [x, cb, cr, a]) in image
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pixels)
+    {
+        let rgb = if k > 0.0 && a > 0.0 {
+            let y = (x / a).ln() * a / k;
+            [
+                y + 1.402 * cr,
+                y - 0.344136 * cb - 0.714136 * cr,
+                y + 1.772 * cb,
+            ]
+        } else {
+            [x, cb, cr]
+        };
+        p[3] = a.round() as u8;
+        for (c, value) in p.iter_mut().zip(rgb) {
+            *c = value.min(a).round() as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_blur_splits_the_radius_and_only_exponentiates_luma() {
+        let render = |radius, glow, fixed| {
+            let mut image = Pixmap::new(5, 1).unwrap();
+            image.data_mut().fill(255);
+            for (i, p) in image
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                if i != 2 {
+                    p[..3].fill(0);
+                }
+            }
+            let filter = ScriptFilter::Blur {
+                radius,
+                aspect: 1000,
+                glow,
+                fixed,
+            };
+            let mut budget = usize::MAX;
+            apply(image, filter, usize::MAX, &mut budget)
+                .unwrap()
+                .unwrap()
+        };
+        let linear = render(2, 0, true);
+        assert_eq!(
+            linear
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+            [43, 57, 85, 57, 43]
+        );
+        let glow = render(2, 60, true);
+        // ln((1.06^256+2)/3) / (256*ln(1.06)) = 0.9263...
+        assert_eq!(&glow.data()[8..12], &[236, 236, 236, 255]);
+        let expanded = render(2, 60, false);
+        assert_eq!((expanded.width(), expanded.height()), (9, 1));
+        assert_eq!(&expanded.data()[..4], &[0, 0, 0, 28]);
+        assert_eq!(render(0, 60, true).data()[8], 255);
     }
 }

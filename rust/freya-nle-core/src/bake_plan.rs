@@ -2621,10 +2621,23 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
             "aviutl_gradient",
             BTreeMap::from([("gradient".into(), serde_json::json!(gradient))]),
         ),
-        ScriptFilter::Blur { radius, .. } => (
-            "blur",
-            BTreeMap::from([("size".into(), Value::from(radius))]),
-        ),
+        ScriptFilter::Blur {
+            radius,
+            aspect,
+            glow,
+            fixed,
+        } => {
+            let (x, y) = ScriptFilter::blur_radii(radius, aspect);
+            (
+                "aviutl_blur",
+                BTreeMap::from([
+                    ("radiusX".into(), Value::from(x)),
+                    ("radiusY".into(), Value::from(y)),
+                    ("glow".into(), Value::from(glow)),
+                    ("fixed".into(), Value::from(fixed)),
+                ]),
+            )
+        }
         ScriptFilter::Mosaic { size } => (
             "mosaic",
             BTreeMap::from([("size".into(), Value::from(size))]),
@@ -2672,7 +2685,7 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("blur".into(), Value::from(blur)),
             ]),
         ),
-        ScriptFilter::Clip { .. } => unreachable!("layer filters cannot resize the image"),
+        ScriptFilter::Clip { .. } => unreachable!("layer filters cannot crop the image"),
     };
     EvaluatedEffect {
         effect_index,

@@ -38,6 +38,11 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditBlur {
+        radii: [u32; 2],
+        glow: u32,
+        fixed: bool,
+    },
     ExEditRgbSplit {
         displacement: [i32; 2],
         strength: f32,
@@ -345,6 +350,7 @@ impl VisualEffect {
                 | Self::BorderBlur { .. }
                 | Self::DirectionalBlur { .. }
                 | Self::ExEditDirectionalBlur { .. }
+                | Self::ExEditBlur { .. }
                 | Self::ExEditRgbSplit { .. }
                 | Self::RadialBlur { .. }
                 | Self::MotionBlur { .. }
@@ -371,6 +377,7 @@ impl VisualEffect {
 
     pub(crate) fn pass_count(&self) -> usize {
         match self {
+            Self::ExEditBlur { radii, .. } => blur_passes(*radii).count().max(1),
             Self::Blur { .. } => 2,
             Self::BorderBlur { .. } => 3,
             Self::Glow { .. } | Self::DropShadow { .. } => 2,
@@ -381,6 +388,11 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditBlur { glow, fixed, .. } => {
+                values[0] = 49.0;
+                values[3] = blur_exponent(glow);
+                values[4] = f32::from(fixed);
+            }
             Self::ExEditRgbSplit {
                 displacement,
                 strength,
@@ -938,6 +950,24 @@ impl VisualEffect {
     }
 }
 
+/// Classic blur splits each radius into two boxes, vertical first per round.
+pub(crate) fn blur_passes([x, y]: [u32; 2]) -> impl Iterator<Item = (u32, bool)> {
+    let (x, y) = (x.min(1000), y.min(1000));
+    [
+        (y.div_ceil(2), true),
+        (x.div_ceil(2), false),
+        (y / 2, true),
+        (x / 2, false),
+    ]
+    .into_iter()
+    .filter(|(r, _)| *r != 0)
+}
+
+/// The classic glow transform is (1 + glow/1000)^(Y12/16).
+pub(crate) fn blur_exponent(glow: u32) -> f32 {
+    (256.0 * (f64::from(glow.min(60)) * 0.001).ln_1p()) as f32
+}
+
 /// Classic direction blur uses 16.16 displacements. Oversample short lines
 /// and increase the stride for long lines so the kernel has at most 257 taps.
 pub(crate) fn directional_kernel(radius: u32, angle: f32) -> ([i32; 2], i32) {
@@ -969,6 +999,12 @@ pub(crate) fn encode_effect_pass(effect: &VisualEffect, pass_index: usize) -> Ve
     let mut values = Vec::with_capacity(20);
     values.extend_from_slice(&[1.0, 0.0, 0.0, 0.0]);
     let mut encoded = effect.encoded();
+    if let VisualEffect::ExEditBlur { radii, .. } = effect {
+        let (radius, vertical) = blur_passes(*radii).nth(pass_index).unwrap_or_default();
+        encoded[1] = radius as f32;
+        encoded[2] = f32::from(vertical);
+        encoded[8] = f32::from(pass_index + 1 == effect.pass_count());
+    }
     encoded[7] = pass_index as f32;
     values.extend_from_slice(&encoded);
     values

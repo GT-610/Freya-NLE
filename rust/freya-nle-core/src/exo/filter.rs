@@ -141,6 +141,7 @@ pub enum ScriptFilter {
     Blur {
         radius: u32,
         aspect: i32,
+        glow: u32,
         fixed: bool,
     },
     Monochrome {
@@ -212,6 +213,7 @@ impl ScriptFilter {
             "blur" => Self::Blur {
                 radius: 5,
                 aspect: 0,
+                glow: 0,
                 fixed: false,
             },
             "monochrome" => Self::Monochrome {
@@ -325,9 +327,12 @@ impl ScriptFilter {
             {
                 g.blend = value as u8
             }
-            (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 500.0) as u32,
+            (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 1000.0) as u32,
             (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
-                *aspect = value.clamp(-100.0, 100.0) as i32
+                *aspect = (value.clamp(-100.0, 100.0) * 10.0).round() as i32
+            }
+            (Self::Blur { glow, .. }, "发光强度" | "発光強度" | "glow") => {
+                *glow = value.clamp(0.0, 60.0) as u32
             }
             (
                 Self::Blur { fixed, .. } | Self::DirectionalBlur { fixed, .. },
@@ -360,12 +365,13 @@ impl ScriptFilter {
         true
     }
 
+    /// Aspect is in tenths of a percent, as on the classic trackbar.
     pub fn blur_radii(radius: u32, aspect: i32) -> (u32, u32) {
-        let aspect = aspect.clamp(-100, 100);
-        let radius = radius.min(500);
+        let aspect = aspect.clamp(-1000, 1000);
+        let radius = radius.min(1000);
         (
-            radius * (100 + aspect.min(0)) as u32 / 100,
-            radius * (100 - aspect.max(0)) as u32 / 100,
+            radius * (1000 + aspect.min(0)) as u32 / 1000,
+            radius * (1000 - aspect.max(0)) as u32 / 1000,
         )
     }
 
@@ -396,6 +402,7 @@ impl ScriptFilter {
                 radius,
                 aspect,
                 fixed: false,
+                ..
             } => {
                 let (x, y) = Self::blur_radii(radius, aspect);
                 (width.saturating_add(2 * x), height.saturating_add(2 * y))

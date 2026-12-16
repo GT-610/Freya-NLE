@@ -1004,7 +1004,18 @@ mod tests {
         assert!(split[outside + 2] > original[outside + 2]);
         let above = (7 * 32 + 16) * 4;
         assert_eq!(split[above + 2], original[above + 2]);
+        let wide = render("", "effect('模糊','范围',4,'长宽比',100)");
+        assert!(wide[outside] > original[outside]);
+        assert_eq!(wide[above], original[above]);
+        assert_eq!(
+            render("", "effect('模糊','范围',0,'发光强度',60)"),
+            original
+        );
         for body in [
+            "effect('模糊','范围',4,'长宽比',100)",
+            "effect('ぼかし','範囲',5,'縦横比',-100,'サイズ固定',1,'発光強度',60)",
+            "effect('模糊','范围',5,'长宽比',23.4);effect('方向模糊','范围',2,'角度',0)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',12);effect('模糊','范围',4,'发光强度',60)",
             "effect('RGB分离','偏移度',4,'角度',0,'type',0)",
             "effect('RGB分离','偏移度',3,'角度',90,'type',1)",
             "effect('RGB分离','偏移度',4,'角度',-35,'type',2,'强度',55)",
