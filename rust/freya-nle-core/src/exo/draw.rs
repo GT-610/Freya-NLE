@@ -2494,7 +2494,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         // the decoded object even when Lua never explicitly reads a pixel.
         if matches!(
             filter,
-            ScriptFilter::Clip { .. } | ScriptFilter::Resize { .. }
+            ScriptFilter::Clip { .. } | ScriptFilter::Resize { .. } | ScriptFilter::Expand { .. }
         ) {
             return Err(host_error(vm, PIXEL_REQUEST_MARKER));
         }
@@ -2536,6 +2536,36 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         && h > 0
     {
         let (width, height) = filter.dimensions(w, h);
+        // Keep the original pixels anchored. Lua can explicitly cancel the
+        // half-pixel shift by editing obj.cx/cy after the operation.
+        let margins = match filter {
+            ScriptFilter::Expand {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => Some([
+                ScriptFilter::expansion(w, left, right),
+                ScriptFilter::expansion(h, top, bottom),
+            ]),
+            ScriptFilter::Clip {
+                left,
+                top,
+                right,
+                bottom,
+            } if width > 0 && height > 0 => Some([(right, left), (bottom, top)]),
+            _ => None,
+        };
+        if let Some(margins) = margins {
+            for (key, (before, after)) in ["cx", "cy"].into_iter().zip(margins) {
+                if before != after {
+                    let shift = (f64::from(before) - f64::from(after)) * 0.5;
+                    let value = read_number(vm, obj, key).unwrap_or_default() + shift;
+                    set_table_field(vm, obj, key, Value::Float(value))?;
+                }
+            }
+        }
         set_table_field(vm, obj, "w", Value::Int(width.into()))?;
         set_table_field(vm, obj, "h", Value::Int(height.into()))?;
         set_table_field(vm, buffer, "width", Value::Int(width.into()))?;

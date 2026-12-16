@@ -32,6 +32,7 @@ pub(super) fn apply(
             bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
         }
         ScriptFilter::Clip { .. }
+        | ScriptFilter::Expand { .. }
         | ScriptFilter::DirectionalBlur { .. }
         | ScriptFilter::RgbSplit(_) => bytes,
         _ => 0,
@@ -285,6 +286,35 @@ pub(super) fn apply(
                 }
             }
         }
+        ScriptFilter::Expand {
+            left, top, fill, ..
+        } => {
+            let (sw, sh) = (image.width(), image.height());
+            let left = left.min(w - sw);
+            let top = top.min(h - sh);
+            let mut dest = new_buffer(w, h, bytes)?;
+            copy_rows(&image, &mut dest, (0, 0), (left, top), (sw, sh));
+            if fill {
+                let stride = w as usize * 4;
+                let start = top as usize * stride;
+                let end = start + sh as usize * stride;
+                let data = dest.data_mut();
+                for row in data[start..end].chunks_exact_mut(stride) {
+                    let row = row.as_chunks_mut::<4>().0;
+                    let (before, rest) = row.split_at_mut(left as usize);
+                    let (src, after) = rest.split_at_mut(sw as usize);
+                    before.fill(src[0]);
+                    after.fill(src[src.len() - 1]);
+                }
+                for offset in (0..start).step_by(stride) {
+                    data.copy_within(start..start + stride, offset);
+                }
+                for offset in (end..data.len()).step_by(stride) {
+                    data.copy_within(end - stride..end, offset);
+                }
+            }
+            image = dest;
+        }
         ScriptFilter::Clip { left, top, .. } => {
             let mut dest = new_buffer(w, h, bytes)?;
             copy_rows(&image, &mut dest, (left, top), (0, 0), (w, h));
@@ -530,6 +560,42 @@ fn blur(image: &mut Pixmap, radii: [u32; 2], fixed: bool, glow: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_preserves_corners_alpha_and_buffer_limits() {
+        let mut image = Pixmap::new(2, 2).unwrap();
+        let pixels = [[80, 0, 0, 80], [0, 120, 0, 120], [0, 0, 150, 150], [0; 4]];
+        image.data_mut().copy_from_slice(pixels.as_flattened());
+        assert_eq!(ScriptFilter::expansion(8189, 2, 4), (2, 1));
+        for fill in [false, true] {
+            let filter = ScriptFilter::Expand {
+                left: 2,
+                top: 1,
+                right: 1,
+                bottom: 2,
+                fill,
+            };
+            let mut work = 100;
+            assert!(matches!(
+                apply(image.clone(), filter, 115, &mut work),
+                Err(ScriptRasterError::BufferBudget)
+            ));
+            let dest = apply(image.clone(), filter, 116, &mut work)
+                .unwrap()
+                .unwrap();
+            assert_eq!(work, 0);
+            for (i, &pixel) in dest.data().as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i % 5, i / 5);
+                let inside = (2..4).contains(&x) && (1..3).contains(&y);
+                let expected = if fill || inside {
+                    pixels[(y.clamp(1, 2) - 1) * 2 + x.clamp(2, 3) - 2]
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(pixel, expected, "{x},{y} fill={fill}");
+            }
+        }
+    }
 
     #[test]
     fn resize_nearest_samples_top_left_and_smooth_preserves_premultiplication() {

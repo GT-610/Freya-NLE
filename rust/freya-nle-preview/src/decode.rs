@@ -797,8 +797,12 @@ fn decode_scene(
                             Ok((next, delta)) if *passes <= effects.len() => {
                                 frame = Arc::new(next);
                                 effects.drain(..*passes);
-                                transform.x += delta.x;
-                                transform.y += delta.y;
+                                // LayerTransform adds the pivot back after rotation.
+                                // ExEdit's image centre instead maps to the draw origin.
+                                transform.x += delta.x - delta.pivot_x;
+                                transform.y += delta.y - delta.pivot_y;
+                                transform.pivot_x += delta.pivot_x;
+                                transform.pivot_y += delta.pivot_y;
                                 transform.z += delta.z;
                                 transform.rotation_x_degrees += delta.rotation_x;
                                 transform.rotation_y_degrees += delta.rotation_y;
@@ -1237,6 +1241,22 @@ mod tests {
             let red = |x: usize| flipped[((8 + 5) * 32 + 8 + x) * 4];
             assert_eq!(red(5), 255);
             assert!(red(2) < 100);
+            let expand = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "裁剪&区域扩展")
+                .unwrap();
+            for (change_center, x) in [(false, 8usize), (true, 10)] {
+                let body = format!(
+                    "obj.track0=0; obj.track1=0; obj.track2=2; obj.track3=-2; obj.check0={change_center}; local draw=1;\n{}",
+                    expand.source(&source).unwrap()
+                );
+                let frame = render("putpixel(0,5,0xff0000,1)", &body);
+                let red = |x: usize| frame[(13 * 32 + x) * 4];
+                assert_eq!(red(x - 2), 255);
+                assert_eq!(red(x), 255);
+                assert!(red(x + 1) < 100);
+            }
             let mosaic = script
                 .entries
                 .iter()

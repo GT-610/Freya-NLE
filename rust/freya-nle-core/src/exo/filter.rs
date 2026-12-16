@@ -29,6 +29,15 @@ const RGB_SPLIT: FilterMapping = FilterMapping {
     flags: &[],
 };
 
+const EXPAND: FilterMapping = FilterMapping {
+    effect_id: "aviutl_expand",
+    aliases: &["区域扩展", "領域拡張", "Area expansion"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[(&["填充", "塗りつぶし"], "fill")],
+};
+
 const RESIZE: FilterMapping = FilterMapping {
     effect_id: "aviutl_resize",
     aliases: &["尺寸调整", "リサイズ", "Resize"],
@@ -42,7 +51,7 @@ const RESIZE: FilterMapping = FilterMapping {
 };
 
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT, &RESIZE]
+    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND]
         .into_iter()
         .find(|mapping| mapping.aliases.contains(&name))
         .or_else(|| filter_mapping(name))
@@ -137,6 +146,13 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    Expand {
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+        fill: bool,
+    },
     Resize {
         /// Overall scale, X and Y in hundredths of a percent (or pixel).
         tracks: [u32; 3],
@@ -194,6 +210,13 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "aviutl_expand" => Self::Expand {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+                fill: false,
+            },
             "aviutl_resize" => Self::Resize {
                 tracks: [10_000; 3],
                 pixels: false,
@@ -290,6 +313,11 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::Expand { left, .. }, "左" | "left") => *left = (value as u32).min(4000),
+            (Self::Expand { top, .. }, "上" | "top") => *top = (value as u32).min(4000),
+            (Self::Expand { right, .. }, "右" | "right") => *right = (value as u32).min(4000),
+            (Self::Expand { bottom, .. }, "下" | "bottom") => *bottom = (value as u32).min(4000),
+            (Self::Expand { fill, .. }, "fill") => *fill = value != 0.0,
             (Self::Resize { tracks, .. }, "缩放率" | "拡大率" | "scale" | "X" | "Y") => {
                 let i = match param {
                     "X" => 1,
@@ -416,9 +444,27 @@ impl ScriptFilter {
         [s, -c].map(|v| if v.abs() < 1e-6 { 0.0 } else { v })
     }
 
+    /// Reserve space for the leading margin first, then the trailing margin.
+    pub fn expansion(size: u32, before: u32, after: u32) -> (u32, u32) {
+        let space = (super::MAX_SCRIPT_DIMENSION as u32).saturating_sub(size);
+        let before = before.min(space);
+        (before, after.min(space - before))
+    }
+
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::Expand {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => {
+                let (l, r) = Self::expansion(width, left, right);
+                let (t, b) = Self::expansion(height, top, bottom);
+                (width + l + r, height + t + b)
+            }
             Self::Resize {
                 tracks: [scale, x, y],
                 pixels,

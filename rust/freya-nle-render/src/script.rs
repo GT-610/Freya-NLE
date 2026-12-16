@@ -576,14 +576,8 @@ fn draw_transform(draw: &ScriptDraw, center: Point) -> Transform {
     let scale_x = zoom * (1.0 - aspect.max(0.0));
     let scale_y = zoom * (1.0 + aspect.min(0.0));
     Transform::from_translate(position.x, position.y)
-        // pre_concat keeps each new matrix inner, so the mapping reads: place, move
-        // to the pivot, scale the OBJECT, then rotate the scaled object — the order
-        // the compositor and ExEdit's own D3D pipeline use, so an aspect-squeezed
-        // shape rotates as a rigid body instead of squeezing in screen axes.
-        .pre_concat(Transform::from_translate(
-            transform.cx as f32,
-            transform.cy as f32,
-        ))
+        // The object's centre offset is relative to its texture. Map that
+        // point to the draw position, even at unit zoom and zero rotation.
         .pre_concat(Transform::from_rotate(transform.rz as f32))
         .pre_concat(Transform::from_scale(scale_x, scale_y))
         .pre_concat(Transform::from_translate(
@@ -1242,6 +1236,23 @@ mod tests {
             camera: None,
             pixels: None,
         }
+    }
+
+    #[test]
+    fn asymmetric_expansion_keeps_explicit_draw_anchored() {
+        let plan = script_plan(
+            r#"
+            load('figure','square',0xff0000,2)
+            effect('区域扩展','左',3,'上',1,'下',-1)
+            assert(obj.w==7 and obj.h==5 and obj.cx==1.5 and obj.cy==0.5)
+            draw()
+        "#,
+        );
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+        assert_eq!(pixel(&frame, 8, 8), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 10, 8)[3], 0);
     }
 
     #[test]

@@ -69,6 +69,11 @@ pub fn rasterize_animation(
             delta = delta
                 .checked_script_animation(&mutation)
                 .ok_or("invalid animation transform")?;
+            delta.pivot_x += output.transform.cx as f32;
+            delta.pivot_y += output.transform.cy as f32;
+            if !delta.pivot_x.is_finite() || !delta.pivot_y.is_finite() {
+                return Err("invalid animation centre".into());
+            }
         }
         // Avoid premultiplying and rounding the untouched pixels of a direct
         // write, especially low-alpha colours and hidden RGB at alpha zero.
