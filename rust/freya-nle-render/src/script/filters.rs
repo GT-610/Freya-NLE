@@ -19,7 +19,9 @@ pub(super) fn apply(
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Blur { .. } => 2 * bytes,
-        ScriptFilter::Clip { .. } | ScriptFilter::DirectionalBlur { .. } => bytes,
+        ScriptFilter::Clip { .. }
+        | ScriptFilter::DirectionalBlur { .. }
+        | ScriptFilter::RgbSplit(_) => bytes,
         _ => 0,
     };
     if image.data().len() + extra > available {
@@ -29,6 +31,51 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::RgbSplit(split) => {
+            let displacement = split.displacement();
+            if displacement == [0, 0] {
+                return Ok(Some(image));
+            }
+            let offsets = freya_nle_core::exo::ScriptRgbSplit::offsets(displacement, split.mode);
+            let [px, py] = displacement.map(i32::abs);
+            let mut dest = new_buffer(w, h, bytes)?;
+            let src = image.data().as_chunks::<4>().0;
+            let sample = |x: i32, y: i32| {
+                if (x as u32) < image.width() && (y as u32) < image.height() {
+                    src[y as usize * image.width() as usize + x as usize]
+                } else {
+                    [0; 4]
+                }
+            };
+            for (row, pixels) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                let y = row as i32 - py;
+                for (col, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let x = col as i32 - px;
+                    let base = sample(x, y);
+                    let shifted = offsets.map(|[dx, dy]| sample(x + dx, y + dy));
+                    let mix =
+                        |a: u8, b: f32| f32::from(a) * (1.0 - split.strength) + b * split.strength;
+                    let alpha = mix(
+                        base[3],
+                        shifted.iter().map(|s| f32::from(s[3])).sum::<f32>() / 3.0,
+                    );
+                    p[3] = alpha.round() as u8;
+                    // A normalizes straight RGB by the sum of coverages capped
+                    // at one. B uses their mean, retaining brighter fringes.
+                    let scale = if split.mode < 3 {
+                        (alpha / 255.0).max(1.0 / 3.0)
+                    } else {
+                        1.0
+                    };
+                    for i in 0..3 {
+                        p[i] = (mix(base[i], f32::from(shifted[i][i])) * scale)
+                            .min(alpha)
+                            .round() as u8;
+                    }
+                }
+            }
+            image = dest;
+        }
         ScriptFilter::DirectionalBlur {
             radius,
             angle,

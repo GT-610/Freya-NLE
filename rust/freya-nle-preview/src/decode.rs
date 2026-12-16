@@ -994,12 +994,23 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        assert_eq!(render("", "effect('RGB分离','偏移度',0)"), original);
         let halo = render("", "effect('方向模糊','范围',3,'角度',90)");
         let outside = (16 * 32 + 7) * 4;
         assert!(halo[outside] > original[outside]);
         let fixed = render("", "effect('方向模糊','范围',3,'角度',90,'固定大小',1)");
         assert_eq!(fixed[outside], original[outside]);
+        let split = render("", "effect('RGB分离','偏移度',3,'角度',90,'type',1)");
+        assert!(split[outside + 2] > original[outside + 2]);
+        let above = (7 * 32 + 16) * 4;
+        assert_eq!(split[above + 2], original[above + 2]);
         for body in [
+            "effect('RGB分离','偏移度',4,'角度',0,'type',0)",
+            "effect('RGB分离','偏移度',3,'角度',90,'type',1)",
+            "effect('RGB分离','偏移度',4,'角度',-35,'type',2,'强度',55)",
+            "effect('色ずれ','ずれ幅',2,'角度',90,'type',3)",
+            "effect('方向模糊','范围',3,'角度',45);effect('RGB分离','偏移度',4,'角度',45,'type',4)",
+            "effect('RGB分离','偏移度',4,'角度',-90,'type',5,'强度',60);effect('方向模糊','范围',2,'角度',0)",
             "effect('方向模糊','范围',3,'角度',0)",
             "effect('方向模糊','范围',6,'角度',90)",
             "effect('方向ブラー','範囲',3,'角度',-28,'サイズ固定',1)",

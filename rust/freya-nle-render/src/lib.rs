@@ -1418,13 +1418,36 @@ fn effect_vertex(@builtin(vertex_index) index: u32) -> VertexOutput {
     return output;
 }
 
+fn split_sample(pos: vec2<i32>) -> vec4<f32> {
+    if any(pos < vec2<i32>(0)) || any(pos >= vec2<i32>(textureDimensions(layer_texture))) {
+        return vec4<f32>(0.0);
+    }
+    let p = textureLoad(layer_texture,pos,0);
+    return vec4<f32>(p.rgb*p.a,p.a);
+}
+
 @fragment
 fn effect_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let first = effect_chain.values[0];
+    if first.x == 48.0 {
+        let origin = vec2<i32>(input.position.xy) - vec2<i32>(effect_chain.values[1].yz);
+        let offsets = effect_chain.values[2];
+        if all(offsets == vec4<f32>(0.0)) {
+            return textureLoad(layer_texture, origin, 0);
+        }
+        let red = split_sample(origin + vec2<i32>(offsets.xy));
+        let green = split_sample(origin + vec2<i32>(offsets.zw));
+        let blue = split_sample(origin + vec2<i32>(effect_chain.values[3].xy));
+        let base = split_sample(origin);
+        let rgb = mix(base.rgb,vec3<f32>(red.r,green.g,blue.b),first.y);
+        let alpha = mix(base.a,(red.a+green.a+blue.a)/3.0,first.y);
+        let divisor = select(min(3.0*alpha,1.0),alpha,first.z > 0.5);
+        return vec4<f32>(rgb / max(divisor,0.000001),alpha);
+    }
     if first.x == 47.0 {
         let second = effect_chain.values[1];
         let size = vec2<i32>(textureDimensions(layer_texture));
-        let origin = vec2<i32>(input.position.xy) - i32(second.y);
+        let origin = vec2<i32>(input.position.xy) - vec2<i32>(second.yz);
         let half_count = i32(first.w);
         var total = vec4<f32>(0.0);
         var count = 0.0;
@@ -2698,7 +2721,7 @@ fn effect_pass_plan(effects: &[VisualEffect]) -> Vec<EffectPassPlan> {
 /// growing filter or rescale an earlier effect's pixel coordinates.
 fn effect_targets(
     plan: &mut [EffectPassPlan],
-    padding: &[u32],
+    padding: &[[u32; 2]],
     mut size: (u32, u32),
 ) -> Vec<(u32, u32)> {
     let mut slots = [None; 3];
@@ -2710,9 +2733,9 @@ fn effect_targets(
         pass.original = pass
             .original
             .map(|i| slots[i].expect("previous effect wrote this slot"));
-        let pad = padding[pass.effect_index];
-        if pad > 0 && pass.pass_index == 0 {
-            size = (size.0 + 2 * pad, size.1 + 2 * pad);
+        let [x, y] = padding[pass.effect_index];
+        if pass.pass_index == 0 {
+            size = (size.0 + 2 * x, size.1 + 2 * y);
         }
         let slot = &mut slots[pass.destination];
         if slot.is_none_or(|i| sizes[i] != size) {
@@ -2726,28 +2749,32 @@ fn effect_targets(
 
 fn effect_pass_values(effect: &VisualEffect, index: usize, cropped: bool) -> Vec<f32> {
     let mut values = encode_effect_pass(effect, index);
-    if cropped && matches!(effect, VisualEffect::ExEditDirectionalBlur { .. }) {
-        // second.y is the origin shift, independent of the sample radius.
-        values[9] = 0.0;
+    let padding = effect_padding(effect);
+    if !cropped && index == 0 && padding != [0, 0] {
+        // second.yz is the origin shift for growing script effects.
+        values[9..11].copy_from_slice(&padding.map(|v| v as f32));
     }
     values
 }
 
-fn effect_padding(effect: &VisualEffect) -> u32 {
+fn effect_padding(effect: &VisualEffect) -> [u32; 2] {
     match effect {
+        VisualEffect::ExEditRgbSplit { displacement, .. } => {
+            displacement.map(|v| v.unsigned_abs().min(2000))
+        }
         VisualEffect::ExEditDirectionalBlur {
             radius,
             fixed: false,
             ..
-        } => (*radius).min(500),
-        _ => 0,
+        } => [(*radius).min(500); 2],
+        _ => [0, 0],
     }
 }
 
 struct GpuEffectPasses {
     _textures: Vec<wgpu::Texture>,
     views: Vec<wgpu::TextureView>,
-    padding: Vec<u32>,
+    padding: Vec<[u32; 2]>,
     cropped: bool,
     uniforms: Vec<wgpu::Buffer>,
     bind_groups: Vec<wgpu::BindGroup>,
@@ -2883,7 +2910,7 @@ impl GpuEffectPasses {
         let cropped = sizes.iter().any(|&(w, h)| w.max(h) > limit) || pixels > 128 * 1024 * 1024;
         if cropped {
             plan = effect_pass_plan(effects);
-            sizes = effect_targets(&mut plan, &vec![0; effects.len()], size);
+            sizes = effect_targets(&mut plan, &vec![[0, 0]; effects.len()], size);
         }
         let textures = sizes
             .iter()

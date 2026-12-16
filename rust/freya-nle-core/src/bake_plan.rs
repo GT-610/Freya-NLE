@@ -2574,6 +2574,18 @@ fn apply_animation_scripts(
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
     let (id, params) = match filter {
+        ScriptFilter::RgbSplit(split) => {
+            let [x, y] = split.displacement();
+            (
+                "aviutl_rgb_split",
+                BTreeMap::from([
+                    ("dx".into(), Value::from(x)),
+                    ("dy".into(), Value::from(y)),
+                    ("strength".into(), Value::from(split.strength)),
+                    ("mode".into(), Value::from(split.mode)),
+                ]),
+            )
+        }
         ScriptFilter::DirectionalBlur {
             radius,
             angle,

@@ -20,11 +20,44 @@ const INVERT: FilterMapping = FilterMapping {
     ],
 };
 
+const RGB_SPLIT: FilterMapping = FilterMapping {
+    effect_id: "aviutl_rgb_split",
+    aliases: &["RGB分离", "色ずれ", "RGB split"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[],
+};
+
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    if INVERT.aliases.contains(&name) {
-        Some(&INVERT)
-    } else {
-        filter_mapping(name)
+    [&INVERT, &RGB_SPLIT]
+        .into_iter()
+        .find(|mapping| mapping.aliases.contains(&name))
+        .or_else(|| filter_mapping(name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptRgbSplit {
+    distance: u32,
+    angle: f64,
+    pub strength: f32,
+    pub mode: u8,
+}
+
+impl ScriptRgbSplit {
+    pub fn displacement(self) -> [i32; 2] {
+        let (s, c) = self.angle.to_radians().sin_cos();
+        [-s, c].map(|d| (d * f64::from(self.distance)).round() as i32)
+    }
+
+    /// Source offsets for R, G and B. The two mode groups differ only
+    /// in how they normalize colours at translucent edges.
+    pub fn offsets([x, y]: [i32; 2], mode: u8) -> [[i32; 2]; 3] {
+        match mode % 3 {
+            0 => [[x, y], [-x, -y], [0, 0]],
+            1 => [[x, y], [0, 0], [-x, -y]],
+            _ => [[0, 0], [x, y], [-x, -y]],
+        }
     }
 }
 
@@ -92,6 +125,7 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    RgbSplit(ScriptRgbSplit),
     DirectionalBlur {
         radius: u32,
         angle: f32,
@@ -141,6 +175,12 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "aviutl_rgb_split" => Self::RgbSplit(ScriptRgbSplit {
+                distance: 5,
+                angle: 0.0,
+                strength: 1.0,
+                mode: 0,
+            }),
             "directional_blur" => Self::DirectionalBlur {
                 radius: 20,
                 angle: 50.0,
@@ -225,6 +265,18 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::RgbSplit(s), "偏移度" | "偏移量" | "ずれ幅" | "offset") => {
+                s.distance = value.clamp(0.0, 2000.0) as u32
+            }
+            (Self::RgbSplit(s), "角度" | "angle") => {
+                s.angle = (value.clamp(-3600.0, 3600.0) * 10.0).round() / 10.0
+            }
+            (Self::RgbSplit(s), "强度" | "強さ" | "strength") => {
+                s.strength = ((value.clamp(0.0, 100.0) as u32 * 4096) / 100) as f32 / 4096.0
+            }
+            (Self::RgbSplit(s), "type") if value.fract() == 0.0 && (0.0..=5.0).contains(&value) => {
+                s.mode = value as u8
+            }
             (Self::DirectionalBlur { radius, .. }, "length") => {
                 *radius = value.clamp(0.0, 500.0) as u32
             }
@@ -328,6 +380,10 @@ impl ScriptFilter {
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::RgbSplit(split) => {
+                let [x, y] = split.displacement().map(i32::unsigned_abs);
+                (width.saturating_add(2 * x), height.saturating_add(2 * y))
+            }
             Self::DirectionalBlur {
                 radius,
                 fixed: false,

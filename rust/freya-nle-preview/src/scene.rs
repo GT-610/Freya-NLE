@@ -719,6 +719,12 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_rgb_split" => Some(VisualEffect::ExEditRgbSplit {
+                displacement: ["dx", "dy"]
+                    .map(|k| evaluated_effect_number(effect, k, 0.0).clamp(-2000.0, 2000.0) as i32),
+                strength: evaluated_effect_number(effect, "strength", 1.0).clamp(0.0, 1.0),
+                mode: evaluated_effect_number(effect, "mode", 0.0) as u8,
+            }),
             "aviutl_directional_blur" => Some(VisualEffect::ExEditDirectionalBlur {
                 radius: evaluated_effect_number(effect, "radius", 20.0).clamp(0.0, 500.0) as u32,
                 angle: evaluated_effect_number(effect, "angle", 50.0),

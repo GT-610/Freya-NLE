@@ -38,6 +38,11 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditRgbSplit {
+        displacement: [i32; 2],
+        strength: f32,
+        mode: u8,
+    },
     ExEditDirectionalBlur {
         radius: u32,
         angle: f32,
@@ -340,6 +345,7 @@ impl VisualEffect {
                 | Self::BorderBlur { .. }
                 | Self::DirectionalBlur { .. }
                 | Self::ExEditDirectionalBlur { .. }
+                | Self::ExEditRgbSplit { .. }
                 | Self::RadialBlur { .. }
                 | Self::MotionBlur { .. }
                 | Self::LensBlur { .. }
@@ -375,19 +381,34 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditRgbSplit {
+                displacement,
+                strength,
+                mode,
+            } => {
+                let offset = displacement.map(|v| v.clamp(-2000, 2000));
+                values[0] = 48.0;
+                values[1] = strength;
+                values[2] = f32::from(mode >= 3);
+                for (i, channel) in freya_nle_core::exo::ScriptRgbSplit::offsets(offset, mode)
+                    .into_iter()
+                    .enumerate()
+                {
+                    values[8 + 2 * i..10 + 2 * i].copy_from_slice(&channel.map(|v| v as f32));
+                }
+            }
             Self::ExEditDirectionalBlur {
                 radius,
                 angle,
                 fixed,
             } => {
                 let ([dx, dy], half) = directional_kernel(radius, angle);
-                values[..6].copy_from_slice(&[
+                values[..5].copy_from_slice(&[
                     47.0,
                     dx as f32,
                     dy as f32,
                     half as f32,
                     f32::from(fixed),
-                    if fixed { 0.0 } else { radius.min(500) as f32 },
                 ]);
             }
             Self::ExEditLumaKey {

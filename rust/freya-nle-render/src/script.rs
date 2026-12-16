@@ -1196,6 +1196,38 @@ mod tests {
     }
 
     #[test]
+    fn rgb_split_moves_each_channel_and_normalizes_translucent_edges() {
+        let text = text_rasterizer();
+        let render = |mode, angle, strength| {
+            let mut plan = script_plan(&format!(
+                "local p=getpixeldata(); putpixeldata(p); effect('RGB分离','偏移量',1,'角度',{angle},'强度',{strength},'type',{mode}); assert(obj.w+obj.h==4)"
+            ));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![120, 90, 60, 255],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (3, 3), &text, 0.0).unwrap()
+        };
+        let r = [120, 0, 0, 85];
+        let g = [0, 90, 0, 85];
+        let b = [0, 0, 60, 85];
+        for (mode, expected) in [(0, [g, b, r]), (1, [b, g, r]), (2, [b, r, g])] {
+            let frame = render(mode, 90, 100);
+            assert_eq!([0, 1, 2].map(|x| pixel(&frame, x, 1)), expected);
+        }
+        let frame = render(4, 0, 100);
+        assert_eq!(
+            [0, 1, 2].map(|y| pixel(&frame, 1, y)),
+            [[255, 0, 0, 85], [0, 255, 0, 85], [0, 0, 180, 85]]
+        );
+        let frame = render(0, 90, 0);
+        assert_eq!(pixel(&frame, 1, 1), [120, 90, 60, 255]);
+        assert_eq!(pixel(&frame, 0, 1), [0; 4]);
+    }
+
+    #[test]
     fn directional_blur_weights_repeated_taps_and_clips_fixed_edges() {
         use freya_nle_core::exo::ScriptFilter;
         let mut source = Pixmap::new(1, 1).unwrap();

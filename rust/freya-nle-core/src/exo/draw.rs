@@ -2080,7 +2080,10 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         {
             return Err(unsupported(vm));
         }
-        if matches!(filter, ScriptFilter::DirectionalBlur { fixed: false, .. }) {
+        if matches!(
+            filter,
+            ScriptFilter::DirectionalBlur { fixed: false, .. } | ScriptFilter::RgbSplit(_)
+        ) {
             let obj = obj_table(vm, state)?;
             let w = read_number(vm, obj, "w").unwrap_or_default() as u32;
             let h = read_number(vm, obj, "h").unwrap_or_default() as u32;
@@ -2892,6 +2895,8 @@ mod tests {
             "effect('渐变','blend',0.5)",
             "effect('亮度键','type',4)",
             "effect('亮度键','type',1.5)",
+            "effect('RGB分离','type',6)",
+            "effect('RGB分离','type',-1)",
             "for i=1,129 do effect('モザイク') end",
         ] {
             assert!(
