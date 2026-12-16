@@ -42,6 +42,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod pixel;
+use pixel::{Pixel, Yc};
+
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
 /// Largest Lua body one evaluation accepts. The importer applies the same limit
 /// before it decides a script can run, so an oversized body is preserved as a
@@ -1828,7 +1831,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         let key = string_arg(vm, function, arguments, 0).unwrap_or_default();
         let value = string_arg(vm, function, arguments, 1).unwrap_or_default();
         match (key.as_str(), value.as_str()) {
-            ("type", "rgb" | "col") => set_table_field_str(vm, state, "pixel_type", &value)?,
+            ("type", "rgb" | "col" | "yc") => set_table_field_str(vm, state, "pixel_type", &value)?,
             ("get" | "put", "obj") => (),
             ("blend", _) if vm.nat_arg(function, arguments, 1).is_nil() => (),
             _ => {
@@ -1890,39 +1893,52 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         let (x, y) = (arg(vm, i) as i64, arg(vm, i + 1) as i64);
         (x >= 0 && x < width && y >= 0 && y < height).then(|| ((y * width + x) * 4) as usize)
     };
+    let slot = match &pixels {
+        Value::Userdata(value) => value.downcast::<CurrentPixels>(),
+        _ => None,
+    };
+    let read_pixel = |src: usize| {
+        if let Some(yc) =
+            slot.and_then(|slot| slot.yc.borrow().as_ref().map(|plane| plane[src / 4]))
+        {
+            Pixel::Yc(yc)
+        } else {
+            Pixel::Rgba(data.image.rgba[src..src + 4].try_into().unwrap())
+        }
+    };
     match name.as_str() {
         "putpixel" | "copypixel" => {
             let Some(dst) = offset(vm, 0) else {
                 return Ok(0);
             };
-            let rgba = if name == "copypixel" {
+            let pixel = if name == "copypixel" {
                 let Some(src) = offset(vm, 2) else {
                     return Ok(0);
                 };
-                data.image.rgba[src..src + 4].try_into().unwrap()
+                read_pixel(src)
             } else {
-                let packed = if read_string(vm, state, "pixel_type").as_deref() == Some("rgb") {
-                    (arg(vm, 2) as i32 as u32) << 16
-                        | (arg(vm, 3) as i32 as u32) << 8
-                        | arg(vm, 4) as i32 as u32
-                        | (arg(vm, 5) as i32 as u32) << 24
-                } else {
-                    arg(vm, 2) as i32 as u32 | ((arg(vm, 3) * 255.0) as i32 as u32) << 24
-                };
-                let [a, r, g, b] = packed.to_be_bytes();
-                [r, g, b, a]
+                match read_string(vm, state, "pixel_type").as_deref() {
+                    Some("yc") => Pixel::Yc([2, 3, 4, 5].map(|i| arg(vm, i) as i32 as i16)),
+                    Some("rgb") => Pixel::packed(
+                        (arg(vm, 2) as i32 as u32) << 16
+                            | (arg(vm, 3) as i32 as u32) << 8
+                            | arg(vm, 4) as i32 as u32
+                            | (arg(vm, 5) as i32 as u32) << 24,
+                    ),
+                    _ => Pixel::packed(
+                        arg(vm, 2) as i32 as u32 | ((arg(vm, 3) * 255.0) as i32 as u32) << 24,
+                    ),
+                }
             };
             // Release the read view before writing. Consecutive writes to the
             // same object must not consume a full-image copy per pixel.
-            if let Value::Userdata(value) = pixels
-                && let Some(current) = value.downcast::<CurrentPixels>()
-            {
+            if let Some(current) = slot {
                 drop(data);
-                current.0.borrow_mut().writable(vm)?.rgba[dst..dst + 4].copy_from_slice(&rgba);
+                current.write(vm, dst, pixel)?;
             } else {
-                let mut data = data;
-                data.writable(vm)?.rgba[dst..dst + 4].copy_from_slice(&rgba);
-                let resource = pixel_resource(vm, data);
+                let current = CurrentPixels::new(data);
+                current.write(vm, dst, pixel)?;
+                let resource = current.into_resource(vm);
                 set_table_field(vm, state, "resource", resource)?;
             }
             Ok(0)
@@ -1931,9 +1947,11 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             let kind = string_arg(vm, function, arguments, 2)
                 .or_else(|| read_string(vm, state, "pixel_type"))
                 .unwrap_or_else(|| "col".to_owned());
-            let [r, g, b, a] = offset(vm, 0).map_or([0; 4], |src| {
-                data.image.rgba[src..src + 4].try_into().unwrap()
-            });
+            let pixel = offset(vm, 0).map_or(Pixel::Rgba([0; 4]), read_pixel);
+            if kind == "yc" {
+                return Ok(vm.nat_return(function, &pixel.yc().map(|v| Value::Int(v.into()))));
+            }
+            let [r, g, b, a] = pixel.rgba();
             match kind.as_bytes() {
                 b"col" => Ok(vm.nat_return(
                     function,
@@ -1986,7 +2004,12 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
 
 /// The mutable slot is private to the host. Draws and transfers snapshot
 /// the Arc rather than retaining a reference to this slot.
-struct CurrentPixels(std::cell::RefCell<PixelData>);
+struct CurrentPixels {
+    data: std::cell::RefCell<PixelData>,
+    // Only the live object needs sub-byte precision. Draw and bulk snapshots
+    // are RGBA by contract, so never clone the signed plane into them.
+    yc: std::cell::RefCell<Option<Vec<Yc>>>,
+}
 impl LuaUserdata for CurrentPixels {}
 
 fn snapshot_pixels(vm: &mut Vm, resource: Value) -> Value {
@@ -1999,17 +2022,46 @@ fn snapshot_pixels(vm: &mut Vm, resource: Value) -> Value {
 }
 
 fn pixel_resource(vm: &mut Vm, data: PixelData) -> Value {
-    let (width, height) = (data.image.width, data.image.height);
-    let pixels = vm.create_userdata(CurrentPixels(std::cell::RefCell::new(data)));
-    let kind = Value::Str(vm.intern_str("pixels"));
-    Value::Table(
-        vm.new_table()
-            .with("kind", kind)
-            .with("width", Value::Int(width))
-            .with("height", Value::Int(height))
-            .with("pixels", pixels)
-            .build(),
-    )
+    CurrentPixels::new(data).into_resource(vm)
+}
+
+impl CurrentPixels {
+    fn new(data: PixelData) -> Self {
+        Self {
+            data: data.into(),
+            yc: Default::default(),
+        }
+    }
+
+    fn write(&self, vm: &mut Vm, dst: usize, pixel: Pixel) -> Result<(), LuaError> {
+        let mut data = self.data.borrow_mut();
+        let mut yc = self.yc.borrow_mut();
+        if matches!(pixel, Pixel::Yc(_)) && yc.is_none() {
+            let pixels = data.image.rgba.as_chunks::<4>().0;
+            data.charge_copy(vm, pixels.len() * size_of::<Yc>())?;
+            *yc = Some(pixels.iter().map(|&rgba| Pixel::Rgba(rgba).yc()).collect());
+        }
+        data.writable(vm)?.rgba[dst..dst + 4].copy_from_slice(&pixel.rgba());
+        if let Some(plane) = yc.as_mut() {
+            plane[dst / 4] = pixel.yc();
+        }
+        Ok(())
+    }
+
+    fn into_resource(mut self, vm: &mut Vm) -> Value {
+        let data = self.data.get_mut();
+        let (width, height) = (data.image.width, data.image.height);
+        let pixels = vm.create_userdata(self);
+        let kind = Value::Str(vm.intern_str("pixels"));
+        Value::Table(
+            vm.new_table()
+                .with("kind", kind)
+                .with("width", Value::Int(width))
+                .with("height", Value::Int(height))
+                .with("pixels", pixels)
+                .build(),
+        )
+    }
 }
 
 /// Lua keeps a compact view of the RGBA bytes. Reads and snapshots share
@@ -2043,17 +2095,21 @@ impl PixelData {
         };
         data.downcast::<Self>().cloned().or_else(|| {
             data.downcast::<CurrentPixels>()
-                .map(|pixels| pixels.0.borrow().clone())
+                .map(|pixels| pixels.data.borrow().clone())
         })
+    }
+    fn charge_copy(&self, vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
+        let left = self
+            .remaining
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(|| host_error(vm, "pixel copy budget exceeded"))?;
+        self.remaining.set(left);
+        Ok(())
     }
     fn writable(&mut self, vm: &mut Vm) -> Result<&mut ScriptPixels, LuaError> {
         if Arc::strong_count(&self.image) > 1 {
-            let left = self
-                .remaining
-                .get()
-                .checked_sub(self.image.rgba.len())
-                .ok_or_else(|| host_error(vm, "pixel copy budget exceeded"))?;
-            self.remaining.set(left);
+            self.charge_copy(vm, self.image.rgba.len())?;
         }
         Ok(Arc::make_mut(&mut self.image))
     }
@@ -3973,6 +4029,28 @@ mod tests {
             &ScriptDrawBudget::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn signed_yc_survives_copy_and_draw_until_a_bulk_rgba_replacement() {
+        let ctx = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 2,
+                height: 1,
+                rgba: vec![255, 0, 0, 255, 0, 0, 255, 128],
+            }),
+            ..context()
+        };
+        evaluate_script_draw(r#"
+            local y,cb,cr,a=getpixel(0,0,'yc'); assert(y==1225 and cb==-691 and cr==2048 and a==4096)
+            pixeloption('type','yc'); y,cb,cr,a=getpixel(1,0); assert(y==467 and cb==2048 and cr==-333 and a==2056)
+            putpixel(0,0,2048,0,0,2048); draw(); copypixel(1,0,0,0)
+            local r,g,b,a=getpixel(1,0,'rgb'); assert(r==128 and g==128 and b==128 and a==128)
+            y,cb,cr,a=getpixel(1,0); assert(y==2048 and cb==0 and cr==0 and a==2048)
+            putpixel(0,0,5000,-2200,100,4096); y,cb,cr,a=getpixel(0,0); assert(y==5000 and cb==-2200)
+            putpixeldata((getpixeldata())); assert(getpixel(1,0)==2056)
+            assert(getpixel(1,1)==0)
+        "#,&ctx,&Default::default()).unwrap();
     }
 
     #[test]
