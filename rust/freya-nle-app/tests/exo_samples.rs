@@ -541,10 +541,10 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 387
-                && animation_draw_free >= 201
+            evaluated >= 397
+                && animation_draw_free >= 204
                 && animation_mutations >= 43
-                && filtered_animations >= 10,
+                && filtered_animations >= 13,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }

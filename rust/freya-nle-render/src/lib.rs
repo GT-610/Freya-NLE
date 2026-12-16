@@ -655,6 +655,19 @@ fn apply_visual_effects(
                 }
                 color *= alpha_factor;
             }
+            case 43u: {
+                // A flip samples the preceding pass; colour-only inversion can
+                // stay inline and must use the accumulated colour instead.
+                if any(first.yz > vec2<f32>(0.5)) {
+                    let source = select(uv, 1.0 - uv, first.yz > vec2<f32>(0.5));
+                    color = textureSample(layer_texture, layer_sampler, source);
+                }
+                let y = dot(color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                let light = select(y, 1.0 - y, first.w > 0.5);
+                let chroma = (color.rgb - y) * select(1.0, -1.0, second.x > 0.5);
+                let alpha = select(color.a, 1.0 - color.a, second.y > 0.5);
+                color = vec4<f32>(light + chroma, alpha);
+            }
             case 42u: {
                 // ExEdit uses a centred feather and negative width cuts a slot.
                 let d = dot((uv - 0.5) * target_size - first.yz, second.xy);

@@ -31,7 +31,7 @@
 
 use super::encoding::TextEncoding;
 use super::motion::{MODULE_LOADER, charge_source, read_module};
-use super::{ScriptFilter, mapping::filter_mapping};
+use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
 use luna_core::version::LuaVersion;
@@ -2043,7 +2043,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
-    let mapping = filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
+    let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
     let mut filter = ScriptFilter::new(mapping.effect_id).ok_or_else(|| unsupported(vm))?;
     if arguments.is_multiple_of(2) || arguments > 65 {
         return Err(host_error(
@@ -2056,6 +2056,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
         let value = match vm.nat_arg(function, arguments, index + 1) {
             Value::Bool(b) => f64::from(b),
+            // Some classic scripts quote checkbox values, including flip flags.
+            Value::Str(s) if matches!(filter, ScriptFilter::Invert { .. }) => match s.as_bytes() {
+                b"0" => 0.0,
+                b"1" => 1.0,
+                _ => return Err(unsupported(vm)),
+            },
             value => number_of(value).ok_or_else(|| unsupported(vm))?,
         };
         if !(value as f32).is_finite() || !filter.set(mapping, &key, value) {
@@ -2852,6 +2858,8 @@ mod tests {
             "effect('Blur','unknown',1)",
             "effect('Blur','size')",
             "effect('Blur','size',0/0)",
+            "effect('反转','上下翻转','yes')",
+            "effect('反转','unknown',1)",
             "for i=1,129 do effect('モザイク') end",
         ] {
             assert!(

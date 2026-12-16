@@ -2594,6 +2594,22 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("preserveLuma".into(), Value::from(preserve_luma)),
             ]),
         ),
+        ScriptFilter::Invert {
+            flip_x,
+            flip_y,
+            luma,
+            chroma,
+            alpha,
+        } => (
+            "aviutl_invert",
+            BTreeMap::from([
+                ("flipX".into(), Value::from(flip_x)),
+                ("flipY".into(), Value::from(flip_y)),
+                ("luma".into(), Value::from(luma)),
+                ("chroma".into(), Value::from(chroma)),
+                ("alpha".into(), Value::from(alpha)),
+            ]),
+        ),
         ScriptFilter::DiagonalClip {
             center,
             angle,

@@ -1,7 +1,32 @@
 //! Named filters applied to the current script image. Lua uses display units,
 //! not the fixed-point integers found in serialized trackbars.
 
-use super::mapping::FilterMapping;
+use super::mapping::{FilterMapping, filter_mapping};
+
+// Script-only operations have no editable catalogue entry. Do not advertise
+// them to the object-file importer as native filters.
+const INVERT: FilterMapping = FilterMapping {
+    effect_id: "aviutl_invert",
+    aliases: &["反转", "反転", "Invert"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[
+        (&["左右翻转", "左右反転"], "flipX"),
+        (&["上下翻转", "上下反転"], "flipY"),
+        (&["亮度反转", "輝度反転"], "luma"),
+        (&["色相反转", "色相反転"], "chroma"),
+        (&["透明度反转", "透明度反転"], "alpha"),
+    ],
+};
+
+pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
+    if INVERT.aliases.contains(&name) {
+        Some(&INVERT)
+    } else {
+        filter_mapping(name)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
@@ -23,6 +48,13 @@ pub enum ScriptFilter {
     },
     Mosaic {
         size: u32,
+    },
+    Invert {
+        flip_x: bool,
+        flip_y: bool,
+        luma: bool,
+        chroma: bool,
+        alpha: bool,
     },
     DiagonalClip {
         center: [f32; 2],
@@ -52,6 +84,13 @@ impl ScriptFilter {
                 bottom: 0,
             },
             "mosaic" => Self::Mosaic { size: 10 },
+            "aviutl_invert" => Self::Invert {
+                flip_x: false,
+                flip_y: false,
+                luma: false,
+                chroma: false,
+                alpha: false,
+            },
             "diagonal_clipping" => Self::DiagonalClip {
                 center: [0.0; 2],
                 angle: 0.0,
@@ -103,6 +142,11 @@ impl ScriptFilter {
             (Self::Clip { right, .. }, "right") => *right = value as u32,
             (Self::Clip { bottom, .. }, "bottom") => *bottom = value as u32,
             (Self::Mosaic { size }, "size") => *size = (value as u32).max(1),
+            (Self::Invert { flip_x, .. }, "flipX") => *flip_x = value != 0.0,
+            (Self::Invert { flip_y, .. }, "flipY") => *flip_y = value != 0.0,
+            (Self::Invert { luma, .. }, "luma") => *luma = value != 0.0,
+            (Self::Invert { chroma, .. }, "chroma") => *chroma = value != 0.0,
+            (Self::Invert { alpha, .. }, "alpha") => *alpha = value != 0.0,
             (Self::DiagonalClip { center, .. }, "centerX") => center[0] = value as f32,
             (Self::DiagonalClip { center, .. }, "centerY") => center[1] = value as f32,
             (Self::DiagonalClip { angle, .. }, "angle") => *angle = (value % 360.0) as f32,

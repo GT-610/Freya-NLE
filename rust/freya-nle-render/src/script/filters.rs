@@ -51,6 +51,43 @@ pub(super) fn apply(
                 }
             }
         }
+        ScriptFilter::Invert {
+            flip_x,
+            flip_y,
+            luma,
+            chroma,
+            alpha,
+        } => {
+            let pixels = image.data_mut().as_chunks_mut::<4>().0;
+            // Reversing the whole array flips both axes, leaving at most
+            // one row-local reversal to perform. No extra image is needed.
+            if flip_y {
+                pixels.reverse();
+            }
+            if flip_x != flip_y {
+                for row in pixels.chunks_exact_mut(w as usize) {
+                    row.reverse();
+                }
+            }
+            if luma || chroma || alpha {
+                for pixel in pixels {
+                    let old = f32::from(pixel[3]);
+                    if alpha {
+                        pixel[3] = 255 - pixel[3];
+                    }
+                    let new = f32::from(pixel[3]);
+                    // Work in straight colour before applying the new opacity.
+                    // Fully transparent premultiplied pixels have no stored RGB.
+                    let rgb = [pixel[0], pixel[1], pixel[2]].map(|v| f32::from(v) / old.max(1.0));
+                    let y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                    let light = if luma { 1.0 - y } else { y };
+                    for (out, value) in pixel.iter_mut().zip(rgb) {
+                        let delta = if chroma { y - value } else { value - y };
+                        *out = ((light + delta).clamp(0.0, 1.0) * new).round() as u8;
+                    }
+                }
+            }
+        }
         ScriptFilter::DiagonalClip {
             center,
             angle,

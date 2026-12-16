@@ -130,6 +130,13 @@ pub enum VisualEffect {
         width: f32,
         blur: f32,
     },
+    ExEditInvert {
+        flip_x: bool,
+        flip_y: bool,
+        luma: bool,
+        chroma: bool,
+        alpha: bool,
+    },
     ExEditDiagonalClip {
         center: [f32; 2],
         normal: [f32; 2],
@@ -313,6 +320,8 @@ impl VisualEffect {
         matches!(
             self,
             Self::Sharpen { .. }
+                | Self::ExEditInvert { flip_x: true, .. }
+                | Self::ExEditInvert { flip_y: true, .. }
                 | Self::Emboss { .. }
                 | Self::EdgeDetection { .. }
                 | Self::Blur { .. }
@@ -522,6 +531,16 @@ impl VisualEffect {
                 values[1] = kind as f32;
                 values[2] = f32::from(u8::from(invert));
                 values[3] = strength;
+            }
+            Self::ExEditInvert {
+                flip_x,
+                flip_y,
+                luma,
+                chroma,
+                alpha,
+            } => {
+                values[0] = 43.0;
+                values[1..6].copy_from_slice(&[flip_x, flip_y, luma, chroma, alpha].map(f32::from));
             }
             Self::ExEditDiagonalClip {
                 center,

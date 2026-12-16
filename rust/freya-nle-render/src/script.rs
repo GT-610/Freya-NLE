@@ -1196,6 +1196,35 @@ mod tests {
     }
 
     #[test]
+    fn invert_flips_rows_and_separates_luma_chroma_and_alpha() {
+        let text = text_rasterizer();
+        let render = |call: &str| {
+            let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 2,
+                height: 2,
+                rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 0, 0, 0, 0],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (2, 2), &text, 0.0).unwrap()
+        };
+        let frame = render("effect('反转','左右翻转','1','上下翻转','0')");
+        assert_eq!(pixel(&frame, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(&frame, 1, 1), [0, 0, 255, 128]);
+        let frame = render("effect('反転','左右反転',true,'上下反転',1,'透明度反転',1)");
+        assert_eq!(pixel(&frame, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 1, 0), [0, 0, 255, 127]);
+        assert_eq!(pixel(&frame, 1, 1), [0, 0, 0, 0]);
+        let frame = render("effect('反转','亮度反转',1)");
+        assert_eq!(pixel(&frame, 0, 0), [255, 103, 103, 255]);
+        let frame = render("effect('反转','色相反转',1)");
+        assert_eq!(pixel(&frame, 0, 0), [0, 152, 152, 255]);
+        let frame = render("effect('反转','亮度反转',1,'色相反转',1)");
+        assert_eq!(pixel(&frame, 0, 0), [0, 255, 255, 255]);
+        assert_eq!(pixel(&frame, 0, 1), [255, 255, 0, 128]);
+    }
+
+    #[test]
     fn diagonal_clip_respects_exedit_axes_signed_bands_and_centered_feather() {
         let text = text_rasterizer();
         let render = |call: &str| {

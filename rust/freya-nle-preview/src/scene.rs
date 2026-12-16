@@ -820,6 +820,13 @@ fn layer_visual_effects(
                 strength: evaluated_effect_number(effect, "maskStrength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
             }),
+            "aviutl_invert" => Some(VisualEffect::ExEditInvert {
+                flip_x: evaluated_effect_bool(effect, "flipX", false),
+                flip_y: evaluated_effect_bool(effect, "flipY", false),
+                luma: evaluated_effect_bool(effect, "luma", false),
+                chroma: evaluated_effect_bool(effect, "chroma", false),
+                alpha: evaluated_effect_bool(effect, "alpha", false),
+            }),
             "aviutl_diagonal_clip" => Some(VisualEffect::ExEditDiagonalClip {
                 center: [
                     evaluated_effect_number(effect, "centerX", 0.0),
@@ -1905,6 +1912,32 @@ mod tests {
             .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn animation_inversion_accepts_the_five_classic_flags() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,
+                "effects":[{"id":"rect"},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('反转','上下翻转',obj.frame%2,'左右翻转','1','亮度反转',1,'色相反转',0,'透明度反转',true)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for frame in [0, 1] {
+            let plan = planner.build(&document, 1, frame).unwrap();
+            assert_eq!(
+                plan.scene.layers[0].effects,
+                [VisualEffect::ExEditInvert {
+                    flip_x: true,
+                    flip_y: frame == 1,
+                    luma: true,
+                    chroma: false,
+                    alpha: true,
+                }]
+            );
+        }
     }
 
     #[test]
