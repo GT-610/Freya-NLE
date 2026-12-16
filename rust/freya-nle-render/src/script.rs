@@ -249,6 +249,7 @@ fn resource_pixmap(
             .and_then(|frame| text_pixmap(&frame, available).map(Some)),
         _ => {
             let draw = ScriptDraw {
+                after_effect: 0,
                 transform: ScriptTransform::default(),
                 font: font.clone(),
                 resource: Some(resource.clone()),
@@ -987,6 +988,7 @@ mod tests {
 
     fn draw(resource: Option<ScriptResource>, transform: ScriptTransform) -> ScriptDraw {
         ScriptDraw {
+            after_effect: 0,
             transform,
             font: ScriptFont::default(),
             resource,

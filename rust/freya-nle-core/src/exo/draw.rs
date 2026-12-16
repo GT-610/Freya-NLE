@@ -553,6 +553,8 @@ pub enum ScriptDrawTarget {
 /// One `obj.draw` call: what to draw and how.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptDraw {
+    /// Number of layer effect calls already issued when this picture was drawn.
+    pub after_effect: usize,
     pub transform: ScriptTransform,
     pub font: ScriptFont,
     pub resource: Option<ScriptResource>,
@@ -1143,6 +1145,7 @@ fn collect_output(
                 _ => ScriptFont::default(),
             };
             output.draws.push(ScriptDraw {
+                after_effect: read_number(vm, record, "after_effect").unwrap_or_default() as usize,
                 transform: ScriptTransform::read(vm, record),
                 font,
                 resource,
@@ -1165,6 +1168,7 @@ fn collect_output(
                 _ => ScriptFont::default(),
             };
             output.draws.push(ScriptDraw {
+                after_effect: 0,
                 transform: ScriptTransform::read(vm, obj),
                 font,
                 resource: Some(resource),
@@ -1428,8 +1432,12 @@ fn record_draw(
     let blend = field(vm, state, "blend");
     let drawtarget = field(vm, state, "drawtarget");
     let font = field(vm, state, "font");
+    let Value::Table(effects) = field(vm, state, "effects") else {
+        return Err(host_error(vm, "script host state lost"));
+    };
     let record = vm
         .new_table()
+        .with("after_effect", Value::Int(effects.len()))
         .with("ox", ox)
         .with("oy", oy)
         .with("oz", oz)

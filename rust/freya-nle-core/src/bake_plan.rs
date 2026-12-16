@@ -2558,6 +2558,12 @@ fn apply_animation_scripts(
         else {
             continue;
         };
+        if !output.draws.is_empty() {
+            if let Some(passes) = animation_draw_passes(effect.effect_index, &output) {
+                effects.extend(passes);
+            }
+            continue;
+        }
         let Some(next) = transform.checked_script_animation(&output) else {
             continue;
         };
@@ -2569,6 +2575,62 @@ fn apply_animation_scripts(
             }
         }
     }
+}
+
+/// A draw copies the current filtered object onto a separate canvas. Later
+/// filters keep reading the object, never the blended result. Validate the
+/// whole sequence before publishing any pass; CPU resources and transformed
+/// quads require a different draw path.
+fn animation_draw_passes(
+    effect_index: usize,
+    output: &crate::exo::ScriptDrawOutput,
+) -> Option<Vec<EvaluatedEffect>> {
+    use crate::exo::{ScriptBlend, ScriptDrawTarget, ScriptEffectCall, ScriptTransform};
+    if !output.buffer_ops.is_empty() || output.draws.len() > 32 {
+        return None;
+    }
+    let mut passes = Vec::new();
+    let mut cursor = 0;
+    for (index, draw) in output.draws.iter().enumerate() {
+        let alpha = draw.transform.alpha;
+        if draw.resource.is_some()
+            || draw.quad.is_some()
+            || draw.target != ScriptDrawTarget::Frame
+            || !alpha.is_finite()
+            || draw.transform
+                != (ScriptTransform {
+                    alpha,
+                    ..Default::default()
+                })
+        {
+            return None;
+        }
+        for call in output.effects.get(cursor..draw.after_effect)? {
+            let ScriptEffectCall::LayerFilter(filter) = call else {
+                return None;
+            };
+            passes.push(animation_filter(effect_index, *filter));
+        }
+        cursor = draw.after_effect;
+        let blend = match draw.blend {
+            ScriptBlend::Normal => 0,
+            ScriptBlend::Add => 1,
+            ScriptBlend::Subtract => 2,
+            ScriptBlend::Multiply => 3,
+            ScriptBlend::Screen => 4,
+        };
+        passes.push(EvaluatedEffect {
+            effect_index,
+            id: "aviutl_draw".into(),
+            params: BTreeMap::from([
+                ("blend".into(), Value::from(blend)),
+                ("alpha".into(), Value::from(alpha.clamp(0.0, 1.0))),
+                ("first".into(), Value::from(index == 0)),
+                ("last".into(), Value::from(index + 1 == output.draws.len())),
+            ]),
+        });
+    }
+    Some(passes)
 }
 
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {

@@ -1429,6 +1429,33 @@ fn split_sample(pos: vec2<i32>) -> vec4<f32> {
 @fragment
 fn effect_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let first = effect_chain.values[0];
+    if first.x == 50.0 {
+        let pos = vec2<i32>(input.position.xy);
+        let src = textureLoad(layer_texture,pos,0);
+        let a = src.a * first.z;
+        var dst = vec4<f32>(0.0);
+        if first.w == 0.0 {
+            // A later blur can grow the object. Centre the saved canvas in
+            // the larger texture rather than stretching it over the halo.
+            let size = vec2<i32>(textureDimensions(mask_texture));
+            let q = pos - (vec2<i32>(textureDimensions(layer_texture)) - size)/2;
+            if all(q >= vec2<i32>(0)) && all(q < size) {
+                dst = textureLoad(mask_texture,q,0);
+            }
+        }
+        let s = src.rgb*a;
+        let d = dst.rgb*dst.a;
+        var rgb = s + d*(1.0-a);
+        var alpha = a + dst.a*(1.0-a);
+        switch u32(first.y) {
+            case 1u: { rgb = s+d; alpha = min(a+dst.a,1.0); }
+            case 2u: { rgb = d+s-2.0*min(d*a,s*dst.a); }
+            case 3u: { rgb = s*(1.0-dst.a)+d*(1.0-a)+s*d; }
+            case 4u: { rgb = s+d-s*d; }
+            default: {}
+        }
+        return vec4<f32>(rgb/max(alpha,0.000001),alpha);
+    }
     if first.x == 49.0 {
         let second = effect_chain.values[1];
         let origin = vec2<i32>(input.position.xy) - vec2<i32>(second.yz);
@@ -2733,14 +2760,44 @@ struct EffectPassPlan {
     destination: usize,
 }
 
+fn draw_boundaries(effect: &VisualEffect) -> Option<(bool, bool)> {
+    match effect {
+        VisualEffect::ExEditDraw { first, last, .. } => Some((*first, *last)),
+        _ => None,
+    }
+}
+
 fn effect_pass_plan(effects: &[VisualEffect]) -> Vec<EffectPassPlan> {
     let mut plan = Vec::with_capacity(effects.iter().map(VisualEffect::pass_count).sum());
     let mut current_source = None;
+    let mut canvas = None;
     for (effect_index, effect) in effects.iter().enumerate() {
+        // A live drawing canvas occupies a fourth slot alongside the filter's
+        // input and two ping-pong destinations. Draws do not mutate the input.
+        if let Some((first, last)) = draw_boundaries(effect) {
+            let original = if first { None } else { canvas };
+            let destination = (0..3)
+                .find(|&slot| Some(slot) != current_source && Some(slot) != original)
+                .unwrap();
+            plan.push(EffectPassPlan {
+                effect_index,
+                pass_index: 0,
+                source: current_source,
+                original,
+                destination,
+            });
+            if last {
+                current_source = Some(destination);
+                canvas = None;
+            } else {
+                canvas = Some(destination);
+            }
+            continue;
+        }
         let original = current_source;
-        let available_destinations = [0, 1, 2]
-            .into_iter()
-            .filter(|candidate| Some(*candidate) != original)
+        let available_destinations = (0..4)
+            .filter(|candidate| Some(*candidate) != original && Some(*candidate) != canvas)
+            .take(2)
             .collect::<Vec<_>>();
         for pass_index in 0..effect.pass_count() {
             let destination = available_destinations[pass_index % available_destinations.len()];
@@ -2764,7 +2821,7 @@ fn effect_targets(
     padding: &[[u32; 2]],
     mut size: (u32, u32),
 ) -> Vec<(u32, u32)> {
-    let mut slots = [None; 3];
+    let mut slots = [None; 4];
     let mut sizes = Vec::new();
     for pass in plan {
         pass.source = pass
@@ -2826,7 +2883,7 @@ struct GpuEffectPasses {
     native_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     compute_passes: Vec<Option<ComputeEffectPass>>,
     destinations: Vec<usize>,
-    effect_pass_counts: Vec<usize>,
+    effect_layouts: Vec<(usize, Option<(bool, bool)>)>,
     native_shader_hashes: Vec<Option<u64>>,
     size: (u32, u32),
     output_index: usize,
@@ -2973,9 +3030,9 @@ impl GpuEffectPasses {
         // Storage textures are writable on every format the compositor is
         // instantiated with today; anything else keeps the render pipeline.
         let compute_supported = gpu.target_format == wgpu::TextureFormat::Rgba8Unorm;
-        let effect_pass_counts = effects
+        let effect_layouts = effects
             .iter()
-            .map(VisualEffect::pass_count)
+            .map(|e| (e.pass_count(), draw_boundaries(e)))
             .collect::<Vec<_>>();
         for pass_plan in &plan {
             let size = sizes[pass_plan.destination];
@@ -3152,7 +3209,7 @@ impl GpuEffectPasses {
             native_pipelines,
             compute_passes,
             destinations,
-            effect_pass_counts,
+            effect_layouts,
             native_shader_hashes: effects
                 .iter()
                 .map(VisualEffect::native_shader_hash)
@@ -3197,10 +3254,10 @@ impl GpuEffectPasses {
             .copied()
             .eq(effects.iter().map(effect_padding))
             && self
-                .effect_pass_counts
+                .effect_layouts
                 .iter()
                 .copied()
-                .eq(effects.iter().map(VisualEffect::pass_count))
+                .eq(effects.iter().map(|e| (e.pass_count(), draw_boundaries(e))))
             && self
                 .native_shader_hashes
                 .iter()
@@ -3905,6 +3962,48 @@ mod tests {
             field_of_view_degrees: 30.0,
         };
         assert_eq!(ordered_cache_keys(&layers, Some(&side_camera)), vec![1, 2]);
+    }
+
+    #[test]
+    fn repeated_draws_preserve_both_the_canvas_and_the_filtered_input() {
+        let draw = |first, last| VisualEffect::ExEditDraw {
+            blend: 1,
+            alpha: 1.0,
+            first,
+            last,
+        };
+        let blur = VisualEffect::ExEditBlur {
+            radii: [4, 3],
+            fixed: false,
+            glow: 60,
+        };
+        let effects = [
+            VisualEffect::Fade { opacity: 0.6 },
+            draw(true, false),
+            blur.clone(),
+            draw(false, false),
+            blur,
+            draw(false, true),
+            VisualEffect::Fade { opacity: 0.1 },
+        ];
+        let mut plan = effect_pass_plan(&effects);
+        let padding = effects.iter().map(effect_padding).collect::<Vec<_>>();
+        let sizes = effect_targets(&mut plan, &padding, (16, 12));
+        for (start, end) in [(1, 6), (6, 11)] {
+            assert_eq!(plan[start + 1].source, plan[start].source);
+            assert_eq!(plan[end].original, Some(plan[start].destination));
+            assert!(
+                plan[start + 1..=end]
+                    .iter()
+                    .all(|p| p.destination != plan[start].destination)
+            );
+        }
+        assert_eq!(plan[12].source, Some(plan[11].destination));
+        assert_eq!(sizes[plan[12].destination], (32, 24));
+        assert!(
+            plan.iter()
+                .all(|p| p.source != Some(p.destination) && p.original != Some(p.destination))
+        );
     }
 
     #[test]

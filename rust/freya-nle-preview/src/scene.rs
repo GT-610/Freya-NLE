@@ -719,6 +719,12 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_draw" => Some(VisualEffect::ExEditDraw {
+                blend: evaluated_effect_number(effect, "blend", 0.0) as u8,
+                alpha: evaluated_effect_number(effect, "alpha", 1.0).clamp(0.0, 1.0),
+                first: evaluated_effect_bool(effect, "first", true),
+                last: evaluated_effect_bool(effect, "last", true),
+            }),
             "aviutl_blur" => Some(VisualEffect::ExEditBlur {
                 radii: ["radiusX", "radiusY"]
                     .map(|key| evaluated_effect_number(effect, key, 5.0).clamp(0.0, 1000.0) as u32),
