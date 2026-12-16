@@ -342,6 +342,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let mut animation_entries = 0usize;
     let mut animation_mutations = 0usize;
     let mut animation_draw_free = 0usize;
+    let mut filtered_animations = 0usize;
     let neutral = freya_nle_core::api::EvaluatedTransform::default();
     let mut expected_mutations = BTreeMap::from([
         ("圆轨运动@动画效果1", 0),
@@ -436,7 +437,12 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 animation_entries += 1;
             }
             let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
-            match evaluate_script_draw(body, &context, &budget) {
+            let evaluate = if is_animation {
+                freya_nle_core::exo::evaluate_script_animation
+            } else {
+                evaluate_script_draw
+            };
+            match evaluate(body, &context, &budget) {
                 Ok(mut output) => {
                     evaluated += 1;
                     if !output.draws.is_empty() {
@@ -451,10 +457,11 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                     // end too, counting only changes the bake would actually apply.
                     let key = context.script_name.as_str();
                     let mut changed = false;
+                    let mut filtered = false;
                     for frame in [0, 15, 29] {
                         if frame != 0 {
                             context.frame = frame;
-                            output = match evaluate_script_draw(body, &context, &budget) {
+                            output = match evaluate(body, &context, &budget) {
                                 Ok(sample) => sample,
                                 Err(ScriptDrawError::Budget) => {
                                     budget_errors += 1;
@@ -463,17 +470,26 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                                 Err(_) => continue,
                             };
                         }
+                        filtered |= output.draws.is_empty()
+                            && output.buffer_ops.is_empty()
+                            && output.effects.iter().any(|call| {
+                                matches!(
+                                    call,
+                                    freya_nle_core::exo::ScriptEffectCall::LayerFilter(_)
+                                )
+                            });
                         if neutral.with_script_animation(&output) != neutral {
                             changed = true;
                             if expected_mutations.get(key) == Some(&frame) {
                                 expected_mutations.remove(key);
                             }
-                            if !expected_mutations.contains_key(key) {
+                            if filtered && !expected_mutations.contains_key(key) {
                                 break;
                             }
                         }
                     }
                     animation_mutations += usize::from(changed);
+                    filtered_animations += usize::from(filtered);
                 }
                 Err(ScriptDrawError::Unsupported(api)) => {
                     *unsupported.entry(api).or_default() += 1;
@@ -497,7 +513,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let unsupported_count = unsupported.values().sum::<usize>();
     eprintln!(
         "entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
-         (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}), \
+         (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}, filtered animations: {filtered_animations}), \
          runtime errors: {runtime_errors}, budget errors: {budget_errors}, pixel requests: {needs_pixels}, \
          invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
     );
@@ -525,8 +541,11 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 355 && animation_draw_free >= 188 && animation_mutations >= 39,
-            "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations"
+            evaluated >= 377
+                && animation_draw_free >= 195
+                && animation_mutations >= 43
+                && filtered_animations >= 4,
+            "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }
 }

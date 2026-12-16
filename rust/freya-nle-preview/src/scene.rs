@@ -1897,6 +1897,84 @@ mod tests {
     }
 
     #[test]
+    fn animation_filters_keep_stack_order_and_follow_the_frame() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"text","duration":30,"layer":0,
+                "effects":[
+                    {"id":"text","params":{"text":"M"}},
+                    {"id":"mosaic","params":{"size":3}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=7; obj.effect('单色化','color',0x00ff00,'strength',25,'亮度保持',false); effect('模糊','size',obj.frame+1)"}},
+                    {"id":"blur","params":{"size":8}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.effect('モザイク','size',12)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for frame in [0, 15, 0] {
+            let plan = planner.build(&document, 1, frame).unwrap();
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+            let layer = &plan.scene.layers[0];
+            assert_eq!(layer.transform.x, 7.0);
+            assert_eq!(
+                layer.effects,
+                [
+                    VisualEffect::Mosaic { size: 3.0 },
+                    VisualEffect::Monochrome {
+                        color: [0.0, 1.0, 0.0],
+                        strength: 0.25,
+                        preserve_luma: false
+                    },
+                    VisualEffect::Blur {
+                        size: (frame + 1) as f32,
+                        quality: 1.0
+                    },
+                    VisualEffect::Blur {
+                        size: 8.0,
+                        quality: 1.0
+                    },
+                    VisualEffect::Mosaic { size: 12.0 },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_animation_drops_its_filters_and_transform_but_not_its_neighbors() {
+        for tail in [
+            "error('broken')",
+            "obj.effect('unknown')",
+            "obj.draw()",
+            "obj.ox=0/0",
+            "obj.effect('模糊','aspect',23)",
+            "for i=1,128 do effect() end",
+        ] {
+            let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
+            let document = document(json!({
+                "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+                "scenes":[{"id":1,"duration":60}],
+                "clips":[{"id":1,"sceneId":1,"type":"text","duration":30,"layer":0,
+                    "effects":[{"id":"text","params":{"text":"M"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=4"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":body}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=2; effect('模糊','size',4)"}}]}]
+            }));
+            let mut planner = PreviewPlanner::new(&document, None);
+            let plan = planner.build(&document, 1, 0).unwrap();
+            let layer = &plan.scene.layers[0];
+            assert_eq!(layer.transform.x, 6.0, "{tail}");
+            assert_eq!(
+                layer.effects,
+                [VisualEffect::Blur {
+                    size: 4.0,
+                    quality: 1.0
+                }],
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
     fn only_visible_animations_spend_the_shared_frame_budget() {
         let clip = |id, layer, body: &str| {
             json!({

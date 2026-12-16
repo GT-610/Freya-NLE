@@ -605,11 +605,13 @@ pub enum ScriptBufferTransfer {
 
 impl LuaUserdata for ScriptFilter {}
 
-/// Requests for the object's own stack. Named filters live in `buffer_ops`.
+/// Requests for the layer stack. Filters on loaded images live in `buffer_ops` instead.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEffectCall {
     /// `obj.effect()` with no arguments: continue with the object's own filter stack.
     ContinueStack,
+    /// An animation's input layer has no CPU image at bake time.
+    LayerFilter(ScriptFilter),
 }
 
 /// An option value kept as the script wrote it.
@@ -658,6 +660,24 @@ pub fn evaluate_script_draw(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate(body, context, budget, false)
+}
+
+/// Unlike a custom object, an animation starts with the clip's existing image.
+pub fn evaluate_script_animation(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate(body, context, budget, true)
+}
+
+fn evaluate(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+    animation: bool,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
     if context.pixels.as_ref().is_some_and(|p| !p.valid())
         || body.len() > MAX_SCRIPT_BODY_BYTES
         || !context.fps.is_finite()
@@ -687,7 +707,14 @@ pub fn evaluate_script_draw(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(&mut vm, body, context, search, budget.image_decoder);
+    let output = run_frame(
+        &mut vm,
+        body,
+        context,
+        search,
+        budget.image_decoder,
+        animation,
+    );
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
     if left <= 0 {
@@ -704,6 +731,7 @@ fn run_frame(
     context: &ScriptDrawContext<'_>,
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
+    animation: bool,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     let search = search.map(|directory| {
         directory
@@ -721,7 +749,7 @@ fn run_frame(
     vm.eval_chunk(MODULE_LOADER, "ExEdit script setup")
         .map_err(|error| runtime_error(vm, &error))?;
 
-    let state = build_state_table(vm);
+    let state = build_state_table(vm, animation);
     let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
     set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
     if let Some(decoder) = decoder {
@@ -832,7 +860,7 @@ fn run_frame(
 
 /// Host state the natives share: `resource`, `font`, `blend`, `drawtarget`, `draws`,
 /// `effects`, `options`, and the `obj` table itself. Only the natives hold it.
-fn build_state_table(vm: &mut Vm) -> Gc<Table> {
+fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
     let empty_name = Value::Str(vm.intern_str(""));
     let font = vm
         .new_table()
@@ -849,6 +877,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
     let blend = Value::Str(vm.intern_str("normal"));
     let drawtarget = Value::Str(vm.intern_str("frame"));
     let draws = Value::Table(vm.new_table().build());
+    let effects = Value::Table(vm.new_table().build());
     let options = Value::Table(vm.new_table().build());
     let buffer_ops = Value::Table(vm.new_table().build());
     vm.new_table()
@@ -857,7 +886,8 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
         .with("blend", blend)
         .with("drawtarget", drawtarget)
         .with("draws", draws)
-        .with("effects", Value::Int(0))
+        .with("animation", Value::Bool(animation))
+        .with("effects", effects)
         .with("options", options)
         .with("buffer_ops", buffer_ops)
         .build()
@@ -1138,8 +1168,18 @@ fn collect_output(
             });
         }
     }
-    if let Value::Int(count) = field(vm, state, "effects") {
-        output.effects = vec![ScriptEffectCall::ContinueStack; count as usize];
+    if let Value::Table(effects) = field(vm, state, "effects") {
+        for index in 1..=effects.len().min(MAX_EFFECTS) {
+            output.effects.push(match effects.get_int(index) {
+                Value::Bool(true) => ScriptEffectCall::ContinueStack,
+                Value::Userdata(value) => ScriptEffectCall::LayerFilter(
+                    *value
+                        .downcast::<ScriptFilter>()
+                        .ok_or(ScriptDrawError::InvalidInput)?,
+                ),
+                _ => return Err(ScriptDrawError::InvalidInput),
+            });
+        }
     }
     if let Value::Table(ops) = field(vm, state, "buffer_ops") {
         for index in 1..=ops.len().min(MAX_BUFFER_OPS) {
@@ -1979,9 +2019,10 @@ fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaEr
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
-    let Value::Int(count) = field(vm, state, "effects") else {
+    let Value::Table(effects) = field(vm, state, "effects") else {
         return Err(host_error(vm, "script host state lost"));
     };
+    let count = effects.len();
     let named = match field(vm, state, "named_effects") {
         Value::Int(n) => n,
         _ => 0,
@@ -1990,7 +2031,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         return Err(host_error(vm, "script effect limit exceeded"));
     }
     if arguments == 0 {
-        set_table_field(vm, state, "effects", Value::Int(count + 1))?;
+        table_set(vm, effects, Value::Int(count + 1), Value::Bool(true))?;
         return Ok(vm.nat_return(function, &[]));
     }
     let name = string_arg(vm, function, arguments, 0)
@@ -2019,7 +2060,17 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
     }
     let Value::Table(current) = field(vm, state, "resource") else {
-        return Err(unsupported(vm));
+        // No sprite was loaded. Only an animation can target the underlying
+        // layer, and its visual pass cannot crop or blur one axis separately.
+        if !matches!(field(vm, state, "animation"), Value::Bool(true))
+            || matches!(filter, ScriptFilter::Clip { .. })
+            || matches!(filter, ScriptFilter::Blur { aspect, .. } if aspect != 0)
+        {
+            return Err(unsupported(vm));
+        }
+        let data = vm.create_userdata(filter);
+        table_set(vm, effects, Value::Int(count + 1), data)?;
+        return Ok(vm.nat_return(function, &[]));
     };
     // Only the initial filter materializes the current resource. Chained
     // filters can reuse the private slot after earlier draws have consumed it.

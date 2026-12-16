@@ -1814,8 +1814,8 @@ impl BakePlan {
                 if animate {
                     // An ExEdit animation script mutates the object's own transform the
                     // same way, before any group control or layer nudge.
-                    animation_script_transform(
-                        &evaluated_effects,
+                    apply_animation_scripts(
+                        &mut evaluated_effects,
                         &mut transform,
                         AnimationScriptInputs {
                             clip_id: clip.clip_id,
@@ -2471,11 +2471,10 @@ struct AnimationScriptInputs {
 ///
 /// The obj table an animation script sees starts at ExEdit's animation state — offsets
 /// zero, zoom and alpha at one — and `obj.getvalue` reads the standard drawing
-/// before the chain. Only mutations accumulate. An evaluation that fails
-/// or emits draws leaves the transform untouched: the effect falls back to not
-/// applying, exactly what a placeholder did.
-fn animation_script_transform(
-    effects: &[EvaluatedEffect],
+/// before the chain. Insert visual passes at the script's own stack position.
+/// A failed evaluation must leave neither a partial transform nor filters.
+fn apply_animation_scripts(
+    effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
     inputs: AnimationScriptInputs,
     budget: &mut crate::exo::ScriptDrawBudget,
@@ -2502,10 +2501,14 @@ fn animation_script_transform(
         aspect: f64::from(transform.aspect),
         alpha: f64::from(transform.opacity),
     };
-    for effect in effects
-        .iter()
-        .filter(|effect| effect.id == "aviutl_anm_script")
-    {
+    let original = std::mem::take(effects);
+    effects.reserve(original.len());
+    for effect in original {
+        effects.push(effect);
+        let effect = effects.last().unwrap();
+        if effect.id != "aviutl_anm_script" {
+            continue;
+        }
         let value = |name| effect.params.get(name);
         let Some(body) = value("scriptBody").and_then(Value::as_str) else {
             continue;
@@ -2544,10 +2547,51 @@ fn animation_script_transform(
             layer: inputs.layer + 1,
             object_id: i64::from(inputs.clip_id),
         };
-        let Ok(output) = crate::exo::evaluate_script_draw(body, &context, budget) else {
+        let Ok(output) = crate::exo::evaluate_script_animation(body, &context, budget) else {
             continue;
         };
-        *transform = transform.with_script_animation(&output);
+        let Some(next) = transform.checked_script_animation(&output) else {
+            continue;
+        };
+        let effect_index = effect.effect_index;
+        *transform = next;
+        for call in output.effects {
+            if let crate::exo::ScriptEffectCall::LayerFilter(filter) = call {
+                effects.push(animation_filter(effect_index, filter));
+            }
+        }
+    }
+}
+
+fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
+    use crate::exo::ScriptFilter;
+    let (id, params) = match filter {
+        ScriptFilter::Blur { radius, .. } => (
+            "blur",
+            BTreeMap::from([("size".into(), Value::from(radius))]),
+        ),
+        ScriptFilter::Mosaic { size } => (
+            "mosaic",
+            BTreeMap::from([("size".into(), Value::from(size))]),
+        ),
+        ScriptFilter::Monochrome {
+            color,
+            strength,
+            preserve_luma,
+        } => (
+            "monochrome",
+            BTreeMap::from([
+                ("color".into(), Value::from(format!("#{color:06x}"))),
+                ("strength".into(), Value::from(strength * 100.0)),
+                ("preserveLuma".into(), Value::from(preserve_luma)),
+            ]),
+        ),
+        ScriptFilter::Clip { .. } => unreachable!("layer filters cannot resize the image"),
+    };
+    EvaluatedEffect {
+        effect_index,
+        id: id.into(),
+        params,
     }
 }
 
@@ -2556,15 +2600,20 @@ impl EvaluatedTransform {
     /// replaces the object's picture rather than moving it; neither that case nor
     /// an invalid numeric result may leave a partial transform behind.
     pub fn with_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Self {
+        self.checked_script_animation(output).unwrap_or(self)
+    }
+
+    fn checked_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Option<Self> {
         let m = output.transform;
         // Entrance scripts derive aspect from the two axes. At zero scale the
         // ratio can be 0/0, but it cannot change the collapsed picture.
         let valid_aspect = m.aspect.is_finite() || (m.zoom == 0.0 && m.aspect.is_nan());
         if !output.draws.is_empty()
+            || !output.buffer_ops.is_empty()
             || !valid_aspect
             || ![m.cx, m.cy, m.cz].into_iter().all(f64::is_finite)
         {
-            return self;
+            return None;
         }
         let mut next = self;
         next.x += m.ox as f32;
@@ -2591,9 +2640,9 @@ impl EvaluatedTransform {
         {
             next.scale_percent = next.scale_percent.clamp(0.0, 1.0e6);
             next.opacity = next.opacity.clamp(0.0, 1.0);
-            next
+            Some(next)
         } else {
-            self
+            None
         }
     }
 }

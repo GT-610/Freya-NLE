@@ -25,7 +25,7 @@ pub use draw::{
     ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,
     ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall,
     ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
-    evaluate_script_draw,
+    evaluate_script_animation, evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
 pub use filter::ScriptFilter;
