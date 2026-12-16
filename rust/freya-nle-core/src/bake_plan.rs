@@ -1819,6 +1819,11 @@ impl BakePlan {
                         &mut transform,
                         AnimationScriptInputs {
                             clip_id: clip.clip_id,
+                            // Logical dimensions exclude our transparent raster padding.
+                            object_size: shape
+                                .as_ref()
+                                .map(|s| (s.width.round() as u32, s.height.round() as u32))
+                                .unwrap_or_default(),
                             layer: clip.layer,
                             frame: relative_frame,
                             duration_frames: clip.duration_frames,
@@ -2455,6 +2460,7 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 #[derive(Debug, Clone)]
 struct AnimationScriptInputs {
     clip_id: i32,
+    object_size: (u32, u32),
     layer: i32,
     frame: i32,
     duration_frames: i32,
@@ -2547,7 +2553,9 @@ fn apply_animation_scripts(
             layer: inputs.layer + 1,
             object_id: i64::from(inputs.clip_id),
         };
-        let Ok(output) = crate::exo::evaluate_script_animation(body, &context, budget) else {
+        let Ok(output) =
+            crate::exo::evaluate_script_frame(body, &context, budget, Some(inputs.object_size))
+        else {
             continue;
         };
         let Some(next) = transform.checked_script_animation(&output) else {
@@ -2584,6 +2592,21 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("color".into(), Value::from(format!("#{color:06x}"))),
                 ("strength".into(), Value::from(strength * 100.0)),
                 ("preserveLuma".into(), Value::from(preserve_luma)),
+            ]),
+        ),
+        ScriptFilter::DiagonalClip {
+            center,
+            angle,
+            width,
+            blur,
+        } => (
+            "aviutl_diagonal_clip",
+            BTreeMap::from([
+                ("centerX".into(), Value::from(center[0])),
+                ("centerY".into(), Value::from(center[1])),
+                ("angle".into(), Value::from(angle)),
+                ("width".into(), Value::from(width)),
+                ("blur".into(), Value::from(blur)),
             ]),
         ),
         ScriptFilter::Clip { .. } => unreachable!("layer filters cannot resize the image"),

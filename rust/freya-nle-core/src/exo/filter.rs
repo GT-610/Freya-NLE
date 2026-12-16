@@ -24,6 +24,12 @@ pub enum ScriptFilter {
     Mosaic {
         size: u32,
     },
+    DiagonalClip {
+        center: [f32; 2],
+        angle: f32,
+        width: f32,
+        blur: f32,
+    },
 }
 
 impl ScriptFilter {
@@ -46,6 +52,12 @@ impl ScriptFilter {
                 bottom: 0,
             },
             "mosaic" => Self::Mosaic { size: 10 },
+            "diagonal_clipping" => Self::DiagonalClip {
+                center: [0.0; 2],
+                angle: 0.0,
+                width: 0.0,
+                blur: 0.0,
+            },
             _ => return None,
         })
     }
@@ -91,6 +103,11 @@ impl ScriptFilter {
             (Self::Clip { right, .. }, "right") => *right = value as u32,
             (Self::Clip { bottom, .. }, "bottom") => *bottom = value as u32,
             (Self::Mosaic { size }, "size") => *size = (value as u32).max(1),
+            (Self::DiagonalClip { center, .. }, "centerX") => center[0] = value as f32,
+            (Self::DiagonalClip { center, .. }, "centerY") => center[1] = value as f32,
+            (Self::DiagonalClip { angle, .. }, "angle") => *angle = (value % 360.0) as f32,
+            (Self::DiagonalClip { width, .. }, "width") => *width = value as f32,
+            (Self::DiagonalClip { blur, .. }, "blur") => *blur = value.max(0.0) as f32,
             _ => return false,
         }
         true
@@ -103,6 +120,14 @@ impl ScriptFilter {
             radius * (100 + aspect.min(0)) as u32 / 100,
             radius * (100 - aspect.max(0)) as u32 / 100,
         )
+    }
+
+    /// Unit normal towards the retained half-plane in image coordinates:
+    /// zero degrees cuts the bottom, 90 cuts the left. Snap cardinal axes so
+    /// a hard cut through a pixel centre doesn't change sides along a row.
+    pub fn clip_normal(angle: f32) -> [f32; 2] {
+        let (s, c) = angle.to_radians().sin_cos();
+        [s, -c].map(|v| if v.abs() < 1e-6 { 0.0 } else { v })
     }
 
     /// Known image sizes must change before Lua reads obj.w/obj.h again.

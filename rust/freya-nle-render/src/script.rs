@@ -1196,6 +1196,37 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_clip_respects_exedit_axes_signed_bands_and_centered_feather() {
+        let text = text_rasterizer();
+        let render = |call: &str| {
+            let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 6,
+                height: 4,
+                rgba: [255, 0, 0, 128].repeat(24),
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (6, 4), &text, 0.0).unwrap()
+        };
+        let frame = render("effect('斜向裁剪','中心Y',1,'模糊',2)");
+        assert_eq!(
+            [0, 1, 2, 3].map(|y| pixel(&frame, 2, y)[3]),
+            [128, 128, 96, 32]
+        );
+        assert_eq!(pixel(&frame, 2, 3), [255, 0, 0, 32]);
+        for (width, expected) in [
+            (0, [0, 0, 0, 128, 128, 128]),
+            (2, [0, 0, 128, 128, 0, 0]),
+            (-2, [128, 128, 0, 0, 128, 128]),
+        ] {
+            let frame = render(&format!(
+                "effect('斜めクリッピング','角度',90,'幅',{width})"
+            ));
+            assert_eq!([0, 1, 2, 3, 4, 5].map(|x| pixel(&frame, x, 1)[3]), expected);
+        }
+    }
+
+    #[test]
     fn mosaic_averages_premultiplied_blocks_including_the_partial_edge() {
         let mut plan =
             script_plan("local p=getpixeldata(); putpixeldata(p); effect('モザイク','サイズ',2)");

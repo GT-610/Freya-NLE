@@ -820,6 +820,17 @@ fn layer_visual_effects(
                 strength: evaluated_effect_number(effect, "maskStrength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
             }),
+            "aviutl_diagonal_clip" => Some(VisualEffect::ExEditDiagonalClip {
+                center: [
+                    evaluated_effect_number(effect, "centerX", 0.0),
+                    evaluated_effect_number(effect, "centerY", 0.0),
+                ],
+                normal: freya_nle_core::exo::ScriptFilter::clip_normal(evaluated_effect_number(
+                    effect, "angle", 0.0,
+                )),
+                width: evaluated_effect_number(effect, "width", 0.0),
+                blur: evaluated_effect_number(effect, "blur", 0.0),
+            }),
             "diagonal_clipping" => Some(VisualEffect::DiagonalClipping {
                 center: [
                     evaluated_effect_number(effect, "centerX", 0.0),
@@ -1894,6 +1905,31 @@ mod tests {
             .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn diagonal_clip_uses_the_shapes_own_unscaled_dimensions() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,
+                "effects":[
+                    {"id":"rect","params":{"sizeW":80,"sizeH":40}},
+                    {"id":"transform","params":{"scale":150}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('斜向裁剪','中心X',obj.w/2-3,'中心Y',-obj.h/2,'角度',270,'宽',-5,'模糊',6)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let plan = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(
+            plan.scene.layers[0].effects,
+            [VisualEffect::ExEditDiagonalClip {
+                center: [37.0, -20.0],
+                normal: [-1.0, 0.0],
+                width: -5.0,
+                blur: 6.0,
+            }]
+        );
     }
 
     #[test]

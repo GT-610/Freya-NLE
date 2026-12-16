@@ -130,6 +130,12 @@ pub enum VisualEffect {
         width: f32,
         blur: f32,
     },
+    ExEditDiagonalClip {
+        center: [f32; 2],
+        normal: [f32; 2],
+        width: f32,
+        blur: f32,
+    },
     Raster {
         width: f32,
         height: f32,
@@ -516,6 +522,18 @@ impl VisualEffect {
                 values[1] = kind as f32;
                 values[2] = f32::from(u8::from(invert));
                 values[3] = strength;
+            }
+            Self::ExEditDiagonalClip {
+                center,
+                normal,
+                width,
+                blur,
+            } => {
+                values[0] = 42.0;
+                values[1..3].copy_from_slice(&center);
+                values[3] = width;
+                values[4..6].copy_from_slice(&normal);
+                values[6] = blur;
             }
             Self::DiagonalClipping {
                 center,

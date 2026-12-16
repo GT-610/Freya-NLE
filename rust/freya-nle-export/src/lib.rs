@@ -1008,7 +1008,7 @@ mod tests {
                 "clips": [{"id":1,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":0,
                     "effects":[
                         {"id":"aviutl_script","params":{"scriptBody":"obj.load('figure','\u5186',0xffffff,48)"}},
-                        {"id":"aviutl_anm_script","params":{"scriptBody":"local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false)"}}
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false); effect('Diagonal clipping','centerY',8,'blur',4)"}}
                     ]}]
             }"#,
         ).unwrap().snapshot();
@@ -1058,6 +1058,16 @@ mod tests {
         }
         let preview = manager.preview.read_rgba().unwrap();
         assert_eq!(&preview[center..center + 4], &[0, 255, 0, 255]);
+        let green = |y: usize| preview[(y * 64 + 32) * 4 + 1];
+        // Readback includes the opaque compositor background (green = 0.017).
+        for (row, coverage) in (37..=42).zip([1.0f32, 0.875, 0.625, 0.375, 0.125, 0.0]) {
+            let expected = (255.0 * (coverage + (1.0 - coverage) * 0.017)).round() as u8;
+            assert!(
+                green(row).abs_diff(expected) <= 1,
+                "row {row}: {}",
+                green(row)
+            );
+        }
         let mut decoder = freya_nle_media::VideoDecoder::open(&path).unwrap();
         for (frame, expected) in [(0, [255u8, 0, 0]), (3, [0, 255, 0])] {
             let decoded = decoder.decode_at(f64::from(frame) / 24.0).unwrap();

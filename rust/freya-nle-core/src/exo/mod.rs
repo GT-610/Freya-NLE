@@ -20,6 +20,7 @@ mod motion;
 mod script;
 mod track;
 
+pub(crate) use draw::evaluate as evaluate_script_frame;
 pub use draw::{
     MAX_SCRIPT_BODY_BYTES, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
     ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,

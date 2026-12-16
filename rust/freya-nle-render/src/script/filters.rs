@@ -51,6 +51,39 @@ pub(super) fn apply(
                 }
             }
         }
+        ScriptFilter::DiagonalClip {
+            center,
+            angle,
+            width,
+            blur,
+        } => {
+            let [nx, ny] = ScriptFilter::clip_normal(angle);
+            let x0 = 0.5 - w as f32 * 0.5 - center[0];
+            let y0 = 0.5 - h as f32 * 0.5 - center[1];
+            for (y, row) in image
+                .data_mut()
+                .chunks_exact_mut(4 * w as usize)
+                .enumerate()
+            {
+                let dy = (y0 + y as f32) * ny;
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let d = (x0 + x as f32) * nx + dy;
+                    let edge = if width == 0.0 {
+                        d
+                    } else {
+                        width.signum() * (width.abs() * 0.5 - d.abs())
+                    };
+                    let coverage = if blur > 0.0 {
+                        (0.5 + edge / blur).clamp(0.0, 1.0)
+                    } else {
+                        f32::from(edge >= 0.0)
+                    };
+                    for channel in pixel {
+                        *channel = (f32::from(*channel) * coverage).round() as u8;
+                    }
+                }
+            }
+        }
         ScriptFilter::Clip { left, top, .. } => {
             let mut dest = new_buffer(w, h, bytes)?;
             copy_rows(&image, &mut dest, (left, top), (0, 0), (w, h));

@@ -541,13 +541,63 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 377
-                && animation_draw_free >= 195
+            evaluated >= 387
+                && animation_draw_free >= 201
                 && animation_mutations >= 43
-                && filtered_animations >= 4,
+                && filtered_animations >= 10,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_blinds_emit_four_ordered_negative_width_cuts() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        freya_nle_core::exo::TextEncoding::from_legacy_code_page(936),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+        [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
+        [0.1]\n_name=动画效果\nname=中心百叶窗@动画效果2\ntrack0=8\ntrack1=10\ntrack2=5\n\
+        [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    assert_eq!(outcome.report.scripts, 1, "{:?}", outcome.report);
+    project.clips = outcome.clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(0);
+    let cuts = frame.layers[0]
+        .effects
+        .iter()
+        .filter(|e| e.id == "aviutl_diagonal_clip")
+        .map(|e| {
+            (
+                e.params["angle"].as_f64().unwrap(),
+                e.params["width"].as_f64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cuts,
+        [(5.0, -10.0), (50.0, -10.0), (95.0, -10.0), (140.0, -10.0)]
+    );
 }
 
 #[test]

@@ -655,6 +655,19 @@ fn apply_visual_effects(
                 }
                 color *= alpha_factor;
             }
+            case 42u: {
+                // ExEdit uses a centred feather and negative width cuts a slot.
+                let d = dot((uv - 0.5) * target_size - first.yz, second.xy);
+                var edge = d;
+                if first.w != 0.0 {
+                    edge = sign(first.w) * (abs(first.w) * 0.5 - abs(d));
+                }
+                var coverage = step(0.0, edge);
+                if second.z > 0.0 {
+                    coverage = clamp(0.5 + edge / second.z, 0.0, 1.0);
+                }
+                color.a *= coverage;
+            }
             case 16u: {
                 var pixel = uv * target_size;
                 let angle = radians(second.x);

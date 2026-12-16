@@ -660,7 +660,7 @@ pub fn evaluate_script_draw(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, false)
+    evaluate(body, context, budget, None)
 }
 
 /// Unlike a custom object, an animation starts with the clip's existing image.
@@ -669,14 +669,14 @@ pub fn evaluate_script_animation(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, true)
+    evaluate(body, context, budget, Some((0, 0)))
 }
 
-fn evaluate(
+pub(crate) fn evaluate(
     body: &str,
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
-    animation: bool,
+    layer_size: Option<(u32, u32)>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     if context.pixels.as_ref().is_some_and(|p| !p.valid())
         || body.len() > MAX_SCRIPT_BODY_BYTES
@@ -713,7 +713,7 @@ fn evaluate(
         context,
         search,
         budget.image_decoder,
-        animation,
+        layer_size,
     );
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
@@ -731,7 +731,7 @@ fn run_frame(
     context: &ScriptDrawContext<'_>,
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
-    animation: bool,
+    layer_size: Option<(u32, u32)>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     let search = search.map(|directory| {
         directory
@@ -749,7 +749,7 @@ fn run_frame(
     vm.eval_chunk(MODULE_LOADER, "ExEdit script setup")
         .map_err(|error| runtime_error(vm, &error))?;
 
-    let state = build_state_table(vm, animation);
+    let state = build_state_table(vm, layer_size.is_some());
     let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
     set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
     if let Some(decoder) = decoder {
@@ -771,6 +771,12 @@ fn run_frame(
         }
     }
     let obj = build_obj_table(vm, context, state);
+    if let Some((width, height)) = layer_size {
+        set_table_field(vm, obj, "w", Value::Int(width.into()))
+            .map_err(|e| runtime_error(vm, &e))?;
+        set_table_field(vm, obj, "h", Value::Int(height.into()))
+            .map_err(|e| runtime_error(vm, &e))?;
+    }
     set_table_field(vm, state, "obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
     vm.set_global("obj", Value::Table(obj))
@@ -2052,7 +2058,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             Value::Bool(b) => f64::from(b),
             value => number_of(value).ok_or_else(|| unsupported(vm))?,
         };
-        if !filter.set(mapping, &key, value) {
+        if !(value as f32).is_finite() || !filter.set(mapping, &key, value) {
             return Err(unsupported_error(
                 vm,
                 &format!("obj.effect({name:?}, {key:?})"),
