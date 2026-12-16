@@ -1118,6 +1118,7 @@ mod tests {
 
     fn script_plan(body: &str) -> ScriptRenderPlan {
         ScriptRenderPlan {
+            options: Default::default(),
             saving: false,
             script_name: "snapshot".into(),
             body: body.into(),
@@ -1608,6 +1609,7 @@ mod tests {
     fn pixel_retry_snapshots_draws_and_transfers_in_order() {
         use freya_nle_core::exo::{ScriptDrawContext, evaluate_script_draw};
         let mut ctx = ScriptDrawContext {
+            options: Default::default(),
             saving: false,
             camera: None,
             script_name: String::new(),
@@ -1937,6 +1939,7 @@ mod tests {
         image.save(&path).expect("png encodes");
         std::fs::write(dir.join("bad.png"), b"not an image").unwrap();
         let ctx = freya_nle_core::exo::ScriptDrawContext {
+            options: Default::default(),
             saving: false,
             camera: None,
             script_name: String::new(),

@@ -223,6 +223,7 @@ fn hash_color(color: freya_nle_core::api::RgbaColor, hasher: &mut DefaultHasher)
 }
 
 fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
+    plan.options.hash(hasher);
     plan.saving.hash(hasher);
     plan.script_name.hash(hasher);
     plan.body.hash(hasher);
@@ -1130,6 +1131,7 @@ mod tests {
                 clip_id: 3,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
+                        options: Default::default(),
                         saving: false,
                         script_name: "uf_test".to_owned(),
                         body: "obj.load(\"figure\",\"円\",0xff0000,30)\nlocal d,w=getpixeldata(); d[(30*w+30)*4+2]=255; putpixeldata(d)\nobj.ox = offset"
@@ -1258,6 +1260,7 @@ mod tests {
                 clip_id: 3,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
+                        options: Default::default(),
                         saving: false,
                         script_name: "uf_test".to_owned(),
                         body: String::new(),
@@ -1303,6 +1306,7 @@ mod tests {
                 clip_id: 4,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
+                        options: Default::default(),
                         saving: false,
                         script_name: "uf_missing".to_owned(),
                         body: "return obj.getvalue(\"zoom\") + 100".to_owned(),

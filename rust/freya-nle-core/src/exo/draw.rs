@@ -338,9 +338,41 @@ impl ScriptCamera {
     }
 }
 
+/// Immutable filter list shared by the object's scripts, before any of them
+/// expand to render passes. Enabled indices address the same list.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ScriptStack {
+    pub names: Vec<String>,
+    pub enabled: Vec<usize>,
+    pub positions: Vec<usize>,
+}
+
+/// A standalone script has no neighbouring filters.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct ScriptOptions {
+    pub(crate) stack: Arc<ScriptStack>,
+    pub(crate) effect_index: usize,
+}
+
+impl LuaUserdata for ScriptOptions {}
+
+impl ScriptOptions {
+    fn neighbour(&self, offset: isize, skip: bool) -> Option<&str> {
+        let position = *self.stack.positions.get(self.effect_index)?;
+        let target = if skip {
+            let active = self.stack.enabled.binary_search(&position).ok()?;
+            *self.stack.enabled.get(active.checked_add_signed(offset)?)?
+        } else {
+            position.checked_add_signed(offset)?
+        };
+        self.stack.names.get(target).map(String::as_str)
+    }
+}
+
 /// Inputs for one frame of one custom object.
 #[derive(Debug)]
 pub struct ScriptDrawContext<'a> {
+    pub options: ScriptOptions,
     /// True for output frames, false in interactive preview.
     pub saving: bool,
     /// The scene camera covering this layer, if one is active.
@@ -1004,7 +1036,16 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .map_or(Value::Nil, Value::Table);
     let curve_table = build_curve_host(vm, context.base);
     let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
-    let getoption = vm.native_with(getoption, Box::new([state_arg, Value::Table(camera)]));
+    let options = vm.create_userdata(context.options.clone());
+    let getoption = vm.native_with(
+        getoption,
+        Box::new([
+            options,
+            Value::Table(camera),
+            script_name,
+            Value::Int(i64::from(context.camera.is_some())),
+        ]),
+    );
     let pixel_arg = match context.pixels {
         Some(ref pixels) => {
             let data = PixelData::new(vm, state, pixels.clone());
@@ -1874,15 +1915,12 @@ impl LuaUserdata for PixelData {
     }
 }
 
-/// `obj.getoption(name)`: reads the object's runtime options.
-///
-/// `camera_param` reports the scene camera covering this layer as a table — the
-/// distance and billboarding scripts read it — and `script_name`/`section_num`
-/// answer the identity queries the tracking scripts use to detect their own filter
-/// position. Everything else needs state the runtime does not carry and fails as
-/// unsupported rather than inventing a value.
+/// Read the original stack, not fields a script may have overwritten on `obj`.
 fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    let state = host_state(vm, function)?;
+    let Value::Userdata(data) = vm.nat_upval(function, 0) else {
+        return Err(host_error(vm, "script options lost"));
+    };
+    let options = data.downcast::<ScriptOptions>().expect("host options");
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.getoption expects an option name"))?;
     match name.as_str() {
@@ -1890,18 +1928,26 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             let camera = vm.nat_upval(function, 1);
             Ok(vm.nat_return(function, &[camera]))
         }
+        "camera_mode" => {
+            let mode = vm.nat_upval(function, 3);
+            Ok(vm.nat_return(function, &[mode]))
+        }
+        // The renderer runs one whole image (index=0, num=1), never a
+        // per-character invocation or an ExEdit settings-dialog overlay.
+        "gui" | "multi_object" => Ok(vm.nat_return(function, &[Value::Bool(false)])),
         "script_name" => {
-            // The script's own name is the object's stored identifier; a neighbour
-            // query (a position argument) needs the filter stack, which the
-            // standalone evaluation does not carry.
-            if !vm.nat_arg(function, arguments, 1).is_nil() {
-                return Err(unsupported_error(
-                    vm,
-                    "obj.getoption(\"script_name\", position)",
-                ));
-            }
-            let obj = obj_table(vm, state)?;
-            let script = field(vm, obj, "script_name");
+            let offset = match vm.nat_arg(function, arguments, 1) {
+                Value::Nil => 0,
+                v => number_of(v).filter(|v| v.fract() == 0.0).ok_or_else(|| {
+                    unsupported_error(vm, "obj.getoption(\"script_name\", position)")
+                })? as isize,
+            };
+            let script = if offset == 0 {
+                vm.nat_upval(function, 2)
+            } else {
+                let skip = bool_arg(vm, function, arguments, 2).unwrap_or(false);
+                Value::Str(vm.intern_str(options.neighbour(offset, skip).unwrap_or_default()))
+            };
             Ok(vm.nat_return(function, &[script]))
         }
         "section_num" => {
@@ -2669,6 +2715,7 @@ mod tests {
 
     fn context() -> ScriptDrawContext<'static> {
         ScriptDrawContext {
+            options: Default::default(),
             saving: false,
             module_dir: None,
             module_root: None,
@@ -3511,6 +3558,11 @@ mod tests {
             assert(cam.x == 12 and cam.y == -8 and cam.z == 900)
             assert(cam.tx == 1 and cam.tz == 3 and cam.fov == 30)
             assert(obj.getoption("script_name") == "test@sample")
+            obj.script_name = "changed"
+            assert(getoption("script_name",0,true) == "test@sample")
+            assert(getoption("script_name",-1)=="" and getoption("script_name",1e100,true)=="")
+            assert(getoption("camera_mode") ~= 0)
+            assert(getoption("gui")==false and getoption("multi_object")==false)
             assert(obj.getoption("section_num") == 1)
             obj.load("figure", "円", 0xffffff, 10)
             "#,
@@ -3526,6 +3578,7 @@ mod tests {
             r#"
             local cam = obj.getoption("camera_param")
             assert(next(cam) == nil)
+            assert(getoption("camera_mode") == 0)
             obj.load("figure", "円", 0xffffff, 10)
             "#,
             &context(),
@@ -3537,9 +3590,8 @@ mod tests {
     #[test]
     fn unsupported_getoption_queries_fail_by_name() {
         for body in [
-            "obj.getoption(\"gui\")",
-            "obj.getoption(\"multi_object\")",
-            "obj.getoption(\"script_name\", 1)",
+            "obj.getoption(\"unknown\")",
+            "obj.getoption(\"script_name\", 1.5)",
             "obj.getoption(\"track_mode\", \"vx\")",
         ] {
             let error = evaluate(body).unwrap_err();

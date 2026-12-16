@@ -297,6 +297,7 @@ pub struct RenderLayerPlan {
 /// draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptRenderPlan {
+    pub options: crate::exo::ScriptOptions,
     pub saving: bool,
     /// Display name of the script entry, for error reports.
     pub script_name: String,
@@ -354,6 +355,7 @@ impl ScriptRenderPlan {
     /// The evaluation context for this frame; `evaluate` and the pixel retry share it.
     fn context(&self) -> crate::exo::ScriptDrawContext<'_> {
         crate::exo::ScriptDrawContext {
+            options: self.options.clone(),
             saving: self.saving,
             base: self.base.as_ref(),
             camera: self.camera,
@@ -934,6 +936,39 @@ struct EvaluatedGroupControl {
 }
 
 impl CachedClip {
+    fn script_stack(&self) -> Arc<crate::exo::ScriptStack> {
+        // The importer stores [drawing, effects..., object]. Lua indexes
+        // [object, effects..., drawing], including disabled and native slots.
+        let mut entries: Vec<_> = self.effects.iter().enumerate().collect();
+        entries.sort_by_key(|(_, effect)| {
+            if effect.id == self.clip_type {
+                0
+            } else if effect.id == "transform" {
+                2
+            } else {
+                1
+            }
+        });
+        let mut stack = crate::exo::ScriptStack {
+            positions: vec![0; entries.len()],
+            ..Default::default()
+        };
+        for (position, (index, effect)) in entries.into_iter().enumerate() {
+            stack.positions[index] = position;
+            if effect.enabled {
+                stack.enabled.push(position);
+            }
+            let name = match effect.id.as_str() {
+                "aviutl_anm_script" | "aviutl_script" | "aviutl.exo.placeholder" => {
+                    effect.params.get("exoScript").and_then(Value::as_str)
+                }
+                _ => None,
+            };
+            stack.names.push(name.unwrap_or_default().to_owned());
+        }
+        Arc::new(stack)
+    }
+
     fn from_document(clip: &ClipDocument, fps: f64) -> Self {
         let audio_plugins = clip
             .audio_plugins
@@ -1799,6 +1834,7 @@ impl BakePlan {
                 let animate = runnable("aviutl_anm_script").is_some();
                 let custom =
                     runnable("aviutl_script").filter(|_| clip.clip_type == "aviutl_script");
+                let stack = std::cell::LazyCell::new(|| clip.script_stack());
                 let curves = std::cell::LazyCell::new(|| {
                     Arc::new(script_base_curve(self, index, active_transform))
                 });
@@ -1808,6 +1844,7 @@ impl BakePlan {
                     script_render_plan(
                         effect,
                         &ScriptPlanInputs {
+                            stack: Arc::clone(&stack),
                             saving: self.saving,
                             layer: clip.layer,
                             clip_id: clip.clip_id,
@@ -1828,6 +1865,7 @@ impl BakePlan {
                         &mut evaluated_effects,
                         &mut transform,
                         AnimationScriptInputs {
+                            stack: Arc::clone(&stack),
                             saving: self.saving,
                             clip_id: clip.clip_id,
                             // Logical dimensions exclude our transparent raster padding.
@@ -2470,6 +2508,7 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 /// Facts an animation script evaluation needs.
 #[derive(Debug, Clone)]
 struct AnimationScriptInputs {
+    stack: Arc<crate::exo::ScriptStack>,
     saving: bool,
     clip_id: i32,
     object_size: (u32, u32),
@@ -2537,6 +2576,10 @@ fn apply_animation_scripts(
         let dialog = value("scriptDialog").and_then(Value::as_str);
         let (tracks, checks) = script_values_at_frame(effect);
         let context = crate::exo::ScriptDrawContext {
+            options: crate::exo::ScriptOptions {
+                stack: inputs.stack.clone(),
+                effect_index: effect.effect_index,
+            },
             saving: inputs.saving,
             base: Some(&base),
             camera: inputs.camera,
@@ -2825,6 +2868,7 @@ impl EvaluatedTransform {
 /// signature small.
 #[derive(Debug, Clone)]
 struct ScriptPlanInputs {
+    stack: Arc<crate::exo::ScriptStack>,
     saving: bool,
     layer: i32,
     clip_id: i32,
@@ -2866,6 +2910,10 @@ fn script_render_plan(effect: &EvaluatedEffect, inputs: &ScriptPlanInputs) -> Sc
     })
     .collect();
     ScriptRenderPlan {
+        options: crate::exo::ScriptOptions {
+            stack: inputs.stack.clone(),
+            effect_index: effect.effect_index,
+        },
         saving: inputs.saving,
         script_name,
         body,
@@ -4767,6 +4815,38 @@ mod tests {
             .evaluate(&crate::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn script_names_follow_exedit_positions_even_after_an_animation_inserts_passes() {
+        let input = serde_json::to_vec(&json!({
+            "fps":30,"width":640,"height":360,
+            "clips":[{"id":1,"layer":1,"type":"aviutl_script","startFrame":0,"durationFrames":60,
+                "effects":[
+                    {"id":"transform","known":true},
+                    {"id":"aviutl_anm_script","known":true,"params":{"exoScript":"first","scriptBody":"assert(getoption('script_name',-1)=='dot'); effect('Invert','flipY',true); obj.ox=1"}},
+                    {"id":"aviutl_anm_script","known":true,"enabled":false,"params":{"exoScript":"off","scriptBody":"obj.ox=50"}},
+                    {"id":"aviutl_anm_script","known":true,"params":{"exoScript":"last","scriptBody":"local n=function(i,s) return getoption('script_name',i,s) end; assert(n(-1)=='off' and n(-1,true)=='first' and n(-2,true)=='dot' and n(1,true)=='' and n(2)=='tail' and n(3)==''); obj.ox=4"}},
+                    {"id":"blur","known":true},
+                    {"id":"aviutl_anm_script","known":true,"params":{"exoScript":"tail"}},
+                    {"id":"aviutl_script","known":true,"params":{"exoScript":"dot","scriptBody":"assert(getoption('script_name',1)=='first' and getoption('script_name',2,false)=='off' and getoption('script_name',2,true)=='last'); obj.oy=3"}}
+                ]}]
+        })).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let layer = &frame.layers[0];
+        assert_eq!(layer.transform.x, 5.0);
+        assert_eq!(
+            layer
+                .script
+                .as_ref()
+                .unwrap()
+                .evaluate(&Default::default())
+                .unwrap()
+                .transform
+                .oy,
+            3.0
+        );
     }
 
     #[test]

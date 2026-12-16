@@ -411,6 +411,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
             let mut context = freya_nle_core::exo::ScriptDrawContext {
+                options: Default::default(),
                 saving: false,
                 base: Some(&base),
                 camera: None,
