@@ -38,6 +38,7 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditColorCorrection([f32; 5]),
     ExEditGradient(freya_nle_core::exo::ScriptGradient),
     Fade {
         opacity: f32,
@@ -363,6 +364,10 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditColorCorrection(coefficients) => {
+                values[0] = 45.0;
+                values[1..6].copy_from_slice(&coefficients);
+            }
             Self::ExEditGradient(g) => {
                 let [start, end] = g.stops();
                 values[0] = 44.0;

@@ -502,6 +502,28 @@ fn apply_visual_effects(
                 }
                 color = vec4<f32>(mix(color.rgb, gray, first.y), color.a);
             }
+            case 45u: {
+                // Classic ExEdit adjusts 12-bit Y and the two signed colour
+                // differences. Its hue rotation uses the larger component,
+                // not the Euclidean length, as the new radius.
+                let y = dot(color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                var c = round((color.br - y) * vec2<f32>(4096.0 / 1.772, 4096.0 / 1.402));
+                let radius = max(abs(c.x), abs(c.y));
+                if second.x != 0.0 && radius > 0.0 {
+                    let phase = trunc(atan2(c.y, c.x) * 10430.37835) + second.x;
+                    let angle = phase * 0.000095873799;
+                    c = trunc(vec2<f32>(cos(angle), sin(angle)) * radius);
+                }
+                c = floor(c * first.w / 256.0);
+                var light = floor(round(y * 4096.0) * first.z / 256.0) + first.y;
+                if second.y > 0.5 {
+                    let roll = min(1.0 + light / 1024.0, 3.0 - light / 4096.0);
+                    c = floor(c * clamp(roll, 0.0, 1.0));
+                    light = clamp(light, 0.0, 8192.0);
+                }
+                let delta = vec3<f32>(1.402 * c.y, -0.344136 * c.x - 0.714136 * c.y, 1.772 * c.x);
+                color = vec4<f32>((light + delta) / 4096.0, color.a);
+            }
             case 3u: {
                 var hsl = effect_rgb_to_hsl(color.rgb);
                 hsl.x = fract(hsl.x + first.w / 360.0);

@@ -58,8 +58,41 @@ impl ScriptGradient {
     }
 }
 
+/// ExEdit's five colour tracks are in tenths of a percent or degree.
+/// The host computes the same fixed-point scales for the CPU and GPU paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptColorCorrection {
+    brightness: i32,
+    contrast: i32,
+    hue: i32,
+    lightness: i32,
+    saturation: i32,
+    saturate: bool,
+}
+
+impl ScriptColorCorrection {
+    /// Y offset (12 fractional bits), Y and C scales (8 fractional bits),
+    /// hue in 1/65536 turns, and the highlight/shadow roll-off switch.
+    pub fn coefficients(self) -> [f32; 5] {
+        let contrast = self.contrast.clamp(0, 2000) * 256 / 1000;
+        let adjustment = contrast - 256;
+        let offset =
+            (self.brightness.clamp(0, 2000) * 4096 / 1000 - 4096) * contrast / 256 - 8 * adjustment;
+        let scale =
+            |track: i32| (track.clamp(0, 2000) * 256 / 1000 + adjustment).clamp(0, 512) as f32;
+        [
+            offset as f32,
+            scale(self.lightness),
+            scale(self.saturation),
+            ((self.hue % 3600) * 65536 / 3600) as f32,
+            f32::from(self.saturate),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    ColorCorrection(ScriptColorCorrection),
     Gradient(ScriptGradient),
     Blur {
         radius: u32,
@@ -98,6 +131,14 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "color_correction" => Self::ColorCorrection(ScriptColorCorrection {
+                brightness: 1000,
+                contrast: 1000,
+                hue: 0,
+                lightness: 1000,
+                saturation: 1000,
+                saturate: false,
+            }),
             "gradient" => Self::Gradient(ScriptGradient {
                 center: [0.0; 2],
                 angle: 0.0,
@@ -164,6 +205,18 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::ColorCorrection(c), name) => {
+                let track = (value.clamp(0.0, 200.0) * 10.0).round() as i32;
+                match name {
+                    "brightness" => c.brightness = track,
+                    "contrast" => c.contrast = track,
+                    "lightness" => c.lightness = track,
+                    "saturation" => c.saturation = track,
+                    "hue" => c.hue = (value.clamp(-3600.0, 3600.0) * 10.0).round() as i32,
+                    "饱和化" | "飽和する" | "saturate" => c.saturate = value != 0.0,
+                    _ => return false,
+                }
+            }
             (Self::Gradient(g), "centerX") => g.center[0] = value as f32,
             (Self::Gradient(g), "centerY") => g.center[1] = value as f32,
             (Self::Gradient(g), "angle") => g.angle = (value % 360.0) as f32,

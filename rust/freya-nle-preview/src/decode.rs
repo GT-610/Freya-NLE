@@ -991,6 +991,9 @@ mod tests {
         };
         let original = render("", "");
         for body in [
+            "effect('色调修正','色相',-72.3,'色度',130,'发光度',80,'对比度',120,'亮度',110)",
+            "effect('色調補正','明るさ',43,'飽和する',1)",
+            "effect('Color correction','saturation',0)",
             "effect('渐变','color',0xff0000,'color2',0x0000ff,'宽',9,'中心X',1,'角度',-30)",
             "effect('渐变','color',0xffff00,'no_color2',1,'宽',7,'type',1,'强度',70,'blend',5)",
             "effect('渐变','color',0x202020,'color2',0xffffff,'宽',9,'blend',8)",

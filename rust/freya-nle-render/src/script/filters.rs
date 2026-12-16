@@ -29,6 +29,7 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
         ScriptFilter::Gradient(g) => gradient(&mut image, g),
         ScriptFilter::Monochrome {
             color,
@@ -175,6 +176,45 @@ pub(super) fn apply(
         }
     }
     Ok(Some(image))
+}
+
+fn correct_color(image: &mut Pixmap, [offset, y_scale, c_scale, hue, saturate]: [f32; 5]) {
+    if [offset, y_scale, c_scale, hue] == [0.0, 256.0, 256.0, 0.0] {
+        return;
+    }
+    const TURN: f32 = 65536.0 / std::f32::consts::TAU;
+    for p in image.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = f32::from(p[3]);
+        if alpha == 0.0 {
+            continue;
+        }
+        let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / alpha);
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        let mut cb = ((b - y) * (4096.0 / 1.772)).round();
+        let mut cr = ((r - y) * (4096.0 / 1.402)).round();
+        if hue != 0.0 {
+            let radius = cb.abs().max(cr.abs());
+            let phase = (cr.atan2(cb) * TURN).trunc() + hue;
+            let (s, c) = (phase / TURN).sin_cos();
+            cb = (radius * c).trunc();
+            cr = (radius * s).trunc();
+        }
+        let mut light = ((y * 4096.0).round() * y_scale / 256.0).floor() + offset;
+        cb = (cb * c_scale / 256.0).floor();
+        cr = (cr * c_scale / 256.0).floor();
+        if saturate != 0.0 {
+            let roll = (1.0 + light / 1024.0)
+                .min(3.0 - light / 4096.0)
+                .clamp(0.0, 1.0);
+            cb = (cb * roll).floor();
+            cr = (cr * roll).floor();
+            light = light.clamp(0.0, 8192.0);
+        }
+        let delta = [1.402 * cr, -0.344136 * cb - 0.714136 * cr, 1.772 * cb];
+        for (channel, d) in p.iter_mut().zip(delta) {
+            *channel = (((light + d) / 4096.0).clamp(0.0, 1.0) * alpha).round() as u8;
+        }
+    }
 }
 
 fn gradient(image: &mut Pixmap, g: freya_nle_core::exo::ScriptGradient) {

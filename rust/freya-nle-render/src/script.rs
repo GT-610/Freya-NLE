@@ -1196,6 +1196,37 @@ mod tests {
     }
 
     #[test]
+    fn color_correction_scales_luma_and_chroma_about_mid_gray() {
+        let text = text_rasterizer();
+        let render = |call: &str| {
+            let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 4,
+                height: 1,
+                rgba: vec![255, 0, 0, 255, 64, 64, 64, 255, 0, 0, 255, 128, 0, 0, 0, 0],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (4, 1), &text, 0.0).unwrap()
+        };
+        let neutral = render("effect('色调修正')");
+        assert_eq!(neutral.rgba, render("effect('色調補正','色相',360)").rgba);
+        let desaturated = render("effect('色调修正','色度',0)");
+        assert_eq!(pixel(&desaturated, 0, 0), [76, 76, 76, 255]);
+        assert_eq!(pixel(&desaturated, 1, 0), [64, 64, 64, 255]);
+        assert_eq!(pixel(&desaturated, 2, 0), [30, 30, 30, 128]);
+        assert_eq!(pixel(&desaturated, 3, 0), [0; 4]);
+        let flat = render("effect('色调修正','对比度',0)");
+        assert_eq!(pixel(&flat, 0, 0), [128, 128, 128, 255]);
+        assert_eq!(pixel(&flat, 1, 0), [128, 128, 128, 255]);
+        let bright = render("effect('色調補正','明るさ',125,'輝度',50)");
+        assert_eq!(pixel(&bright, 1, 0), [96, 96, 96, 255]);
+        let sat = render("effect('色调修正','亮度',40,'饱和化',1)");
+        assert_eq!(pixel(&sat, 0, 0), [0, 0, 0, 255]);
+        let raw = render("effect('色调修正','亮度',40,'饱和化',0)");
+        assert_eq!(pixel(&raw, 0, 0), [102, 0, 0, 255]);
+    }
+
+    #[test]
     fn gradient_uses_pixel_centres_and_preserves_source_coverage() {
         let text = text_rasterizer();
         let render = |call: &str, pixel: [u8; 4]| {

@@ -343,6 +343,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let mut animation_mutations = 0usize;
     let mut animation_draw_free = 0usize;
     let mut filtered_animations = 0usize;
+    let trace = std::env::var_os("AVIUTL_TRACE_ENTRIES").is_some();
     let neutral = freya_nle_core::api::EvaluatedTransform::default();
     let mut expected_mutations = BTreeMap::from([
         ("圆轨运动@动画效果1", 0),
@@ -442,7 +443,22 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             } else {
                 evaluate_script_draw
             };
-            match evaluate(body, &context, &budget) {
+            let result = evaluate(body, &context, &budget);
+            if trace {
+                let status = match &result {
+                    Ok(out) => {
+                        format!("ok draws={} effects={}", out.draws.len(), out.effects.len())
+                    }
+                    Err(ScriptDrawError::NeedsPixels { .. }) => "pixels".into(),
+                    Err(err) => err.to_string().replace(['\n', '\r', '\t'], " "),
+                };
+                eprintln!(
+                    "entry\t{}\t{}\t{status}",
+                    path.strip_prefix(root).unwrap_or(&path).display(),
+                    context.script_name
+                );
+            }
+            match result {
                 Ok(mut output) => {
                     evaluated += 1;
                     if !output.draws.is_empty() {
@@ -541,10 +557,10 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 397
-                && animation_draw_free >= 204
+            evaluated >= 404
+                && animation_draw_free >= 209
                 && animation_mutations >= 43
-                && filtered_animations >= 13,
+                && filtered_animations >= 18,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }

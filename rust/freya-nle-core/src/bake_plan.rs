@@ -2574,6 +2574,13 @@ fn apply_animation_scripts(
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
     let (id, params) = match filter {
+        ScriptFilter::ColorCorrection(correction) => (
+            "aviutl_color_correction",
+            BTreeMap::from([(
+                "coefficients".into(),
+                serde_json::json!(correction.coefficients()),
+            )]),
+        ),
         ScriptFilter::Gradient(gradient) => (
             "aviutl_gradient",
             BTreeMap::from([("gradient".into(), serde_json::json!(gradient))]),

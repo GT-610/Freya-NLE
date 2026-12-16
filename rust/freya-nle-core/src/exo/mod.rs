@@ -29,7 +29,7 @@ pub use draw::{
     evaluate_script_animation, evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
-pub use filter::{ScriptFilter, ScriptGradient};
+pub use filter::{ScriptColorCorrection, ScriptFilter, ScriptGradient};
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,

@@ -719,6 +719,11 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_color_correction" => effect
+                .params
+                .get("coefficients")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .map(VisualEffect::ExEditColorCorrection),
             "color_correction" => Some(VisualEffect::ColorCorrection {
                 brightness: evaluated_effect_number(effect, "brightness", 100.0) / 100.0 - 1.0,
                 contrast: evaluated_effect_number(effect, "contrast", 100.0) / 100.0 - 1.0,
