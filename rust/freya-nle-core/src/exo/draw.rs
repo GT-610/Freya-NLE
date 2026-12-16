@@ -177,7 +177,7 @@ pub struct ScriptBaseValues {
     pub aspect: f64,
     /// 0.0..=1.0.
     pub alpha: f64,
-    /// Keyframed curves for the animated fields, by the base value names.
+    /// Curves keyed by base field or by filter-local `track.trackN`.
     pub curve: Arc<BTreeMap<String, ScriptCurve>>,
 }
 
@@ -1037,7 +1037,22 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         })
         .map_or(Value::Nil, Value::Table);
     let curve_table = build_curve_host(vm, context.base);
-    let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
+    let mut tracks = vm.new_table();
+    for (name, value) in context.tracks {
+        tracks = tracks.with(name.as_str(), Value::Float(*value));
+    }
+    let tracks = Value::Table(tracks.build());
+    let end_time = f64::from(context.totalframe - 1) / context.fps;
+    let getvalue = vm.native_with(
+        getvalue,
+        Box::new([
+            tracks,
+            base_values,
+            curve_table,
+            Value::Float(context.time()),
+            Value::Float(end_time),
+        ]),
+    );
     let options = vm.create_userdata(context.options.clone());
     let getoption = vm.native_with(
         getoption,
@@ -2000,22 +2015,32 @@ fn getinfo(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
     Ok(vm.nat_return(function, &[value]))
 }
 
-/// Timed queries require an actual curve or a known constant transform. A
-/// trackbar's current sample alone cannot answer a history query.
+/// Query stored inputs rather than mutable Lua fields. A section is one
+/// imported clip; absent midpoints resolve to its inclusive end in ExEdit.
 fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    let state = host_state(vm, function)?;
-    let obj = obj_table(vm, state)?;
-    if !vm.nat_arg(function, arguments, 2).is_nil() {
-        return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
-    }
     let time = match vm.nat_arg(function, arguments, 1) {
         Value::Nil => None,
-        value => Some(
-            number_of(value).ok_or_else(|| unsupported_error(vm, "obj.getvalue(effect, item)"))?,
-        ),
+        value => {
+            let seconds = number_of(value)
+                .ok_or_else(|| unsupported_error(vm, "obj.getvalue(effect, item)"))?;
+            let origin = match vm.nat_arg(function, arguments, 2) {
+                Value::Nil => 0.0,
+                v => match number_of(v).filter(|n| n.fract() == 0.0) {
+                    Some(0.0) => 0.0,
+                    Some(_) => number_of(vm.nat_upval(function, 4)).unwrap_or_default(),
+                    None => {
+                        return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
+                    }
+                },
+            };
+            Some(origin + seconds)
+        }
     };
     let target = vm.nat_arg(function, arguments, 0);
     let name = match target {
+        Value::Str(name) if matches!(name.as_bytes(), b"0" | b"1" | b"2" | b"3") => {
+            format!("track.track{}", name.as_bytes()[0] as char)
+        }
         Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
         value => {
             let index = number_of(value)
@@ -2025,15 +2050,15 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         }
     };
     let value = if let Some(track) = name.strip_prefix("track.") {
-        if time.is_some() {
-            return Err(unsupported_error(
-                vm,
-                &format!("obj.getvalue({track}, time)"),
-            ));
+        if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, &name, t)) {
+            sampled
+        } else if let Value::Table(tracks) = vm.nat_upval(function, 0) {
+            field(vm, tracks, track)
+        } else {
+            Value::Nil
         }
-        number_of(field(vm, obj, track)).map_or(Value::Nil, Value::Float)
     } else if name == "time" {
-        time.map_or_else(|| field(vm, obj, "time"), Value::Float)
+        time.map_or_else(|| vm.nat_upval(function, 3), Value::Float)
     } else if matches!(
         name.as_str(),
         "x" | "y" | "z" | "rx" | "ry" | "rz" | "cx" | "cy" | "cz" | "zoom" | "aspect" | "alpha"
@@ -3356,6 +3381,11 @@ mod tests {
             r#"
             assert(obj.getvalue(0) == 3.5)
             assert(obj.getvalue("track.speed") == 12)
+            obj.track0=999; obj.time=99; obj.totalframe=2
+            assert(getvalue('0',0.1)==3.5 and getvalue(0)==3.5 and getvalue('track.speed',0.5)==12)
+            assert(getvalue('time')==0 and getvalue('time',0,-1)==29/30)
+            assert(getvalue('time',0,1)==29/30 and getvalue('time',0.5,0)==0.5)
+            assert(getvalue(3,0,-1)==nil)
             assert(getoption("track_mode")==0 and getoption("track_mode",3)==0)
             assert(select('#',getoption('track_mode',4))==0 and getoption('track_mode',-1)==nil)
             -- A value the object does not carry reads as nil.
@@ -3468,10 +3498,8 @@ mod tests {
     #[test]
     fn effect_pairs_layer_targets_and_sections_fail_by_name() {
         for body in [
-            "obj.getvalue(\"x\", 0.5, 0)",
+            "obj.getvalue(\"x\", 0.5, 'invalid')",
             "obj.getvalue(\"ぼかし\", \"範囲\")",
-            "getvalue(0,0.5)",
-            "getvalue('track.speed',0.5)",
             "getvalue('x','item')",
             "obj.getvalue(\"pos\")",
             "obj.getvalue(\"layer7.x\")",

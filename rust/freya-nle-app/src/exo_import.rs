@@ -2665,7 +2665,7 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/zoom.anm"),
-            "--track0:倍率,0,400,100\nassert(getoption('track_mode',0)==1 and getoption('track_mode',1)==5)\nobj.zoom = obj.track0 / 100\n",
+            "--track0:倍率,0,400,100\nassert(getoption('track_mode',0)==1 and getoption('track_mode',1)==5)\nassert(getvalue(0,0,0)==150 and getvalue(0,-1/obj.framerate,-1)==206)\nobj.zoom = obj.track0 / 100\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
@@ -2725,7 +2725,7 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/dot.obj"),
-            "--track0:半径,0,100,20\n--color:0x123456\nassert(getoption('track_mode')==1)\nobj.load(\"figure\",\"円\",color,obj.track0)\nobj.draw()\n",
+            "--track0:半径,0,100,20\n--color:0x123456\nassert(getoption('track_mode')==1 and getvalue(0,0,-1)==73)\nobj.load(\"figure\",\"円\",color,obj.track0)\nobj.draw()\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());

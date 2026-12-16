@@ -1858,7 +1858,7 @@ impl BakePlan {
                             screen: (self.scene_width, self.scene_height),
                             transform,
                             camera: script_camera_at(camera_targets, clip.layer, &camera),
-                            base_curve: Arc::clone(&curves),
+                            base_curve: script_curves(self, index, effect.effect_index, &curves),
                         },
                     )
                 });
@@ -1870,7 +1870,8 @@ impl BakePlan {
                         &mut transform,
                         AnimationScriptInputs {
                             stack: Arc::clone(&stack),
-                            effects: &clip.effects,
+                            plan: self,
+                            clip_index: index,
                             saving: self.saving,
                             clip_id: clip.clip_id,
                             // Logical dimensions exclude our transparent raster padding.
@@ -2444,28 +2445,59 @@ fn script_base_curve(
         ("cy", "cy"),
         ("cz", "cz"),
     ] {
-        let expression = transform.expression_source(key).map(|_| TimedExpression {
-            scene: Arc::clone(
-                plan.timed_scene
-                    .get_or_init(|| Arc::new(TimedScene::new(plan))),
-            ),
-            clip,
-            effect,
-            name: key.to_owned(),
-        });
-        let points = match transform.tracks.get(key) {
-            Some(track) if track.numeric && !track.points.is_empty() => Arc::clone(&track.points),
-            _ if expression.is_some() => Arc::default(),
-            _ => continue,
-        };
-        curves.insert(
-            name.to_owned(),
-            crate::exo::ScriptCurve {
-                fps: transform.fps,
-                points,
-                expression,
-            },
-        );
+        if let Some(curve) = script_curve(plan, clip, effect, transform, key) {
+            curves.insert(name.to_owned(), curve);
+        }
+    }
+    curves
+}
+
+fn script_curve(
+    plan: &BakePlan,
+    clip: usize,
+    effect: usize,
+    source: &CachedEffect,
+    key: &str,
+) -> Option<crate::exo::ScriptCurve> {
+    let expression = source.expression_source(key).map(|_| TimedExpression {
+        scene: Arc::clone(
+            plan.timed_scene
+                .get_or_init(|| Arc::new(TimedScene::new(plan))),
+        ),
+        clip,
+        effect,
+        name: key.to_owned(),
+    });
+    let points = match source.tracks.get(key) {
+        Some(track) if track.numeric && !track.points.is_empty() => Arc::clone(&track.points),
+        _ if expression.is_some() => Arc::default(),
+        _ => return None,
+    };
+    Some(crate::exo::ScriptCurve {
+        fps: source.fps,
+        points,
+        expression,
+    })
+}
+
+/// Share the transform curves, but bind each animation's own trackbars.
+/// The deferred object plan keeps the same curves for pixel retries.
+fn script_curves(
+    plan: &BakePlan,
+    clip: usize,
+    effect: usize,
+    base: &Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
+) -> Arc<BTreeMap<String, crate::exo::ScriptCurve>> {
+    let source = &plan.clips[clip].effects[effect];
+    let mut curves = Arc::clone(base);
+    for key in source
+        .all_keys
+        .iter()
+        .filter(|key| key.starts_with("track"))
+    {
+        if let Some(curve) = script_curve(plan, clip, effect, source, key) {
+            Arc::make_mut(&mut curves).insert(format!("track.{key}"), curve);
+        }
     }
     curves
 }
@@ -2580,9 +2612,9 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 }
 
 /// Facts an animation script evaluation needs.
-#[derive(Debug, Clone)]
 struct AnimationScriptInputs<'a> {
-    effects: &'a [CachedEffect],
+    plan: &'a BakePlan,
+    clip_index: usize,
     stack: Arc<crate::exo::ScriptStack>,
     saving: bool,
     clip_id: i32,
@@ -2617,8 +2649,8 @@ fn apply_animation_scripts(
     // animation script ran — the way `obj.getvalue` reads the standard drawing's
     // outputs rather than a previous script's offsets. The mutations themselves
     // accumulate onto the transform below.
-    let base = crate::exo::ScriptBaseValues {
-        curve: inputs.base_curve,
+    let mut base = crate::exo::ScriptBaseValues {
+        curve: Arc::clone(&inputs.base_curve),
         x: f64::from(transform.x),
         y: f64::from(transform.y),
         z: f64::from(transform.z),
@@ -2650,11 +2682,20 @@ fn apply_animation_scripts(
         }
         let dialog = value("scriptDialog").and_then(Value::as_str);
         let (tracks, checks) = script_values_at_frame(effect);
+        base.curve = script_curves(
+            inputs.plan,
+            inputs.clip_index,
+            effect.effect_index,
+            &inputs.base_curve,
+        );
         let context = crate::exo::ScriptDrawContext {
             options: crate::exo::ScriptOptions {
                 stack: inputs.stack.clone(),
                 effect_index: effect.effect_index,
-                track_modes: script_track_modes(&inputs.effects[effect.effect_index], inputs.frame),
+                track_modes: script_track_modes(
+                    &inputs.plan.clips[inputs.clip_index].effects[effect.effect_index],
+                    inputs.frame,
+                ),
             },
             saving: inputs.saving,
             base: Some(&base),
@@ -5026,6 +5067,34 @@ mod tests {
         let layer = frame.layers.first().expect("clip is active");
         // Both read the original X of zero; their offsets add.
         assert!((layer.transform.x - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timed_script_tracks_are_local_to_each_filter_and_sample_from_the_inclusive_end() {
+        let input=serde_json::to_vec(&json!({"fps":10,"width":640,"height":360,
+            "clips":[{"id":1,"startFrame":5,"durationFrames":11,"type":"aviutl_script","effects":[
+                {"id":"transform","known":true,"params":{"x":0},"keyframes":{"x":[{"frame":0,"value":0},{"frame":10,"value":100}]}},
+                {"id":"aviutl_anm_script","known":true,"params":{"track0":5,"scriptBody":"assert(getvalue('x',0,-1)==100 and getvalue(0)==9); obj.oy=getvalue(0,-0.2,-1)"},
+                 "keyframes":{"track0":[{"frame":0,"value":5},{"frame":10,"value":15}]}},
+                {"id":"aviutl_anm_script","known":true,"params":{"track0":7,"scriptBody":"obj.oy=getvalue(0,0.8)"}},
+                {"id":"aviutl_script","known":true,"params":{"track0":10,"track1":"=time*20","scriptBody":"assert(getvalue('track.track0',0.9)==10 and getvalue('0',0,-1)==30); assert(getvalue(1,0.5,0)==10 and getvalue(1,-0.2,-1)==16); obj.ox=getvalue('x',-0.5,-1)"},
+                 "keyframes":{"track0":[{"frame":0,"value":10,"interp":"none"},{"frame":10,"value":30}]}}
+            ]}]})).unwrap();
+        let mut plan = BakePlan::parse(&input).unwrap();
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 9 });
+        let layer = &frame.layers[0];
+        assert_eq!(layer.transform.y, 20.0);
+        assert_eq!(
+            layer
+                .script
+                .as_ref()
+                .unwrap()
+                .evaluate(&Default::default())
+                .unwrap()
+                .transform
+                .ox,
+            50.0
+        );
     }
 
     #[test]
