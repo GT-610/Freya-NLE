@@ -68,6 +68,9 @@ const MAX_BUFFER_OPS: i64 = MAX_DRAWS;
 /// this leaves room for loops that place hundreds of draws while still bounding a stuck
 /// script to a bounded slice of the caller's frame budget.
 const DEFAULT_INSTRUCTION_BUDGET: i64 = 2_000_000;
+// Procedural pixel loops can spend hundreds of instructions per pixel. Only
+// raster retries may draw on this larger limit, never timeline evaluation.
+const RASTER_INSTRUCTION_BUDGET: i64 = 8_000_000;
 /// Marker asking the caller to rasterize the object image and retry with pixel data.
 const PIXEL_REQUEST_MARKER: &str = "needs-pixels";
 const UNSUPPORTED_MARKER: &str = "unsupported:";
@@ -90,6 +93,11 @@ impl Default for ScriptDrawBudget {
 }
 
 impl ScriptDrawBudget {
+    /// A single worker's layer including the initial probe and its pixel retry.
+    pub fn for_raster() -> Self {
+        Self::new(RASTER_INSTRUCTION_BUDGET)
+    }
+
     /// One batch's total instruction allowance.
     pub fn new(instructions: i64) -> Self {
         Self {
@@ -632,6 +640,15 @@ pub struct ScriptBufferOp {
 /// What a buffer transfer copies.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptBufferTransfer {
+    /// Explicit drawtarget dimensions reset the virtual canvas, even if unchanged.
+    ClearTemp { width: u32, height: u32 },
+    /// Load an independent copy of a virtual canvas region into the object.
+    LoadTempRegion {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
     /// `copybuffer("tmp"/"cache:…", "obj")` and buffer-to-buffer copies: the named
     /// buffer takes this content. `None` clears it, as copying an object with no
     /// image does.
@@ -644,6 +661,7 @@ pub enum ScriptBufferTransfer {
 }
 
 impl LuaUserdata for ScriptFilter {}
+impl LuaUserdata for ScriptBufferTransfer {}
 
 /// Requests for the layer stack. Filters on loaded images live in `buffer_ops` instead.
 #[derive(Debug, Clone, PartialEq)]
@@ -733,7 +751,12 @@ pub(crate) fn evaluate(
     let [local, root] = directories.each_ref().map(Option::as_deref);
     let search = [local, root.filter(|&root| Some(root) != local)];
 
-    let allowance = budget.remaining().min(DEFAULT_INSTRUCTION_BUDGET);
+    let cap = if context.pixels.is_some() {
+        RASTER_INSTRUCTION_BUDGET
+    } else {
+        DEFAULT_INSTRUCTION_BUDGET
+    };
+    let allowance = budget.remaining().min(cap);
     if allowance <= 0 {
         return Err(ScriptDrawError::Budget);
     }
@@ -1229,9 +1252,13 @@ fn collect_output(
             });
         }
     }
-    // ExEdit draws an object that never called `obj.draw` through the same state at the
-    // end; a script that loaded nothing renders nothing.
-    if finished && output.draws.is_empty() {
+    // A draw to the virtual buffer alone does not replace the final frame draw.
+    if finished
+        && !output
+            .draws
+            .iter()
+            .any(|d| d.target == ScriptDrawTarget::Frame)
+    {
         let resource = match field(vm, state, "resource") {
             Value::Table(resource) => read_resource(vm, resource, &mut pool)?,
             _ => None,
@@ -1248,7 +1275,7 @@ fn collect_output(
                 resource: Some(resource),
                 quad: None,
                 blend: read_blend(vm, state),
-                target: read_target(vm, state),
+                target: ScriptDrawTarget::Frame,
             });
         }
     }
@@ -1274,6 +1301,18 @@ fn collect_output(
                 Value::Int(count) => count.max(0) as usize,
                 _ => continue,
             };
+            if let Value::Userdata(value) = field(vm, record, "temp_op") {
+                let transfer = value
+                    .downcast::<ScriptBufferTransfer>()
+                    .ok_or(ScriptDrawError::InvalidInput)?
+                    .clone();
+                output.buffer_ops.push(ScriptBufferOp {
+                    after_draw,
+                    transfer,
+                    font: ScriptFont::default(),
+                });
+                continue;
+            }
             if let Value::Userdata(value) = field(vm, record, "filter") {
                 let filter = value
                     .downcast::<ScriptFilter>()
@@ -1370,20 +1409,40 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
         }
         b"tempbuffer" | b"tmp" => {
-            // A sub-rectangle load is not carried yet; the whole buffer is.
-            if number_arg(vm, function, arguments, 1).is_some() {
-                return Err(unsupported_error(
+            let known = temp_dimensions(vm, state);
+            let (w, h) = if arguments > 1 {
+                let [x, y, w, h] = [1, 2, 3, 4]
+                    .map(|i| number_arg(vm, function, arguments, i).unwrap_or_default() as i64);
+                if x < 0
+                    || y < 0
+                    || !valid_temp_size(w, h)
+                    || x > MAX_SCRIPT_DIMENSION - w
+                    || y > MAX_SCRIPT_DIMENSION - h
+                    || known.is_some_and(|(tw, th)| x + w > tw || y + h > th)
+                {
+                    let obj = obj_table(vm, state)?;
+                    set_table_field(vm, state, "resource", Value::Nil)?;
+                    set_table_field(vm, obj, "w", Value::Int(0))?;
+                    set_table_field(vm, obj, "h", Value::Int(0))?;
+                    return Ok(vm.nat_return(function, &[Value::Bool(false)]));
+                }
+                record_temp_op(
                     vm,
-                    "obj.load(\"tempbuffer\") with a region",
-                ));
-            }
-            let kind = Value::Str(vm.intern_str("buffer"));
-            let name = Value::Str(vm.intern_str("tmp"));
-            let resource = vm.new_table().with("kind", kind).with("name", name).build();
-            set_table_field(vm, state, "resource", Value::Table(resource))?;
-            let obj = obj_table(vm, state)?;
-            set_table_field(vm, obj, "w", Value::Int(0))?;
-            set_table_field(vm, obj, "h", Value::Int(0))?;
+                    state,
+                    ScriptBufferTransfer::LoadTempRegion {
+                        x: x as u32,
+                        y: y as u32,
+                        width: w as u32,
+                        height: h as u32,
+                    },
+                )?;
+                (w, h)
+            } else {
+                let source = buffer_resource(vm, "tmp")?;
+                record_transfer(vm, state, "obj", source)?;
+                known.unwrap_or_default()
+            };
+            select_object_buffer(vm, state, w, h)?;
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
         }
         b"image" | b"picture" => {
@@ -1630,11 +1689,12 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
             // when the renderer reaches this transfer, so one private slot suffices.
             let source_resource = buffer_resource(vm, &name)?;
             record_transfer(vm, state, "obj", source_resource)?;
-            let resource = buffer_resource(vm, "obj")?;
-            set_table_field(vm, state, "resource", resource)?;
-            let obj = obj_table(vm, state)?;
-            set_table_field(vm, obj, "w", Value::Int(0))?;
-            set_table_field(vm, obj, "h", Value::Int(0))?;
+            let (w, h) = if name == "tmp" {
+                temp_dimensions(vm, state).unwrap_or_default()
+            } else {
+                (0, 0)
+            };
+            select_object_buffer(vm, state, w, h)?;
         }
         destination_key
             if destination_key == "tmp"
@@ -1658,6 +1718,15 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
                 }
             };
             record_transfer(vm, state, &destination, resource)?;
+            if destination == "tmp" && !matches!(source.as_str(), "tmp" | "tempbuffer") {
+                let (w, h) = if let Value::Table(t) = resource {
+                    (field(vm, t, "width"), field(vm, t, "height"))
+                } else {
+                    (Value::Nil, Value::Nil)
+                };
+                set_table_field(vm, state, "tmp_w", w)?;
+                set_table_field(vm, state, "tmp_h", h)?;
+            }
         }
         _ => {
             return Err(unsupported_error(
@@ -1667,6 +1736,34 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
         }
     }
     Ok(vm.nat_return(function, &[]))
+}
+
+fn valid_temp_size(w: i64, h: i64) -> bool {
+    (1..=MAX_SCRIPT_DIMENSION).contains(&w) && (1..=MAX_SCRIPT_DIMENSION).contains(&h)
+}
+
+fn temp_dimensions(vm: &mut Vm, state: Gc<Table>) -> Option<(i64, i64)> {
+    let w = read_number(vm, state, "tmp_w")? as i64;
+    let h = read_number(vm, state, "tmp_h")? as i64;
+    valid_temp_size(w, h).then_some((w, h))
+}
+
+fn select_object_buffer(vm: &mut Vm, state: Gc<Table>, w: i64, h: i64) -> Result<(), LuaError> {
+    let Value::Table(resource) = buffer_resource(vm, "obj")? else {
+        unreachable!()
+    };
+    set_table_field(vm, resource, "width", Value::Int(w))?;
+    set_table_field(vm, resource, "height", Value::Int(h))?;
+    set_table_field(vm, state, "resource", Value::Table(resource))?;
+    let obj = obj_table(vm, state)?;
+    set_table_field(vm, obj, "w", Value::Int(w))?;
+    set_table_field(vm, obj, "h", Value::Int(h))
+}
+
+fn record_temp_op(vm: &mut Vm, state: Gc<Table>, op: ScriptBufferTransfer) -> Result<(), LuaError> {
+    let record = record_transfer(vm, state, "tmp", Value::Nil)?;
+    let data = vm.create_userdata(op);
+    set_table_field(vm, record, "temp_op", data)
 }
 
 /// Records one transfer at the current point in the draw sequence.
@@ -2379,6 +2476,29 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 host_error(vm, "obj.setoption(\"drawtarget\") expects a target name")
             })?;
             set_table_field_str(vm, state, "drawtarget", &target)?;
+            if matches!(target.as_str(), "temp" | "tempbuffer") && arguments > 2 {
+                let [w, h] = [2, 3].map(|i| {
+                    (number_arg(vm, function, arguments, i).unwrap_or_default() as i64)
+                        .min(MAX_SCRIPT_DIMENSION)
+                });
+                if w < 0 || h < 0 {
+                    return Err(host_error(vm, "invalid tempbuffer dimensions"));
+                }
+                // A zero side selects the existing canvas without resizing it.
+                if w == 0 || h == 0 {
+                    return Ok(0);
+                }
+                record_temp_op(
+                    vm,
+                    state,
+                    ScriptBufferTransfer::ClearTemp {
+                        width: w as u32,
+                        height: h as u32,
+                    },
+                )?;
+                set_table_field(vm, state, "tmp_w", Value::Int(w))?;
+                set_table_field(vm, state, "tmp_h", Value::Int(h))?;
+            }
         }
         _ => {
             // Other options (billboard, antialias, dst, …) are recorded for the caller;
@@ -3425,6 +3545,28 @@ mod tests {
     }
 
     #[test]
+    fn temp_target_clamps_explicit_sizes_and_zero_preserves_the_current_canvas() {
+        let output = evaluate(
+            r#"
+            setoption('drawtarget','tempbuffer',1e9,3)
+            setoption('drawtarget','tempbuffer',0,0)
+            load('tempbuffer'); assert(obj.w==8192 and obj.h==3)
+            assert(not load('tempbuffer',-1,0,1,1))
+            assert(not load('tempbuffer',1e30,0,1,1))
+        "#,
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 2);
+        assert!(matches!(
+            output.buffer_ops[0].transfer,
+            ScriptBufferTransfer::ClearTemp {
+                width: 8192,
+                height: 3
+            }
+        ));
+    }
+
+    #[test]
     fn loading_the_tempbuffer_selects_it_as_the_resource() {
         let output = evaluate(
             r#"
@@ -3435,7 +3577,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             output.draws[0].resource,
-            Some(ScriptResource::Buffer { name: "tmp".into() })
+            Some(ScriptResource::Buffer { name: "obj".into() })
+        );
+        assert_eq!(
+            output.buffer_ops[0].transfer,
+            ScriptBufferTransfer::BufferFromResource {
+                destination: "obj".into(),
+                resource: Some(ScriptResource::Buffer { name: "tmp".into() })
+            }
         );
     }
 
@@ -3665,12 +3814,11 @@ mod tests {
     }
 
     #[test]
-    fn frame_and_region_buffer_access_fail_instead_of_inventing_content() {
+    fn unavailable_buffer_sources_fail_instead_of_inventing_content() {
         for body in [
             "obj.copybuffer(\"obj\",\"frm\")",
             "obj.copybuffer(\"tmp\",\"framebuffer\")",
             "obj.copybuffer(\"framebuffer\",\"obj\")",
-            "obj.load(\"tempbuffer\", 0, 0, 100, 100)",
             "obj.copybuffer(\"obj\",\"image:x.png\")",
         ] {
             let error = evaluate(body).unwrap_err();

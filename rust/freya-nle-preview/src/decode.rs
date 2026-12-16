@@ -881,8 +881,11 @@ fn decode_source(
         PreviewContent::Script { plan } => {
             // Each script layer gets its own allowance: a runaway script fails alone
             // instead of silencing every other script object in the scene.
-            let output =
-                freya_nle_render::evaluate_script_layer(plan, ScriptDrawBudget::default(), text)?;
+            let output = freya_nle_render::evaluate_script_layer(
+                plan,
+                ScriptDrawBudget::for_raster(),
+                text,
+            )?;
             let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
             let frame = rasterize_script_object(&output, screen, text, 0.0)
                 .map_err(|error| error.to_string())?;

@@ -171,6 +171,45 @@ fn apply_buffer_transfer(
     timestamp_seconds: f64,
 ) -> Result<(), ScriptRasterError> {
     let (destination, resource) = match &op.transfer {
+        ScriptBufferTransfer::ClearTemp { width, height } => {
+            buffers.remove("tmp");
+            let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
+            let image = new_buffer(*width, *height, available)?;
+            budget.work_remaining -= image.data().len();
+            buffers.insert("tmp".into(), image);
+            return Ok(());
+        }
+        ScriptBufferTransfer::LoadTempRegion {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            buffers.remove("obj");
+            let Some(source) = buffers.get("tmp") else {
+                return Ok(());
+            };
+            if *width > source.width()
+                || *height > source.height()
+                || *x > source.width() - width
+                || *y > source.height() - height
+            {
+                return Ok(());
+            }
+            let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
+            let mut image = new_buffer(*width, *height, available)?;
+            budget.work_remaining -= image.data().len();
+            for (row, dst) in image
+                .data_mut()
+                .chunks_exact_mut(*width as usize * 4)
+                .enumerate()
+            {
+                let start = ((row + *y as usize) * source.width() as usize + *x as usize) * 4;
+                dst.copy_from_slice(&source.data()[start..start + dst.len()]);
+            }
+            buffers.insert("obj".into(), image);
+            return Ok(());
+        }
         ScriptBufferTransfer::BufferFromResource {
             destination,
             resource,
@@ -1602,6 +1641,39 @@ mod tests {
         assert!(matches!(
             rasterize_script_object(&output(vec![item]), (8, 8), &text_rasterizer(), 0.0),
             Err(ScriptRasterError::UnsupportedQuad)
+        ));
+    }
+
+    #[test]
+    fn sized_temp_canvas_is_cleared_cropped_and_presented_after_offscreen_draws() {
+        let plan = script_plan(
+            r#"
+            setoption('drawtarget','tempbuffer',6,4); load('tempbuffer')
+            assert(obj.w==6 and obj.h==4); local w,h=putpixel(); assert(w==6 and h==4)
+            putpixel(3,2,0x00ff00,1); putpixel(4,2,0xff0000,1); draw()
+            assert(not load('tempbuffer',5,0,2,2) and obj.w==0)
+            assert(load('tempbuffer',2,1,2,2) and obj.w==2 and obj.h==2)
+            setoption('drawtarget','tempbuffer',6,4)
+        "#,
+        );
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        assert_eq!(output.draws.len(), 2);
+        let rendered = render_sequence(
+            &output.draws,
+            &output.buffer_ops,
+            1024,
+            (16, 16),
+            &text,
+            0.0,
+        )
+        .unwrap();
+        assert!(rendered.buffers["tmp"].data().iter().all(|&v| v == 0));
+        assert_eq!(rendered.canvas.pixel(8, 8).unwrap().green(), 255);
+        assert_eq!(rendered.canvas.pixel(9, 8).unwrap().alpha(), 0);
+        assert!(matches!(
+            render_sequence(&output.draws, &output.buffer_ops, 190, (16, 16), &text, 0.0),
+            Err(ScriptRasterError::BufferBudget)
         ));
     }
 
