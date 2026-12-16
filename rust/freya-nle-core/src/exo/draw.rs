@@ -838,6 +838,8 @@ fn run_frame(
         "getvalue",
         "setanchor",
         "getpixel",
+        "putpixel",
+        "copypixel",
         "getpixeldata",
         "putpixeldata",
         "pixeloption",
@@ -940,9 +942,7 @@ fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
         .build()
 }
 
-const STUBS: [&str; 9] = [
-    "putpixel",
-    "copypixel",
+const STUBS: [&str; 7] = [
     "mes",
     "getaudio",
     "getfont",
@@ -1074,14 +1074,21 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         }
         None => Value::Nil,
     };
-    let pixel_natives: [(&'static str, Value); 4] =
-        ["getpixel", "getpixeldata", "putpixeldata", "pixeloption"].map(|name| {
-            let name_value = Value::Str(vm.intern_str(name));
-            (
-                name,
-                vm.native_with(pixel_api, Box::new([state_arg, name_value, pixel_arg])),
-            )
-        });
+    let pixel_natives = [
+        "getpixel",
+        "putpixel",
+        "copypixel",
+        "getpixeldata",
+        "putpixeldata",
+        "pixeloption",
+    ]
+    .map(|name| {
+        let name_value = Value::Str(vm.intern_str(name));
+        (
+            name,
+            vm.native_with(pixel_api, Box::new([state_arg, name_value, pixel_arg])),
+        )
+    });
 
     let mut builder = vm
         .new_table()
@@ -1502,6 +1509,7 @@ fn record_draw(
     let Value::Table(effects) = field(vm, state, "effects") else {
         return Err(host_error(vm, "script host state lost"));
     };
+    let resource = snapshot_pixels(vm, resource);
     let record = vm
         .new_table()
         .with("after_effect", Value::Int(effects.len()))
@@ -1688,6 +1696,7 @@ fn record_transfer(
         _ => Value::Nil,
     };
     set_table_field(vm, record, "font", font_snapshot)?;
+    let resource = snapshot_pixels(vm, resource);
     set_table_field(vm, record, "resource", resource)?;
     let index = ops.len() + 1;
     table_set(vm, ops, Value::Int(index), Value::Table(record))?;
@@ -1706,8 +1715,7 @@ fn buffer_resource(vm: &mut Vm, name: &str) -> Result<Value, LuaError> {
     Ok(Value::Table(resource))
 }
 
-/// The pixel API family: `obj.getpixel`, `getpixeldata`, `putpixeldata`, and
-/// `pixeloption`.
+/// Single-pixel operations and bulk views share the same current object.
 ///
 /// Classic ExEdit reads the **current image** — the resource the script loaded or
 /// drew into its buffer — which is CPU-rasterizable. Without pixel data the call
@@ -1743,11 +1751,11 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     }
     let current = field(vm, state, "resource");
     // A retry supplies one raster. Never reuse it after another load/copy.
-    let decoded = match current {
-        Value::Table(resource) => PixelData::from_value(field(vm, resource, "pixels")),
-        _ => None,
+    let pixels = match current {
+        Value::Table(resource) => field(vm, resource, "pixels"),
+        _ => Value::Nil,
     };
-    let data = if let Some(decoded) = decoded {
+    let data = if let Some(decoded) = PixelData::from_value(pixels) {
         decoded
     } else {
         let Some(data) = PixelData::from_value(vm.nat_upval(function, 2)) else {
@@ -1777,28 +1785,58 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         data
     };
     let (width, height) = (data.image.width, data.image.height);
+    if arguments == 0 && matches!(name.as_str(), "getpixel" | "putpixel") {
+        return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
+    }
+    let arg = |vm: &mut Vm, i| number_arg(vm, function, arguments, i).unwrap_or_default();
+    let offset = |vm: &mut Vm, i| {
+        let (x, y) = (arg(vm, i) as i64, arg(vm, i + 1) as i64);
+        (x >= 0 && x < width && y >= 0 && y < height).then(|| ((y * width + x) * 4) as usize)
+    };
     match name.as_str() {
-        "getpixel" => {
-            if arguments == 0 {
-                return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
+        "putpixel" | "copypixel" => {
+            let Some(dst) = offset(vm, 0) else {
+                return Ok(0);
+            };
+            let rgba = if name == "copypixel" {
+                let Some(src) = offset(vm, 2) else {
+                    return Ok(0);
+                };
+                data.image.rgba[src..src + 4].try_into().unwrap()
+            } else {
+                let packed = if read_string(vm, state, "pixel_type").as_deref() == Some("rgb") {
+                    (arg(vm, 2) as i32 as u32) << 16
+                        | (arg(vm, 3) as i32 as u32) << 8
+                        | arg(vm, 4) as i32 as u32
+                        | (arg(vm, 5) as i32 as u32) << 24
+                } else {
+                    arg(vm, 2) as i32 as u32 | ((arg(vm, 3) * 255.0) as i32 as u32) << 24
+                };
+                let [a, r, g, b] = packed.to_be_bytes();
+                [r, g, b, a]
+            };
+            // Release the read view before writing. Consecutive writes to the
+            // same object must not consume a full-image copy per pixel.
+            if let Value::Userdata(value) = pixels
+                && let Some(current) = value.downcast::<CurrentPixels>()
+            {
+                drop(data);
+                current.0.borrow_mut().writable(vm)?.rgba[dst..dst + 4].copy_from_slice(&rgba);
+            } else {
+                let mut data = data;
+                data.writable(vm)?.rgba[dst..dst + 4].copy_from_slice(&rgba);
+                let resource = pixel_resource(vm, data);
+                set_table_field(vm, state, "resource", resource)?;
             }
-            let x = number_arg(vm, function, arguments, 0).unwrap_or(0.0) as i64;
-            let y = number_arg(vm, function, arguments, 1).unwrap_or(0.0) as i64;
+            Ok(0)
+        }
+        "getpixel" => {
             let kind = string_arg(vm, function, arguments, 2)
                 .or_else(|| read_string(vm, state, "pixel_type"))
                 .unwrap_or_else(|| "col".to_owned());
-            let (r, g, b, a) = if x < 0 || y < 0 || x >= width || y >= height {
-                (0, 0, 0, 0)
-            } else {
-                let offset = (y * width + x) * 4;
-                let channel = |offset: i64| data.image.rgba[offset as usize];
-                (
-                    channel(offset),
-                    channel(offset + 1),
-                    channel(offset + 2),
-                    channel(offset + 3),
-                )
-            };
+            let [r, g, b, a] = offset(vm, 0).map_or([0; 4], |src| {
+                data.image.rgba[src..src + 4].try_into().unwrap()
+            });
             match kind.as_bytes() {
                 b"col" => Ok(vm.nat_return(
                     function,
@@ -1849,9 +1887,23 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     }
 }
 
+/// The mutable slot is private to the host. Draws and transfers snapshot
+/// the Arc rather than retaining a reference to this slot.
+struct CurrentPixels(std::cell::RefCell<PixelData>);
+impl LuaUserdata for CurrentPixels {}
+
+fn snapshot_pixels(vm: &mut Vm, resource: Value) -> Value {
+    if let Value::Table(table) = resource
+        && let Some(data) = PixelData::from_value(field(vm, table, "pixels"))
+    {
+        return pixel_resource(vm, data);
+    }
+    resource
+}
+
 fn pixel_resource(vm: &mut Vm, data: PixelData) -> Value {
     let (width, height) = (data.image.width, data.image.height);
-    let pixels = vm.create_userdata(data);
+    let pixels = vm.create_userdata(CurrentPixels(std::cell::RefCell::new(data)));
     let kind = Value::Str(vm.intern_str("pixels"));
     Value::Table(
         vm.new_table()
@@ -1892,7 +1944,10 @@ impl PixelData {
         let Value::Userdata(data) = value else {
             return None;
         };
-        data.downcast::<Self>().cloned()
+        data.downcast::<Self>().cloned().or_else(|| {
+            data.downcast::<CurrentPixels>()
+                .map(|pixels| pixels.0.borrow().clone())
+        })
     }
     fn writable(&mut self, vm: &mut Vm) -> Result<&mut ScriptPixels, LuaError> {
         if Arc::strong_count(&self.image) > 1 {
@@ -3770,6 +3825,54 @@ mod tests {
             &ScriptDrawBudget::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn pixel_writes_are_in_place_until_a_view_draw_or_copy_needs_a_snapshot() {
+        let context = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 512,
+                height: 512,
+                rgba: vec![0; 512 * 512 * 4],
+            }),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            r#"
+            local w,h=obj.putpixel(); assert(w==512 and h==512)
+            for x=0,511 do putpixel(x,0,0xff0000,1) end
+            local view=getpixeldata(); draw(); copybuffer('cache:red','obj')
+            putpixel(0,0,0x123456,0.5); obj.copypixel(1,0,0,0)
+            copypixel(0,0,-1,0); copypixel(0,512,1,0); putpixel(-1,0,0,1)
+            assert(view[1]==255 and view[2]==0 and view[4]==255)
+            local c,a=getpixel(1,0); assert(c==0x123456 and a==127/255)
+            pixeloption('type','rgb'); putpixel(0,0,1,2,3,4); draw()
+            local r,g,b,a=getpixel(0,0); assert(r==1 and g==2 and b==3 and a==4)
+            putpixel(0,0,0,0,255,255); draw()
+        "#,
+            &context,
+            &Default::default(),
+        )
+        .unwrap();
+        for (draw, expected) in
+            output
+                .draws
+                .iter()
+                .zip([[255, 0, 0, 255], [1, 2, 3, 4], [0, 0, 255, 255]])
+        {
+            let Some(ScriptResource::Pixels(image)) = &draw.resource else {
+                panic!()
+            };
+            assert_eq!(image.rgba[..4], expected);
+            assert_eq!(image.rgba[2044..2048], [255, 0, 0, 255]);
+        }
+        assert_eq!(output.draws.len(), 3);
+        let super::ScriptBufferTransfer::BufferFromResource { resource, .. } =
+            &output.buffer_ops[0].transfer
+        else {
+            panic!()
+        };
+        assert_eq!(resource, &output.draws[0].resource);
     }
 
     #[test]

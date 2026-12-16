@@ -1606,6 +1606,31 @@ mod tests {
     }
 
     #[test]
+    fn single_pixel_writes_survive_retry_without_repainting_earlier_draws() {
+        let plan = script_plan(
+            r#"
+            load('figure','square',0xff0000,2); draw(-6,0)
+            putpixel(2,2,0x00ff00,1); draw(-2,0); copybuffer('cache:g','obj')
+            pixeloption('type','rgb'); putpixel(0,0,0,0,255,255)
+            copypixel(2,2,0,0); draw(2,0)
+            copybuffer('obj','cache:g'); draw(6,0)
+        "#,
+        );
+        let text = text_rasterizer();
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+        assert_eq!(
+            [2, 6, 10, 14].map(|x| pixel(&frame, x, 8)),
+            [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [0, 255, 0, 255]
+            ]
+        );
+    }
+
+    #[test]
     fn pixel_retry_snapshots_draws_and_transfers_in_order() {
         use freya_nle_core::exo::{ScriptDrawContext, evaluate_script_draw};
         let mut ctx = ScriptDrawContext {
