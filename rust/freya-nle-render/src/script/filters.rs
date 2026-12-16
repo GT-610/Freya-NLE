@@ -18,6 +18,14 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
+        ScriptFilter::Resize { .. } if (w, h) == (image.width(), image.height()) => {
+            return Ok(Some(image));
+        }
+        ScriptFilter::Resize { nearest: true, .. } => bytes,
+        // Triangle resampling uses a vertical float pass before the horizontal one.
+        ScriptFilter::Resize { .. } => {
+            bytes + image.width() as usize * h as usize * size_of::<[f32; 4]>()
+        }
         ScriptFilter::Blur { radius: 0, .. } => 0,
         // Output pixmap, one float pixel per destination and a reusable scanline.
         ScriptFilter::Blur { .. } => {
@@ -35,6 +43,31 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::Resize { nearest, .. } => {
+            let (sw, sh) = (image.width(), image.height());
+            if nearest {
+                let mut dest = new_buffer(w, h, bytes)?;
+                let src = image.data().as_chunks::<4>().0;
+                // Classic's no-interpolation path samples from the upper left,
+                // not the centre of the destination pixel.
+                for (y, row) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                    let offset = (y as u32 * sh / h) * sw;
+                    for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        *pixel = src[(offset + x as u32 * sw / w) as usize];
+                    }
+                }
+                image = dest;
+            } else {
+                let src = image::RgbaImage::from_raw(sw, sh, image.take())
+                    .ok_or(ScriptRasterError::InvalidDimensions)?;
+                let dest =
+                    image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
+                let size = tiny_skia::IntSize::from_wh(w, h)
+                    .ok_or(ScriptRasterError::InvalidDimensions)?;
+                image = Pixmap::from_vec(dest.into_raw(), size)
+                    .ok_or(ScriptRasterError::AllocationFailed)?;
+            }
+        }
         ScriptFilter::RgbSplit(split) => {
             let displacement = split.displacement();
             if displacement == [0, 0] {
@@ -497,6 +530,42 @@ fn blur(image: &mut Pixmap, radii: [u32; 2], fixed: bool, glow: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_nearest_samples_top_left_and_smooth_preserves_premultiplication() {
+        let filter = |nearest, w: u32, h: u32| ScriptFilter::Resize {
+            tracks: [10_000, w * 100, h * 100],
+            pixels: true,
+            nearest,
+        };
+        let mut image = Pixmap::new(3, 2).unwrap();
+        for (i, p) in image
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *p = [i as u8, 0, 0, 255];
+        }
+        let mut work = 8;
+        let result = apply(image, filter(true, 2, 1), 32, &mut work)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.data(), &[0, 0, 0, 255, 1, 0, 0, 255]);
+        assert_eq!(work, 0);
+        let mut edge = Pixmap::new(2, 1).unwrap();
+        edge.data_mut()[..4].copy_from_slice(&[255, 0, 0, 255]);
+        let smooth = filter(false, 1, 1);
+        let mut work = 36;
+        assert!(matches!(
+            apply(edge.clone(), smooth, 43, &mut work),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        let result = apply(edge, smooth, 44, &mut work).unwrap().unwrap();
+        assert_eq!(result.data(), &[128, 0, 0, 128]);
+        assert_eq!(work, 0);
+    }
 
     #[test]
     fn classic_blur_splits_the_radius_and_only_exponentiates_luma() {

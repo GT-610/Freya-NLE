@@ -2487,12 +2487,16 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
     }
     let Value::Table(current) = field(vm, state, "resource") else {
-        // No sprite was loaded. Only an animation can target the underlying
-        // layer, and its visual pass cannot crop the layer yet.
-        if !matches!(field(vm, state, "animation"), Value::Bool(true))
-            || matches!(filter, ScriptFilter::Clip { .. })
-        {
+        if !matches!(field(vm, state, "animation"), Value::Bool(true)) {
             return Err(unsupported(vm));
+        }
+        // These operations change the object texture itself. Resume with
+        // the decoded object even when Lua never explicitly reads a pixel.
+        if matches!(
+            filter,
+            ScriptFilter::Clip { .. } | ScriptFilter::Resize { .. }
+        ) {
+            return Err(host_error(vm, PIXEL_REQUEST_MARKER));
         }
         if matches!(
             filter,
@@ -3367,6 +3371,29 @@ mod tests {
         let t = &output.draws[0].transform;
         // Figure size is a radius; the loaded sprite is 20 by 20.
         assert_eq!((t.ox, t.oy), (26.0, 26.0));
+    }
+
+    #[test]
+    fn resize_rounds_each_percentage_and_truncates_pixel_tracks() {
+        let output = evaluate(
+            "load('figure','circle',0,5); effect('尺寸调整','缩放率',50); assert(obj.w==5 and obj.h==5); \
+             effect('リサイズ','拡大率',50,'X',200,'Y',100); assert(obj.w==6 and obj.h==3); \
+             effect('Resize','scale',10,'pixels',1,'Y',3.75,'X',8.5,'nearest',true); assert(obj.w==8 and obj.h==3)",
+        ).unwrap();
+        assert!(matches!(
+            output.buffer_ops.last().unwrap().transfer,
+            ScriptBufferTransfer::FilterObject(ScriptFilter::Resize {
+                nearest: true,
+                pixels: true,
+                ..
+            })
+        ));
+        for body in ["effect('尺寸调整','X',50)", "effect('裁剪遮罩','上',2)"] {
+            assert!(matches!(
+                evaluate_script_animation(body, &context(), &Default::default()),
+                Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+            ));
+        }
     }
 
     #[test]

@@ -29,8 +29,20 @@ const RGB_SPLIT: FilterMapping = FilterMapping {
     flags: &[],
 };
 
+const RESIZE: FilterMapping = FilterMapping {
+    effect_id: "aviutl_resize",
+    aliases: &["尺寸调整", "リサイズ", "Resize"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[
+        (&["无插值", "无插补", "補間なし"], "nearest"),
+        (&["顶点数指定尺寸", "ドット数でサイズ指定"], "pixels"),
+    ],
+};
+
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT]
+    [&INVERT, &RGB_SPLIT, &RESIZE]
         .into_iter()
         .find(|mapping| mapping.aliases.contains(&name))
         .or_else(|| filter_mapping(name))
@@ -125,6 +137,12 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    Resize {
+        /// Overall scale, X and Y in hundredths of a percent (or pixel).
+        tracks: [u32; 3],
+        pixels: bool,
+        nearest: bool,
+    },
     RgbSplit(ScriptRgbSplit),
     DirectionalBlur {
         radius: u32,
@@ -176,6 +194,11 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "aviutl_resize" => Self::Resize {
+                tracks: [10_000; 3],
+                pixels: false,
+                nearest: false,
+            },
             "aviutl_rgb_split" => Self::RgbSplit(ScriptRgbSplit {
                 distance: 5,
                 angle: 0.0,
@@ -267,6 +290,16 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::Resize { tracks, .. }, "缩放率" | "拡大率" | "scale" | "X" | "Y") => {
+                let i = match param {
+                    "X" => 1,
+                    "Y" => 2,
+                    _ => 0,
+                };
+                tracks[i] = (value.clamp(0.0, 5000.0) * 100.0).round() as u32;
+            }
+            (Self::Resize { pixels, .. }, "pixels") => *pixels = value != 0.0,
+            (Self::Resize { nearest, .. }, "nearest") => *nearest = value != 0.0,
             (Self::RgbSplit(s), "偏移度" | "偏移量" | "ずれ幅" | "offset") => {
                 s.distance = value.clamp(0.0, 2000.0) as u32
             }
@@ -386,6 +419,25 @@ impl ScriptFilter {
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::Resize {
+                tracks: [scale, x, y],
+                pixels,
+                ..
+            } => {
+                if pixels {
+                    return (x / 100, y / 100);
+                }
+                // ExEdit rounds each axis twice: once after the common scale
+                // and again after the axis-specific percentage.
+                let scaled = |size: u32, rate: u32| {
+                    ((u64::from(size) * u64::from(rate) + 5000) / 10_000).min(u64::from(u32::MAX))
+                        as u32
+                };
+                (
+                    scaled(scaled(width, scale), x),
+                    scaled(scaled(height, scale), y),
+                )
+            }
             Self::RgbSplit(split) => {
                 let [x, y] = split.displacement().map(i32::unsigned_abs);
                 (width.saturating_add(2 * x), height.saturating_add(2 * y))

@@ -1061,6 +1061,34 @@ mod tests {
     }
 
     #[test]
+    fn animation_resize_and_crop_change_the_object_before_implicit_drawing() {
+        let scene = animation_scene(&[
+            "effect('裁剪遮罩','左',2,'下',2); assert(obj.w==6 and obj.h==4); effect('尺寸调整','X',50,'无插补',1)",
+            "local w,h=getpixel(); assert(w==3 and h==4); putpixel(1,2,0x00ff00,1)",
+            "effect('尺寸调整','X',6,'Y',8,'顶点数指定尺寸',1,'无插值',1)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(layer.effects.is_empty());
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (6, 8));
+        for (i, &pixel) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let green = (2..4).contains(&(i % 6)) && (4..6).contains(&(i / 6));
+            assert_eq!(
+                pixel,
+                if green {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+        }
+    }
+
+    #[test]
     fn animation_pixels_retry_after_a_filter_and_preserve_draw_snapshots() {
         let scene = animation_scene(&[
             "effect('Monochrome','color',0x0000ff,'preserveLuma',false); assert(getpixel(4,3)==0x0000ff); draw(-5,0); putpixel(4,3,0x00ff00,1); draw(5,0)",
@@ -1209,6 +1237,22 @@ mod tests {
             let red = |x: usize| flipped[((8 + 5) * 32 + 8 + x) * 4];
             assert_eq!(red(5), 255);
             assert!(red(2) < 100);
+            let mosaic = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "块数指定马赛克")
+                .unwrap();
+            let body = format!(
+                "obj.track0=2; obj.track1=2; obj.check0=true;\n{}",
+                mosaic.source(&source).unwrap()
+            );
+            let blocks = render(
+                "for y=0,7 do for x=0,7 do putpixel(x,y,0xff0000,1) end end",
+                &body,
+            );
+            let channel = |x: usize, y: usize| blocks[((8 + y) * 32 + 8 + x) * 4];
+            assert_eq!(channel(0, 0), channel(7, 7));
+            assert!(channel(7, 7) > channel(8, 7));
             for name in [
                 "MBL flare风",
                 "MBL flare风 ver2",
