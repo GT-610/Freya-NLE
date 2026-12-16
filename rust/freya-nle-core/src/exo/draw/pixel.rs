@@ -15,6 +15,55 @@ impl Pixel {
         Self::Rgba([r, g, b, a])
     }
 
+    /// Pixel writes blend in signed YC, independently of the frame draw mode.
+    pub(super) fn over(self, background: Self, mode: u8) -> Self {
+        const ONE: i64 = 4096;
+        let [y, cb, cr, a] = self.yc().map(i64::from);
+        let [dy, dcb, dcr, da] = background.yc().map(i64::from);
+        let src = [y, cb, cr];
+        let dst = [dy, dcb, dcr];
+        let color = match mode {
+            0 | 8 | 9 => src,
+            1 => {
+                // Chroma falls off above twice reference white.
+                let gain = (3 * ONE - dy - y).clamp(0, ONE);
+                [
+                    (dy + y).min(2 * ONE),
+                    ((dcb + cb) * gain) >> 12,
+                    ((dcr + cr) * gain) >> 12,
+                ]
+            }
+            2 => {
+                let gain = (1024 + dy - y).clamp(0, 1024);
+                [
+                    (dy - y).max(0),
+                    ((dcb - cb) * gain) >> 10,
+                    ((dcr - cr) * gain) >> 10,
+                ]
+            }
+            3..=7 => blend_rgb(dst, src, mode),
+            _ => unreachable!("validated pixel blend"),
+        };
+        let a = a.clamp(0, ONE);
+        let da = da.clamp(0, ONE);
+        let alpha = ONE - (((ONE - da) * (ONE - a) + 2047) >> 12);
+        let (back, front) = if da == 0 {
+            (0, ONE)
+        } else {
+            ((ONE - a) * da / alpha, a * ONE / alpha)
+        };
+        let mut result = [0; 4];
+        for i in 0..3 {
+            result[i] = if (mode == 8 && i != 0) || (mode == 9 && i == 0) {
+                dst[i] as i16
+            } else {
+                ((dst[i] * back + color[i] * front) >> 12) as i16
+            };
+        }
+        result[3] = alpha as i16;
+        Self::Yc(result)
+    }
+
     pub(super) fn yc(self) -> Yc {
         let [r, g, b, a] = match self {
             Self::Yc(yc) => return yc,
@@ -45,5 +94,67 @@ impl Pixel {
             byte(luma + ((cb * 28919) >> 16)),
             byte((a * 16320) >> 16),
         ]
+    }
+}
+
+/// Multiply uses a different fixed-point scale on both conversions in the
+/// classic pixel callback. Do not substitute the GPU's normalized RGB modes.
+fn blend_rgb(dst: [i64; 3], src: [i64; 3], mode: u8) -> [i64; 3] {
+    let shift = if mode == 3 { 12 } else { 14 };
+    let rgb = |[y, cb, cr]: [i64; 3]| {
+        let luma = y << 14;
+        [
+            luma + 22970 * cr,
+            luma - 5636 * cb - 11698 * cr,
+            luma + 29032 * cb,
+        ]
+        .map(|v| v >> shift)
+    };
+    let dst = rgb(dst);
+    let src = rgb(src);
+    let [r, g, b] = std::array::from_fn(|i| {
+        let (d, s) = (dst[i].max(0), src[i].max(0));
+        match mode {
+            3 => ((d * s) >> 12).min(8192),
+            4 => s + d - ((d * s) >> 12),
+            5 if d < 2048 => (d * s) >> 11,
+            5 => 2 * (d + s) - 4096 - ((d * s) >> 11),
+            6 => dst[i].max(src[i]),
+            7 => dst[i].min(src[i]),
+            _ => unreachable!(),
+        }
+    });
+    [
+        (4898 * r + 9617 * g + 1867 * b) >> shift,
+        (-2768 * r - 5423 * g + 8192 * b) >> shift,
+        (8192 * r - 6864 * g - 1327 * b) >> shift,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pixel;
+
+    #[test]
+    fn modes_preserve_distinct_fixed_point_scales_and_alpha_weights() {
+        let gray = |v| Pixel::Yc([v, 0, 0, 4096]);
+        let modes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert_eq!(
+            modes.map(|m| gray(3072).over(gray(1024), m).yc()[0]),
+            [3072, 4096, 0, 32764, 3327, 1535, 3071, 1023, 3072, 1024]
+        );
+        assert_eq!(gray(1024).over(gray(3072), 5).yc()[0], 2559);
+        assert_eq!(
+            Pixel::Yc([1024, 80, -80, 4096])
+                .over(Pixel::Yc([512, 0, 0, 4096]), 2)
+                .yc(),
+            [0, -40, 40, 4096]
+        );
+        assert_eq!(
+            Pixel::Yc([2048, 0, 0, 2048])
+                .over(Pixel::Yc([1024, 0, 0, 2048]), 0)
+                .yc(),
+            [1706, 0, 0, 3072]
+        );
     }
 }

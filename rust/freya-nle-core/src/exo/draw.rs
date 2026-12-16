@@ -1833,7 +1833,16 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         match (key.as_str(), value.as_str()) {
             ("type", "rgb" | "col" | "yc") => set_table_field_str(vm, state, "pixel_type", &value)?,
             ("get" | "put", "obj") => (),
-            ("blend", _) if vm.nat_arg(function, arguments, 1).is_nil() => (),
+            ("blend", _) => {
+                let mode = vm.nat_arg(function, arguments, 1);
+                if !mode.is_nil()
+                    && !number_of(mode)
+                        .is_some_and(|n| n.fract() == 0.0 && (0.0..=9.0).contains(&n))
+                {
+                    return Err(unsupported_error(vm, "obj.pixeloption(blend)"));
+                }
+                set_table_field(vm, state, "pixel_blend", mode)?;
+            }
             _ => {
                 return Err(unsupported_error(
                     vm,
@@ -1930,6 +1939,11 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                     ),
                 }
             };
+            let pixel = if let Some(mode) = read_number(vm, state, "pixel_blend") {
+                pixel.over(read_pixel(dst), mode as u8)
+            } else {
+                pixel
+            };
             // Release the read view before writing. Consecutive writes to the
             // same object must not consume a full-image copy per pixel.
             if let Some(current) = slot {
@@ -1957,7 +1971,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                     function,
                     &[
                         Value::Int(i64::from(r) << 16 | i64::from(g) << 8 | i64::from(b)),
-                        Value::Float(f64::from(a) / 255.0),
+                        Value::Float(f64::from(pixel.yc()[3]) / 4096.0),
                     ],
                 )),
                 b"rgb" => Ok(vm.nat_return(
@@ -4032,6 +4046,30 @@ mod tests {
     }
 
     #[test]
+    fn pixel_blend_applies_to_writes_and_copies_but_not_draws_or_bulk_data() {
+        let ctx = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 2,
+                height: 1,
+                rgba: vec![0; 8],
+            }),
+            ..context()
+        };
+        let output=evaluate_script_draw(r#"
+            pixeloption('type','yc'); putpixel(0,0,1024,128,-128,4096); putpixel(1,0,1024,80,-80,2048)
+            pixeloption('blend',1); copypixel(0,0,1,0)
+            local y,b,r,a=getpixel(0,0); assert(y==1536 and b==168 and r==-168 and a==4096)
+            pixeloption('blend',8); putpixel(0,0,2000,0,0,4096)
+            y,b,r,a=getpixel(0,0); assert(y==2000 and b==168 and r==-168)
+            pixeloption('blend',9); putpixel(0,0,0,-100,200,4096)
+            y,b,r,a=getpixel(0,0); assert(y==2000 and b==-100 and r==200)
+            pixeloption('blend'); putpixel(0,0,1234,0,0,0); assert(getpixel(0,0)==1234)
+            pixeloption('blend',1); putpixeldata((getpixeldata('work'))); assert(getpixel(0,0)==0); draw()
+        "#,&ctx,&Default::default()).unwrap();
+        assert_eq!(output.draws[0].blend, ScriptBlend::Normal);
+    }
+
+    #[test]
     fn signed_yc_survives_copy_and_draw_until_a_bulk_rgba_replacement() {
         let ctx = ScriptDrawContext {
             pixels: Some(ScriptPixels {
@@ -4046,6 +4084,7 @@ mod tests {
             pixeloption('type','yc'); y,cb,cr,a=getpixel(1,0); assert(y==467 and cb==2048 and cr==-333 and a==2056)
             putpixel(0,0,2048,0,0,2048); draw(); copypixel(1,0,0,0)
             local r,g,b,a=getpixel(1,0,'rgb'); assert(r==128 and g==128 and b==128 and a==128)
+            local _,opacity=getpixel(1,0,'col'); assert(opacity==0.5)
             y,cb,cr,a=getpixel(1,0); assert(y==2048 and cb==0 and cr==0 and a==2048)
             putpixel(0,0,5000,-2200,100,4096); y,cb,cr,a=getpixel(0,0); assert(y==5000 and cb==-2200)
             putpixeldata((getpixeldata())); assert(getpixel(1,0)==2056)
@@ -4071,7 +4110,7 @@ mod tests {
             putpixel(0,0,0x123456,0.5); obj.copypixel(1,0,0,0)
             copypixel(0,0,-1,0); copypixel(0,512,1,0); putpixel(-1,0,0,1)
             assert(view[1]==255 and view[2]==0 and view[4]==255)
-            local c,a=getpixel(1,0); assert(c==0x123456 and a==127/255)
+            local c,a=getpixel(1,0); assert(c==0x123456 and a==2040/4096)
             pixeloption('type','rgb'); putpixel(0,0,1,2,3,4); draw()
             local r,g,b,a=getpixel(0,0); assert(r==1 and g==2 and b==3 and a==4)
             putpixel(0,0,0,0,255,255); draw()
@@ -4185,6 +4224,8 @@ mod tests {
             "putpixeldata('tempbuffer',{},1,1)",
             "putpixeldata({},'tempbuffer')",
             "pixeloption('put','frm')",
+            "pixeloption('blend',10)",
+            "pixeloption('blend',1.5)",
         ] {
             assert!(matches!(
                 evaluate(script),
