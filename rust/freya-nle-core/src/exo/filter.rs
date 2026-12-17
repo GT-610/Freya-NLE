@@ -336,6 +336,14 @@ pub enum ScriptFilter {
     Gradient(ScriptGradient),
     Mask(ScriptMask),
     Noise(ScriptNoise),
+    EdgeDetection {
+        /// Gain and signed threshold in 12-bit units.
+        gain: i32,
+        threshold: i32,
+        luma: bool,
+        alpha: bool,
+        color: u32,
+    },
     Bevel {
         width: u32,
         /// Hundredths of a unit of relief, lit at tenths of a degree.
@@ -398,6 +406,13 @@ impl ScriptFilter {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_mask" => Self::Mask(ScriptMask::default()),
+            "edge_detection" => Self::EdgeDetection {
+                gain: 4096,
+                threshold: 0,
+                luma: true,
+                alpha: false,
+                color: 0xffffff,
+            },
             "aviutl_bevel" => Self::Bevel {
                 width: 4,
                 height: 100,
@@ -556,6 +571,19 @@ impl ScriptFilter {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
             (Self::Noise(n), name) => return n.set(name, value, frame),
+            (Self::EdgeDetection { gain, .. }, "strength") => {
+                *gain = (value.clamp(0.0, 1000.0) * 10.0) as i32 * 4096 / 1000
+            }
+            (Self::EdgeDetection { threshold, .. }, "threshold" | "阀值" | "閾値") => {
+                *threshold = (value.clamp(-100.0, 100.0) * 100.0) as i32 * 4096 / 10000
+            }
+            (Self::EdgeDetection { luma, .. }, "luminanceEdge" | "輝度エッジを抽出") => {
+                *luma = value.round_ties_even() != 0.0
+            }
+            (Self::EdgeDetection { alpha, .. }, "alphaEdge" | "透明度エッジを抽出") => {
+                *alpha = value.round_ties_even() != 0.0
+            }
+            (Self::EdgeDetection { color, .. }, "color") => *color = value as i64 as u32 & 0xffffff,
             (Self::Bevel { width, .. }, "宽" | "幅" | "width") => {
                 *width = value.round_ties_even().clamp(0.0, 100.0) as u32
             }

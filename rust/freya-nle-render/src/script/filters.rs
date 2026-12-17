@@ -5,6 +5,7 @@ use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
 use freya_nle_core::exo::{ScriptFilter, ScriptPixel, ScriptYc};
 
 mod bevel;
+mod edges;
 mod mask;
 mod noise;
 mod polar;
@@ -34,6 +35,8 @@ pub(super) fn apply(
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::EdgeDetection { gain: 0, .. } => 0,
+        ScriptFilter::EdgeDetection { .. } => edges::scratch_bytes(w, h),
         ScriptFilter::Bevel { width, height, .. } if width == 0 || height == 0 || w.min(h) < 2 => {
             return Ok(Some(image));
         }
@@ -315,6 +318,15 @@ pub(super) fn apply(
             }
         }
         ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
+        ScriptFilter::EdgeDetection {
+            gain,
+            threshold,
+            luma,
+            alpha,
+            color,
+        } => {
+            edges::apply(&mut image, gain, threshold, luma, alpha, color);
+        }
         ScriptFilter::Bevel {
             width,
             height,
@@ -533,6 +545,11 @@ fn straight_yc([r, g, b, a]: [u8; 4]) -> ScriptYc {
     let alpha = u32::from(a);
     let [r, g, b] = [r, g, b].map(|v| ((u32::from(v) * 255 + alpha / 2) / alpha) as u8);
     ScriptPixel::Rgba([r, g, b, a]).yc()
+}
+
+fn weighted_yc([y, cb, cr, a]: ScriptYc) -> ScriptYc {
+    let [y, cb, cr] = [y, cb, cr].map(|v| ((i32::from(v) * i32::from(a)) >> 12) as i16);
+    [y, cb, cr, a]
 }
 
 fn replace_color(p: &mut [u8; 4], yc: ScriptYc) {

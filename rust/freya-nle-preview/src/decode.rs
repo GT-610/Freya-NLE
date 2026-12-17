@@ -1404,6 +1404,31 @@ mod tests {
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
             let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            let edges = std::path::Path::new(&root).join("script/[ティム]/提取彩色边缘.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(edges).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let mut contour = |alpha| {
+                let body = format!(
+                    "obj.track0=0; obj.track1=0; obj.track2=100; obj.track3=1; local Edchk,orichk,pow,sh,blur={alpha},0,100,10,2;\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                render(
+                    "for y=0,15 do for x=0,15 do putpixel(x,y,x<8 and 0xff0000 or 0x00ff00,1) end end",
+                    &body,
+                )
+            };
+            let luminance = contour(0);
+            let opacity = contour(1);
+            let rgb = |frame: &[u8], x: usize| frame.as_chunks::<4>().0[16 * 32 + x];
+            // Only the luminance branch should find an edge in opaque RGB.
+            assert_eq!(rgb(&luminance, 15), [255, 0, 0, 255]);
+            assert_eq!(rgb(&luminance, 16), [0, 255, 0, 255]);
+            assert_eq!(rgb(&luminance, 10), rgb(&luminance, 0));
+            assert_eq!(rgb(&opacity, 15), rgb(&opacity, 0));
+            assert_eq!(rgb(&opacity, 16), rgb(&opacity, 0));
             let vhs = std::path::Path::new(&root).join("script/杂项/VHS风.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(vhs).unwrap(),

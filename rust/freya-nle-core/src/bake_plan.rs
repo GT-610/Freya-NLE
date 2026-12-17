@@ -3058,6 +3058,7 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
         ScriptFilter::Clip { .. }
         | ScriptFilter::Mask(_)
         | ScriptFilter::Noise(_)
+        | ScriptFilter::EdgeDetection { .. }
         | ScriptFilter::Bevel { .. }
         | ScriptFilter::Sharpen { .. }
         | ScriptFilter::Border { .. }

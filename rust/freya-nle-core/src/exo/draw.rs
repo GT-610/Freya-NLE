@@ -2632,6 +2632,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ScriptFilter::Clip { .. }
                 | ScriptFilter::Mask(_)
                 | ScriptFilter::Noise(_)
+                | ScriptFilter::EdgeDetection { .. }
                 | ScriptFilter::Bevel { .. }
                 | ScriptFilter::Sharpen { .. }
                 | ScriptFilter::Border { .. }
@@ -3895,6 +3896,32 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn edge_detection_scales_gain_and_signed_threshold_independently() {
+        let output = evaluate(
+            "load('figure','纯色'); effect('提取边缘'); \
+             effect('提取边缘','强度',150.09,'阀值',-12.5,'提取亮度边缘',false,'提取透明度边缘',true,'color',0x80ff00); \
+             effect('エッジ抽出','強さ',1111,'しきい値',200,'輝度エッジ',0,'色',0xff00ff)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (gain, threshold, luma, alpha, color)) in output.buffer_ops[1..].iter().zip([
+            (4096, 0, true, false, 0xffffff),
+            (6144, -512, false, true, 0x80ff00),
+            (40960, 4096, false, false, 0xff00ff),
+        ]) {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::EdgeDetection {
+                    gain,
+                    threshold,
+                    luma,
+                    alpha,
+                    color
+                })
+            );
+        }
     }
 
     #[test]

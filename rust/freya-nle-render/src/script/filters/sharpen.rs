@@ -1,15 +1,10 @@
 //! Classic unsharp mask. Blur straight YC with coverage weights, boost the
 //! difference in premultiplied channels, and restore the original alpha.
 
-use super::{Pixmap, ScriptYc, replace_color, straight_yc};
+use super::{Pixmap, ScriptYc, replace_color, straight_yc, weighted_yc};
 
 pub(super) fn scratch_bytes(w: usize, h: usize) -> usize {
     (w * h + w.max(h)) * size_of::<ScriptYc>()
-}
-
-fn weighted([y, cb, cr, a]: ScriptYc) -> ScriptYc {
-    let [y, cb, cr] = [y, cb, cr].map(|v| ((i32::from(v) * i32::from(a)) >> 12) as i16);
-    [y, cb, cr, a]
 }
 
 // Each pass truncates back to a straight, signed 16-bit pixel. Dividing the
@@ -70,7 +65,7 @@ pub(super) fn apply(image: &mut Pixmap, strength: u32, radius: u32) {
         for i in 0..lines {
             let slice = &mut blurred[i * step..];
             for (v, &p) in line[..len].iter_mut().zip(slice.iter().step_by(stride)) {
-                *v = weighted(p);
+                *v = weighted_yc(p);
             }
             box_line(
                 &line[..len],
