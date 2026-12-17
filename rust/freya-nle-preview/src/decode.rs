@@ -1159,6 +1159,25 @@ mod tests {
     }
 
     #[test]
+    fn bevel_samples_the_decoded_object_before_the_layer_transform() {
+        let scene = animation_scene(&[
+            "effect('边缘斜面','宽',1,'高度',1,'角度',0); assert(obj.w==8 and obj.h==6); obj.ox=3",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(layer.transform.x, 13.0);
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 6));
+        let p = frame.rgba.as_chunks::<4>().0;
+        assert!(p[4][1].abs_diff(128) <= 1 && p[4][2].abs_diff(128) <= 1);
+        assert_eq!(p[12], [255, 0, 0, 255]);
+        assert_eq!(p[44], [0, 0, 0, 255]);
+    }
+
+    #[test]
     fn border_blur_observes_the_shape_rectangle_and_supports_pixel_retries() {
         let scene = animation_scene(&[
             "effect('边缘模糊','范围',2,'横纵比',100); local r,g,b,a=getpixel(0,2,'rgb'); assert(r==255 and a==79)",
@@ -1499,6 +1518,28 @@ mod tests {
                 }
             }
             assert!(range.1 - range.0 > 30);
+            let bars = std::path::Path::new(&root).join("script/过时效果/@过时物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(bars).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let bar = script
+                .entries
+                .iter()
+                .find(|e| e.name == "FI进度条2")
+                .unwrap();
+            let body = format!(
+                "obj.track0=4; obj.track1=10; obj.track2=2; local wcolor=0x555555;\n{}",
+                bar.source(&source).unwrap()
+            );
+            let frame = render(&body, "");
+            let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
+            // Only the first (14 x 8) rectangle receives the bevel.
+            assert!(red(16, 12) > red(16, 13) && red(16, 13) > 85);
+            assert!(red(16, 18) < 85 && red(16, 19) < red(16, 18));
+            assert_eq!(red(16, 11), red(0, 0));
+            assert_eq!(red(16, 16), 0);
             for name in ["平滑描边", "滑边", "光彩", "内描边"] {
                 let folder = if name == "内描边" {
                     "杂项"

@@ -1,20 +1,10 @@
 //! Classic unsharp mask. Blur straight YC with coverage weights, boost the
 //! difference in premultiplied channels, and restore the original alpha.
 
-use super::Pixmap;
-use freya_nle_core::exo::{ScriptPixel, ScriptYc};
+use super::{Pixmap, ScriptYc, replace_color, straight_yc};
 
 pub(super) fn scratch_bytes(w: usize, h: usize) -> usize {
     (w * h + w.max(h)) * size_of::<ScriptYc>()
-}
-
-fn straight([r, g, b, a]: [u8; 4]) -> ScriptYc {
-    if a == 0 {
-        return [0; 4];
-    }
-    let alpha = u32::from(a);
-    let [r, g, b] = [r, g, b].map(|v| ((u32::from(v) * 255 + alpha / 2) / alpha) as u8);
-    ScriptPixel::Rgba([r, g, b, a]).yc()
 }
 
 fn weighted([y, cb, cr, a]: ScriptYc) -> ScriptYc {
@@ -73,7 +63,7 @@ fn sharpen(src: ScriptYc, blurred: ScriptYc, gain: i32) -> ScriptYc {
 pub(super) fn apply(image: &mut Pixmap, strength: u32, radius: u32) {
     let (w, h) = (image.width() as usize, image.height() as usize);
     let pixels = image.data_mut().as_chunks_mut::<4>().0;
-    let mut blurred: Vec<_> = pixels.iter().copied().map(straight).collect();
+    let mut blurred: Vec<_> = pixels.iter().copied().map(straight_yc).collect();
     let mut line = vec![[0; 4]; w.max(h)];
     for (r, vertical) in crate::effects::blur_passes([radius.min(100); 2]) {
         let (lines, len, stride, step) = if vertical { (w, h, w, 1) } else { (h, w, 1, w) };
@@ -94,15 +84,10 @@ pub(super) fn apply(image: &mut Pixmap, strength: u32, radius: u32) {
         if p[3] == 0 {
             continue;
         }
-        let src = straight(*p);
+        let src = straight_yc(*p);
         let result = sharpen(src, b, gain);
-        if src == result {
-            continue;
-        }
-        let alpha = u32::from(p[3]);
-        let rgba = ScriptPixel::Yc(result).rgba();
-        for c in 0..3 {
-            p[c] = ((u32::from(rgba[c]) * alpha + 127) / 255) as u8;
+        if src != result {
+            replace_color(p, result);
         }
     }
 }

@@ -2607,6 +2607,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Bevel { width: 0, .. }
             | ScriptFilter::Sharpen { strength: 0, .. }
             | ScriptFilter::Sharpen { radius: 0, .. }
             | ScriptFilter::Border { radius: 0, .. }
@@ -2631,6 +2632,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ScriptFilter::Clip { .. }
                 | ScriptFilter::Mask(_)
                 | ScriptFilter::Noise(_)
+                | ScriptFilter::Bevel { .. }
                 | ScriptFilter::Sharpen { .. }
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
@@ -3893,6 +3895,31 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn bevel_uses_hundredths_for_height_and_tenths_for_the_light_angle() {
+        let output = evaluate(
+            "load('figure','纯色'); effect('边缘斜面'); \
+             effect('凸エッジ','幅',2.6,'高さ',1.259,'角度',35.99); \
+             effect('Bevel','width',120,'height',9,'angle',-450); effect('边缘斜面','宽',0)",
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (width, height, angle)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(4, 100, -450), (3, 125, 359), (100, 300, -3600)])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Bevel {
+                    width,
+                    height,
+                    angle
+                })
+            );
+        }
     }
 
     #[test]

@@ -38,6 +38,15 @@ const ROTATION: FilterMapping = FilterMapping {
     flags: &[],
 };
 
+const BEVEL: FilterMapping = FilterMapping {
+    effect_id: "aviutl_bevel",
+    aliases: &["边缘斜面", "凸エッジ", "Bevel"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[],
+};
+
 const MASK: FilterMapping = FilterMapping {
     effect_id: "aviutl_mask",
     aliases: &["遮罩", "マスク", "Mask"],
@@ -72,10 +81,12 @@ const RESIZE: FilterMapping = FilterMapping {
 };
 
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION, &MASK]
-        .into_iter()
-        .find(|mapping| mapping.aliases.contains(&name))
-        .or_else(|| filter_mapping(name))
+    [
+        &INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION, &MASK, &BEVEL,
+    ]
+    .into_iter()
+    .find(|mapping| mapping.aliases.contains(&name))
+    .or_else(|| filter_mapping(name))
 }
 
 /// An unnamed, built-in figure mask. Unlike a loaded figure, `size` here
@@ -325,6 +336,12 @@ pub enum ScriptFilter {
     Gradient(ScriptGradient),
     Mask(ScriptMask),
     Noise(ScriptNoise),
+    Bevel {
+        width: u32,
+        /// Hundredths of a unit of relief, lit at tenths of a degree.
+        height: u32,
+        angle: i32,
+    },
     Sharpen {
         /// Tenths of a percent, up to eight times the original detail.
         strength: u32,
@@ -381,6 +398,11 @@ impl ScriptFilter {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_mask" => Self::Mask(ScriptMask::default()),
+            "aviutl_bevel" => Self::Bevel {
+                width: 4,
+                height: 100,
+                angle: -450,
+            },
             "noise" => Self::Noise(ScriptNoise::default()),
             "sharpen" => Self::Sharpen {
                 strength: 500,
@@ -534,6 +556,15 @@ impl ScriptFilter {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
             (Self::Noise(n), name) => return n.set(name, value, frame),
+            (Self::Bevel { width, .. }, "宽" | "幅" | "width") => {
+                *width = value.round_ties_even().clamp(0.0, 100.0) as u32
+            }
+            (Self::Bevel { height, .. }, "高度" | "高さ" | "height") => {
+                *height = (value.clamp(0.0, 3.0) * 100.0) as u32
+            }
+            (Self::Bevel { angle, .. }, "角度" | "angle") => {
+                *angle = (value.clamp(-360.0, 360.0) * 10.0) as i32
+            }
             (Self::Sharpen { strength, .. }, "strength") => {
                 *strength = (value.clamp(0.0, 800.0) * 10.0) as u32
             }

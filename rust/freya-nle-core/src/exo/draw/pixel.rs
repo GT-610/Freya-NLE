@@ -66,6 +66,12 @@ impl Pixel {
         Self::Yc(result)
     }
 
+    /// Alpha conversion used by the classic YC pixel callbacks. This differs
+    /// from rounding `alpha * 4096 / 255` on some intermediate coverages.
+    pub fn alpha_yc(alpha: u8) -> i16 {
+        (((i32::from(alpha) * 64 + 1) * 16448) >> 16) as i16
+    }
+
     pub fn yc(self) -> Yc {
         let [r, g, b, a] = match self {
             Self::Yc(yc) => return yc,
@@ -79,7 +85,7 @@ impl Pixel {
             component(4918, 9655, 1875, -3),
             component(-2775, -5449, 8224, 1),
             component(8224, -6887, -1337, 1),
-            (((a * 64 + 1) * 16448) >> 16) as i16,
+            Self::alpha_yc(a as u8),
         ]
     }
 
