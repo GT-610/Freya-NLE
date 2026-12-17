@@ -339,7 +339,52 @@ pub struct ScriptCamera {
     pub fov: f64,
 }
 
+impl LuaUserdata for ScriptCamera {}
+
 impl ScriptCamera {
+    /// Each call returns a fresh table. Editing the snapshot is not a camera
+    /// update, even if the next query comes from the same script.
+    fn snapshot(vm: &mut Vm, camera: Option<Self>, height: f64) -> Value {
+        let Some(camera) = camera else {
+            // The no-camera branch of classic getoption returns d directly
+            // in fixed-point units, unlike the active camera's scaled d.
+            return Value::Table(
+                vm.new_table()
+                    .with("x", Value::Int(0))
+                    .with("y", Value::Int(0))
+                    .with("z", Value::Int(-1024))
+                    .with("d", Value::Int(0x400000))
+                    .with("tx", Value::Int(0))
+                    .with("ty", Value::Int(0))
+                    .with("tz", Value::Int(0))
+                    .with("rz", Value::Int(0))
+                    .with("ux", Value::Int(0))
+                    .with("uy", Value::Int(-1))
+                    .with("uz", Value::Int(0))
+                    .build(),
+            );
+        };
+        let [ux, uy, uz] = camera.up();
+        let distance = height * 0.5 / (camera.fov.clamp(0.01, 179.99).to_radians() * 0.5).tan();
+        Value::Table(
+            vm.new_table()
+                .with("rz", Value::Float(camera.roll))
+                .with("ux", Value::Float(ux))
+                .with("uy", Value::Float(uy))
+                .with("uz", Value::Float(uz))
+                .with("d", Value::Float(distance))
+                .with("x", Value::Float(camera.x))
+                .with("y", Value::Float(camera.y))
+                .with("z", Value::Float(camera.z))
+                .with("tx", Value::Float(camera.tx))
+                .with("ty", Value::Float(camera.ty))
+                .with("tz", Value::Float(camera.tz))
+                .with("roll", Value::Float(camera.roll))
+                .with("fov", Value::Float(camera.fov))
+                .build(),
+        )
+    }
+
     // ExEdit screen coordinates have positive Y down. Rotate the unrolled
     // up vector around the viewing axis; choose a stable right axis at a pole.
     fn up(self) -> [f64; 3] {
@@ -1058,27 +1103,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
 
     let camera = context
         .camera
-        .map(|camera| {
-            let [ux, uy, uz] = camera.up();
-            let distance = f64::from(context.screen.1) * 0.5
-                / (camera.fov.clamp(0.01, 179.99).to_radians() * 0.5).tan();
-            vm.new_table()
-                .with("rz", Value::Float(camera.roll))
-                .with("ux", Value::Float(ux))
-                .with("uy", Value::Float(uy))
-                .with("uz", Value::Float(uz))
-                .with("d", Value::Float(distance))
-                .with("x", Value::Float(camera.x))
-                .with("y", Value::Float(camera.y))
-                .with("z", Value::Float(camera.z))
-                .with("tx", Value::Float(camera.tx))
-                .with("ty", Value::Float(camera.ty))
-                .with("tz", Value::Float(camera.tz))
-                .with("roll", Value::Float(camera.roll))
-                .with("fov", Value::Float(camera.fov))
-                .build()
-        })
-        .unwrap_or_else(|| vm.new_table().build());
+        .map_or(Value::Nil, |camera| vm.create_userdata(camera));
     let base_values = context
         .base
         .map(|base| {
@@ -1123,9 +1148,9 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         getoption,
         Box::new([
             options,
-            Value::Table(camera),
+            camera,
             script_name,
-            Value::Int(i64::from(context.camera.is_some())),
+            Value::Float(context.screen.1.into()),
         ]),
     );
     let pixel_arg = match context.pixels {
@@ -2221,13 +2246,21 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             Ok(vm.nat_return(function, &[Value::Int(mode.into())]))
         }
         "camera_param" => {
-            let camera = vm.nat_upval(function, 1);
-            Ok(vm.nat_return(function, &[camera]))
+            let camera = match vm.nat_upval(function, 1) {
+                Value::Userdata(data) => data.downcast::<ScriptCamera>().copied(),
+                Value::Nil => None,
+                _ => return Err(host_error(vm, "script camera state lost")),
+            };
+            let Value::Float(height) = vm.nat_upval(function, 3) else {
+                return Err(host_error(vm, "script camera dimensions lost"));
+            };
+            let snapshot = ScriptCamera::snapshot(vm, camera, height);
+            Ok(vm.nat_return(function, &[snapshot]))
         }
-        "camera_mode" => {
-            let mode = vm.nat_upval(function, 3);
-            Ok(vm.nat_return(function, &[mode]))
-        }
+        "camera_mode" => Ok(vm.nat_return(
+            function,
+            &[Value::Int((!vm.nat_upval(function, 1).is_nil()).into())],
+        )),
         // The renderer runs one whole image (index=0, num=1), never a
         // per-character invocation or an ExEdit settings-dialog overlay.
         "gui" | "multi_object" => Ok(vm.nat_return(function, &[Value::Bool(false)])),
@@ -4288,6 +4321,10 @@ mod tests {
             assert(cam.rz==15 and math.abs(cam.ux^2+cam.uy^2+cam.uz^2-1)<1e-8)
             assert(cam.x == 12 and cam.y == -8 and cam.z == 900)
             assert(cam.tx == 1 and cam.tz == 3 and cam.fov == 30)
+            cam.x = 90
+            obj.screen_h = 0
+            local again = getoption("camera_param")
+            assert(again.x == 12 and math.abs(again.d - 540/math.tan(math.rad(15))) < 1e-8)
             assert(obj.getoption("script_name") == "test@sample")
             obj.script_name = "changed"
             assert(getoption("script_name",0,true) == "test@sample")
@@ -4304,11 +4341,15 @@ mod tests {
     }
 
     #[test]
-    fn getoption_without_a_camera_returns_an_empty_table() {
+    fn getoption_without_a_camera_reports_classic_defaults_but_mode_zero() {
         evaluate_script_draw(
             r#"
             local cam = obj.getoption("camera_param")
-            assert(next(cam) == nil)
+            assert(cam.x==0 and cam.y==0 and cam.z==-1024 and cam.d==4194304)
+            assert(cam.tx==0 and cam.ty==0 and cam.tz==0 and cam.rz==0)
+            assert(cam.ux==0 and cam.uy==-1 and cam.uz==0)
+            cam.tx=5
+            assert(getoption("camera_param").tx==0)
             assert(getoption("camera_mode") == 0)
             obj.load("figure", "円", 0xffffff, 10)
             "#,

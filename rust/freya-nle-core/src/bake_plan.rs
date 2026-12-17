@@ -3372,8 +3372,8 @@ fn evaluated_camera_control(
 
 /// The scene camera a script on this layer sees, or none when no camera targets it.
 ///
-/// ExEdit reports the camera a script's own layer falls under; a layer outside every
-/// camera's range has no camera, and the script reads an empty table there.
+/// Outside a camera's target range, Lua reports camera mode zero and supplies
+/// ExEdit's default view parameters without enabling a scene camera.
 fn script_camera_at(
     camera_targets: Option<(i32, i32)>,
     layer: i32,

@@ -591,13 +591,62 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 455
-                && animation_draw_free >= 234
+            evaluated >= 461
+                && animation_draw_free >= 240
                 && animation_mutations >= 48
-                && filtered_animations >= 31,
+                && filtered_animations >= 36,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_depth_effect_uses_the_default_view_without_enabling_a_camera() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+         [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=20\n\
+         [0.1]\n_name=动画效果\nname=TA-深度效果器@TA-Track\ntrack2=-150\n\
+         [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(0);
+    // The object is 150 px behind the focus plane: 100 px in focus,
+    // then halfway through the 100 px transition towards the far colour.
+    let layer = &frame.layers[0];
+    assert_eq!(layer.transform.scale_percent, 150.0);
+    let tint = layer.effects.iter().find(|e| e.id == "monochrome").unwrap();
+    assert_eq!(tint.params["color"], "#f9344c");
+    assert_eq!(tint.params["strength"], 50.0);
+    assert_eq!(tint.params["preserveLuma"], false);
+    let blur = layer
+        .effects
+        .iter()
+        .find(|e| e.id == "aviutl_blur")
+        .unwrap();
+    assert_eq!(blur.params["radiusX"], 5);
+    assert_eq!(blur.params["radiusY"], 5);
 }
 
 #[test]
