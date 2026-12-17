@@ -3057,6 +3057,7 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
         ),
         ScriptFilter::Clip { .. }
         | ScriptFilter::BorderBlur { .. }
+        | ScriptFilter::Polar { .. }
         | ScriptFilter::Resize { .. }
         | ScriptFilter::Expand { .. }
         | ScriptFilter::ImageLoop { .. }

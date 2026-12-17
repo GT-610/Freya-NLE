@@ -2555,6 +2555,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             filter,
             ScriptFilter::Clip { .. }
                 | ScriptFilter::BorderBlur { .. }
+                | ScriptFilter::Polar { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
                 | ScriptFilter::ImageLoop { .. }
@@ -2623,6 +2624,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 let fixed = (zoom * 65536.0).trunc() * f64::from(w) / f64::from(tile_width);
                 set_table_field(vm, obj, "zoom", Value::Float(fixed.trunc() / 65536.0))?;
             }
+        }
+        // The polar image is centred on its new disc, not on a previous
+        // crop or expansion. A sub-pixel band leaves the image untouched.
+        if matches!(filter, ScriptFilter::Polar { .. }) && ScriptFilter::polar_band(w, h) != 0 {
+            set_table_field(vm, obj, "cx", Value::Float(0.0))?;
+            set_table_field(vm, obj, "cy", Value::Float(0.0))?;
         }
         // Keep the original pixels anchored. Lua can explicitly cancel the
         // half-pixel shift by editing obj.cx/cy after the operation.
@@ -3715,6 +3722,50 @@ mod tests {
                 Err(ScriptDrawError::NeedsPixels { resource: None, .. })
             ));
         }
+    }
+
+    #[test]
+    fn polar_transform_resets_the_xy_pivot_and_truncates_before_scaling() {
+        let output = evaluate(
+            "load('figure','square',0,5); obj.cx=1; obj.cy=-3; obj.cz=5; \
+             effect('極座標変換','中心径',2.5,'拡大率',150,'回転',-45.5,'渦巻き',1.25); \
+             assert(obj.w==22 and obj.h==22 and obj.cx==0 and obj.cy==0 and obj.cz==5); \
+             effect('极坐标变换','缩放率',999,'漩涡',-50,'中心径',3000,'旋转',4100); \
+             assert(obj.w==4224 and obj.h==4224); \
+             effect('Polar transform','scale',800); assert(obj.w==8192 and obj.h==8192)",
+        )
+        .unwrap();
+        let filters: Vec<_> = output
+            .buffer_ops
+            .iter()
+            .filter_map(|op| match op.transfer {
+                ScriptBufferTransfer::FilterObject(filter) => Some(filter),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            filters,
+            [
+                ScriptFilter::Polar {
+                    inner: 2,
+                    scale: 1500,
+                    angle: -455,
+                    spiral: 125
+                },
+                ScriptFilter::Polar {
+                    inner: 2000,
+                    scale: 8000,
+                    angle: 36000,
+                    spiral: -800
+                },
+                ScriptFilter::Polar {
+                    inner: 0,
+                    scale: 8000,
+                    angle: 0,
+                    spiral: 0
+                },
+            ]
+        );
     }
 
     #[test]

@@ -3,6 +3,8 @@
 use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
 use freya_nle_core::exo::ScriptFilter;
 
+mod polar;
+
 pub(super) fn apply(
     mut image: Pixmap,
     filter: ScriptFilter,
@@ -47,7 +49,13 @@ pub(super) fn apply(
         ScriptFilter::BorderBlur { radius, aspect, .. } => {
             ScriptFilter::border_radii(radius, aspect, w, h).0 as usize * size_of::<u32>()
         }
+        ScriptFilter::Polar { .. }
+            if ScriptFilter::polar_band(image.width(), image.height()) == 0 =>
+        {
+            return Ok(Some(image));
+        }
         ScriptFilter::QuarterTurns(1 | 3)
+        | ScriptFilter::Polar { .. }
         | ScriptFilter::ImageLoop { .. }
         | ScriptFilter::Mirror { .. }
         | ScriptFilter::Clip { .. }
@@ -88,6 +96,16 @@ pub(super) fn apply(
         }
         ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
         ScriptFilter::QuarterTurns(_) => (),
+        ScriptFilter::Polar {
+            inner,
+            angle,
+            spiral,
+            ..
+        } => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            polar::project(&image, &mut dest, inner.min(2000), angle, spiral, work)?;
+            image = dest;
+        }
         ScriptFilter::ImageLoop { offset: [x, y], .. } => {
             let mut dest = new_buffer(w, h, bytes)?;
             let (tw, th) = (image.width() as usize, image.height() as usize);

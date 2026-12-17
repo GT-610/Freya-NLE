@@ -1329,6 +1329,13 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        let ring = render(
+            "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
+            "effect('极坐标变换','中心径',2); assert(obj.w==24 and obj.h==24); local _,a=getpixel(12,12); assert(a==0)",
+        );
+        let red = |x: usize| ring[(16 * 32 + x) * 4];
+        assert_eq!([red(16), red(18), red(26), red(28)], [4, 255, 255, 4]);
+        assert!(red(17).abs_diff(130) <= 1);
         let painted = render(
             "",
             "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",
@@ -1377,6 +1384,27 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let wheels = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(wheels).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            for name in ["彩虹轮", "彩虹轮2"] {
+                let entry = script.entries.iter().find(|e| e.name == name).unwrap();
+                let body = format!(
+                    "obj.track0=4; obj.track1=6; obj.track2=30;\n{}\nassert(obj.w==22 and obj.h==22)",
+                    entry.source(&source).unwrap()
+                );
+                let wheel = render(&body, "");
+                let rgb = |x: usize, y: usize| &wheel[(y * 32 + x) * 4..(y * 32 + x) * 4 + 3];
+                assert_eq!(rgb(16, 16), rgb(0, 0));
+                // The inscribed square leaves the wrap seam at the top
+                // transparent. Its centre maps to the opposite side.
+                assert_eq!(rgb(16, 10), rgb(0, 0));
+                assert!(rgb(16, 22).iter().any(|&c| c > 128), "{name}");
+                assert_ne!(rgb(16, 22), rgb(16, 23));
+            }
             let rounded = std::path::Path::new(&root).join("script/杂项/圆角化.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(rounded).unwrap(),
