@@ -2546,6 +2546,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Border { radius: 0, .. }
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
@@ -2563,6 +2564,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         if matches!(
             filter,
             ScriptFilter::Clip { .. }
+                | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
                 | ScriptFilter::Raster { .. }
@@ -3820,6 +3822,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn border_expands_symmetrically_with_integer_tracks_and_a_solid_color() {
+        let output = evaluate(
+            "load('figure','square',0,2); obj.cx=2; obj.cy=3; effect('Border'); \
+             assert(obj.w==10 and obj.h==10 and obj.cx==2 and obj.cy==3); \
+             effect('描边','大小',0.5); effect('描边','大小',0.51,'模糊',105,'颜色',0x12abcd); \
+             assert(obj.w==12 and obj.h==12); effect('縁取り','サイズ',510,'ぼかし',-1,'色',0xff0011); \
+             assert(obj.w==1012 and obj.h==1012)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (radius, blur, color)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(3, 10, 0), (1, 100, 0x12abcd), (500, 0, 0xff0011)])
+        {
+            let filter = ScriptFilter::Border {
+                radius,
+                blur,
+                color,
+            };
+            assert_eq!(op.transfer, ScriptBufferTransfer::FilterObject(filter));
+            assert_eq!(filter.dimensions(8188, 2), (8190, 4));
+        }
+        assert!(matches!(
+            evaluate("load('figure','square',0,4); effect('描边','file','texture.png')"),
+            Err(ScriptDrawError::Unsupported(_)) | Err(ScriptDrawError::Runtime(_))
+        ));
     }
 
     #[test]

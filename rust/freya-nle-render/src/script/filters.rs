@@ -45,6 +45,8 @@ pub(super) fn apply(
         ScriptFilter::Blur { .. } => {
             bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
         }
+        ScriptFilter::Border { .. } if w == image.width() => return Ok(Some(image)),
+        ScriptFilter::Border { .. } => bytes + image.width() as usize * size_of::<u32>(),
         ScriptFilter::BorderBlur { radius: 0, .. } => return Ok(Some(image)),
         ScriptFilter::BorderBlur { alpha: true, .. } => bytes / 4 * size_of::<u16>(),
         ScriptFilter::BorderBlur { radius, aspect, .. } => {
@@ -101,6 +103,11 @@ pub(super) fn apply(
         }
         ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
         ScriptFilter::QuarterTurns(_) => (),
+        ScriptFilter::Border { blur, color, .. } => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            border(&image, &mut dest, blur, color);
+            image = dest;
+        }
         ScriptFilter::Raster {
             height,
             speed,
@@ -484,6 +491,54 @@ pub(super) fn apply(
 
 fn alpha12(p: &[u8; 4]) -> u32 {
     (u32::from(p[3]) * 4096 + 127) / 255
+}
+
+/// Apply gain and saturation after *each* axis, then composite the original
+/// over the coloured coverage. Only the vertical running sums need storage.
+fn border(image: &Pixmap, dest: &mut Pixmap, blur: u32, color: u32) {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let width = dest.width() as usize;
+    let radius = (width - w) / 2;
+    let kernel = 2 * radius + 1;
+    let gain =
+        (1024.0 / (1.0 + (2 * radius) as f64 * f64::from(blur.min(100)) / 100.0)).round() as u32;
+    let coverage = |sum: u32| ((sum * gain) >> 10).min(4096);
+    let [_, r, g, b] = color.to_be_bytes();
+    let tint = [r, g, b, 255].map(u32::from);
+    let src = image.data().as_chunks::<4>().0;
+    let mut columns = vec![0_u32; w];
+    for (y, row) in dest
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(width)
+        .enumerate()
+    {
+        for (x, sum) in columns.iter_mut().enumerate() {
+            if y >= kernel {
+                *sum -= alpha12(&src[(y - kernel) * w + x]);
+            }
+            if y < h {
+                *sum += alpha12(&src[y * w + x]);
+            }
+        }
+        let mut sum = 0;
+        for (x, p) in row.iter_mut().enumerate() {
+            if x >= kernel {
+                sum -= coverage(columns[x - kernel]);
+            }
+            if x < w {
+                sum += coverage(columns[x]);
+            }
+            if (radius..w + radius).contains(&x) && (radius..h + radius).contains(&y) {
+                *p = src[(y - radius) * w + (x - radius)];
+            }
+            let behind = coverage(sum) * (255 - u32::from(p[3]));
+            for (channel, value) in p.iter_mut().zip(tint) {
+                *channel += ((value * behind + 2048 * 255) / (4096 * 255)) as u8;
+            }
+        }
+    }
 }
 
 /// These filters only remove coverage. Keep the straight colour of the source.
@@ -1041,6 +1096,59 @@ mod tests {
         let result = apply(edge, smooth, (2, 1), 44, &mut work).unwrap().unwrap();
         assert_eq!(result.data(), &[128, 0, 0, 128]);
         assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn border_saturates_vertical_coverage_before_the_horizontal_pass() {
+        let mut image = Pixmap::new(1, 3).unwrap();
+        image
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .fill([0, 0, 255, 255]);
+        let filter = ScriptFilter::Border {
+            radius: 1,
+            blur: 50,
+            color: 0xff0000,
+        };
+        let mut work = 3 * 5 * 4 + 4;
+        assert!(matches!(
+            apply(image.clone(), filter, (1, 1), 75, &mut work),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        let dest = apply(image, filter, (1, 1), 76, &mut work)
+            .unwrap()
+            .unwrap();
+        assert_eq!((dest.width(), dest.height(), work), (3, 5, 0));
+        let p = dest.data().as_chunks::<4>().0;
+        assert_eq!(p[0], [64, 0, 0, 64]);
+        assert_eq!(p[6], [128, 0, 0, 128]);
+        assert_eq!(p[7], [0, 0, 255, 255]);
+        assert_eq!(p[14], p[0]);
+    }
+
+    #[test]
+    fn border_places_the_original_over_a_translucent_outline() {
+        let mut image = Pixmap::new(1, 1).unwrap();
+        image.data_mut().copy_from_slice(&[0, 128, 0, 128]);
+        let filter = ScriptFilter::Border {
+            radius: 2,
+            blur: 0,
+            color: 0x8000ff,
+        };
+        let dest = apply(image, filter, (1, 1), 108, &mut 104)
+            .unwrap()
+            .unwrap();
+        for (i, p) in dest.data().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                *p,
+                if i == 12 {
+                    [32, 128, 64, 192]
+                } else {
+                    [64, 0, 128, 128]
+                }
+            );
+        }
     }
 
     #[test]

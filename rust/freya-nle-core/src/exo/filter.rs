@@ -220,6 +220,11 @@ pub enum ScriptFilter {
         glow: u32,
         fixed: bool,
     },
+    Border {
+        radius: u32,
+        blur: u32,
+        color: u32,
+    },
     BorderBlur {
         radius: u32,
         aspect: i32,
@@ -335,6 +340,11 @@ impl ScriptFilter {
                 aspect: 0,
                 glow: 0,
                 fixed: false,
+            },
+            "border" => Self::Border {
+                radius: 3,
+                blur: 10,
+                color: 0,
             },
             "border_blur" => Self::BorderBlur {
                 radius: 5,
@@ -537,6 +547,13 @@ impl ScriptFilter {
                 g.blend = value as u8
             }
             (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 1000.0) as u32,
+            (Self::Border { radius, .. }, "size") => {
+                *radius = value.round_ties_even().clamp(0.0, 500.0) as u32
+            }
+            (Self::Border { blur, .. }, "blur") => {
+                *blur = value.round_ties_even().clamp(0.0, 100.0) as u32
+            }
+            (Self::Border { color, .. }, "color") => *color = (value as i64 & 0xffffff) as u32,
             (Self::BorderBlur { radius, .. }, "size") => {
                 *radius = value.round_ties_even().clamp(0.0, 2000.0) as u32
             }
@@ -677,6 +694,26 @@ impl ScriptFilter {
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::Border { radius, .. } => {
+                if width == 0 || height == 0 {
+                    return (width, height);
+                }
+                let radius = radius.min(500);
+                // When the kernel exceeds either axis, classic temporarily
+                // pads both before fitting the outline, then trims that pad.
+                let small = width.min(height) <= 2 * radius;
+                let room = |size| {
+                    let pad = if small {
+                        (2 * radius).saturating_sub(size) / 2 + 1
+                    } else {
+                        0
+                    };
+                    ((super::MAX_SCRIPT_DIMENSION as u32).saturating_sub(size) / 2)
+                        .saturating_sub(pad)
+                };
+                let growth = 2 * radius.min(room(width)).min(room(height));
+                (width + growth, height + growth)
+            }
             Self::Raster {
                 width: amplitude,
                 height: wavelength,

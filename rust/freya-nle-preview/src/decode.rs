@@ -1384,6 +1384,35 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            for name in ["平滑描边", "滑边", "光彩", "内描边"] {
+                let folder = if name == "内描边" {
+                    "杂项"
+                } else {
+                    "[Kaisatsu]"
+                };
+                let path = std::path::Path::new(&root).join(format!("script/{folder}/{name}.anm"));
+                let (script, source) = ScriptFile::parse_with_classic_encoding(
+                    &std::fs::read(path).unwrap(),
+                    ScriptFormat::Classic,
+                    Some(TextEncoding::Gbk),
+                );
+                let body = format!(
+                    "obj.track0=5; obj.track1=5; obj.track2=2; obj.track3=0; obj.check0=false; local color,huchi_clip,nameraka,opt=0x00ff00,0,0,1;\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                let frame = render(solid, &body);
+                let pixel = |x: usize| frame.as_chunks::<4>().0[16 * 32 + x];
+                assert_eq!(pixel(16), [255, 0, 0, 255], "{name}");
+                if name == "内描边" {
+                    assert_eq!(pixel(7), pixel(0));
+                    assert_eq!(pixel(9), [0, 255, 0, 255]);
+                } else {
+                    assert_eq!(pixel(8), [255, 0, 0, 255], "{name}");
+                    assert_eq!(pixel(6), [0, 255, 0, 255], "{name}");
+                    assert!(pixel(3)[1] > pixel(1)[1], "{name}");
+                }
+            }
             let presets = std::path::Path::new(&root).join("script/基础预设/@动画效果1.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(presets).unwrap(),
@@ -1396,10 +1425,7 @@ mod tests {
                     "obj.track0=12; obj.track1=12; obj.track2=0; obj.track3=0; local dir0,dir1,h,iro,ty=1,0,8,0,0;\n{}\nassert(obj.w==30 and obj.h==16)",
                     entry.source(&source).unwrap()
                 );
-                let frame = render(
-                    "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
-                    &body,
-                );
+                let frame = render(solid, &body);
                 let red = |x: usize, y: usize| frame[(32 * (y + 8) + x) * 4];
                 if name == "光栅" {
                     // The two crests shift the source left five and right four.
@@ -1474,10 +1500,7 @@ mod tests {
             );
             // Fill the entire 16x16 input so the corners and edge locations
             // don't depend on the inscribed square's antialiasing.
-            let frame = render(
-                "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
-                &body,
-            );
+            let frame = render(solid, &body);
             let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
             assert_eq!(red(16, 16), 255);
             assert!(red(8, 8) < 10);
