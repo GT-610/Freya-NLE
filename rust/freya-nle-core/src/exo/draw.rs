@@ -834,6 +834,8 @@ fn run_frame(
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     install_module_loader(vm, search, context.module_encoding, true)
         .map_err(|error| runtime_error(vm, &error))?;
+    super::globals::install(vm, context.frame, context.totalframe)
+        .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm, layer_size.is_some());
     let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
@@ -3173,6 +3175,47 @@ mod tests {
 
     fn evaluate(body: &str) -> Result<ScriptDrawOutput, ScriptDrawError> {
         evaluate_script_draw(body, &context(), &ScriptDrawBudget::default())
+    }
+
+    #[test]
+    fn color_globals_convert_packed_channels_and_follow_host_time() {
+        evaluate(
+            r#"
+            local r,g,b = RGB(0x124080ff)
+            assert(r==64 and g==128 and b==255)
+            assert(RGB(r,g,b)==0x4080ff and RGB('0x40','128',255)==0x4080ff)
+            assert(RGB(1.5,2.5,3.6)==0x020204 and RGB(0,0,-1)==-1)
+            assert(RGB(1,256,0)==0x010000 and RGB(0,256,0)==0x010000)
+            assert(RGB(0,1,2,9)==0x102 and RGB(0x123456,0.5)==0x12)
+            local h,s,v = HSV(0x4180ba)
+            assert(h==209 and s==65 and v==73)
+            assert(HSV(0xff0001)==360 and HSV(0)==0)
+            assert(HSV(90,50,50)==0x608040 and HSV(90,100,70)==0x59b200)
+            assert(HSV(10,200,100)==0xff0000 and HSV(-30,100,100)==0xff0080)
+            for i,col in ipairs({0xff0000,0xffff00,0x00ff00,0x00ffff,0x0000ff,0xff00ff}) do
+                assert(HSV((i-1)*60+360,100,100)==col and HSV(HSV(col))==col)
+            end
+        "#,
+        )
+        .unwrap();
+        for (frame, rgb, hsv) in [
+            (0, 0xff0000, 0xff0000),
+            (15, 0x807f00, 0x00ffff),
+            (29, 0x09f600, 0xff0033),
+        ] {
+            let ctx = ScriptDrawContext { frame, ..context() };
+            let body = format!(
+                "obj.frame=2; obj.time=1; obj.totaltime=5; obj.totalframe=11; \
+                assert(RGB(255,0,0,0,255,0)=={rgb} and HSV(0,100,100,360,100,100)=={hsv})"
+            );
+            evaluate_script_animation(&body, &ctx, &ScriptDrawBudget::default()).unwrap();
+        }
+        for body in ["RGB()", "HSV(false)", "RGB(1,2,'no')", "HSV(0,1,2,3,4,nil)"] {
+            assert!(
+                matches!(evaluate(body), Err(ScriptDrawError::Runtime(_))),
+                "{body}"
+            );
+        }
     }
 
     #[test]

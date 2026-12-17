@@ -1313,7 +1313,7 @@ mod tests {
         let original = render("", "");
         let painted = render(
             "",
-            "assert(getpixel(8,8)==0x4180ba); putpixel(8,8,0xff0000,1)",
+            "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",
         );
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&painted[center..center + 4], &[255, 0, 0, 255]);

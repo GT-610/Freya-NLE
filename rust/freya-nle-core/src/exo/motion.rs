@@ -228,6 +228,8 @@ fn evaluate_frame(
 ) -> Result<f64, MotionError> {
     install_module_loader(vm, search, context.module_encoding, false)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
+    super::globals::install(vm, frame, context.duration)
+        .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
 
     let getpoint = vm.native_with(
         getpoint,
@@ -498,6 +500,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(samples[0].value, 0.5);
+    }
+
+    #[test]
+    fn motion_colors_share_the_drawing_scripts_object_clock() {
+        let samples = evaluate_motion(
+            "local r,g,b=RGB(HSV(0,100,100,240,100,100)); return g",
+            &context(),
+            &MotionBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(samples[0].value, 0.0);
+        assert_eq!(samples[5].value, 255.0);
+        assert_eq!(samples[9].value, 102.0);
     }
 
     #[test]

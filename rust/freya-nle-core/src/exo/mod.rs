@@ -15,6 +15,7 @@
 mod draw;
 mod encoding;
 mod filter;
+mod globals;
 pub mod mapping;
 mod motion;
 mod script;
