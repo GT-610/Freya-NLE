@@ -42,6 +42,11 @@ pub(super) fn apply(
         ScriptFilter::Blur { .. } => {
             bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
         }
+        ScriptFilter::BorderBlur { radius: 0, .. } => return Ok(Some(image)),
+        ScriptFilter::BorderBlur { alpha: true, .. } => bytes / 4 * size_of::<u16>(),
+        ScriptFilter::BorderBlur { radius, aspect, .. } => {
+            ScriptFilter::border_radii(radius, aspect, w, h).0 as usize * size_of::<u32>()
+        }
         ScriptFilter::QuarterTurns(1 | 3)
         | ScriptFilter::ImageLoop { .. }
         | ScriptFilter::Mirror { .. }
@@ -405,6 +410,19 @@ pub(super) fn apply(
                 }
             }
         }
+        ScriptFilter::BorderBlur {
+            radius,
+            aspect,
+            alpha,
+        } => {
+            let (rx, ry) = ScriptFilter::border_radii(radius, aspect, w, h);
+            let pixels = image.data_mut().as_chunks_mut::<4>().0;
+            if alpha {
+                feather_alpha(pixels, w as usize, rx as usize, ry as usize);
+            } else {
+                feather_rectangle(pixels, w as usize, rx as usize, ry as usize);
+            }
+        }
         ScriptFilter::Blur { radius: 0, .. } => (),
         ScriptFilter::Blur {
             radius,
@@ -427,6 +445,79 @@ pub(super) fn apply(
         }
     }
     Ok(Some(image))
+}
+
+fn alpha12(p: &[u8; 4]) -> u32 {
+    (u32::from(p[3]) * 4096 + 127) / 255
+}
+
+/// These filters only remove coverage. Keep the straight colour of the source.
+fn reduce_alpha(p: &mut [u8; 4], coverage: u32) {
+    let old = u32::from(p[3]);
+    let new = (coverage * 255 + 2048) >> 12;
+    if new < old {
+        *p = p.map(|c| ((u32::from(c) * new + old / 2) / old) as u8);
+    }
+}
+
+fn feather_rectangle(pixels: &mut [[u8; 4]], w: usize, rx: usize, ry: usize) {
+    // ExEdit tabulates a half cosine in 12-bit steps. Combine the horizontal
+    // and vertical losses as a distance, not a product of two opacities.
+    let loss = |r: usize, d: usize| {
+        if d >= r {
+            return 0;
+        }
+        let phase = 4096 - (r + 1 + d) * 4096 / (2 * r + 1);
+        let angle = phase as f64 * std::f64::consts::PI / 4096.0;
+        (2048.0 * (1.0 - angle.cos())) as u32
+    };
+    let horizontal: Vec<_> = (0..rx).map(|x| loss(rx, x)).collect();
+    let h = pixels.len() / w;
+    for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
+        let dy = loss(ry, y.min(h - 1 - y));
+        for (x, p) in row.iter_mut().enumerate() {
+            let dx = horizontal.get(x.min(w - 1 - x)).copied().unwrap_or(0);
+            if dx != 0 || dy != 0 {
+                let fade = 2 * (dx * dx + dy * dy).isqrt();
+                reduce_alpha(p, alpha12(p).saturating_sub(fade));
+            }
+        }
+    }
+}
+
+fn feather_alpha(pixels: &mut [[u8; 4]], w: usize, rx: usize, ry: usize) {
+    // A separable box average with zero coverage outside the object. Sliding
+    // sums keep both passes linear even at the 2000-pixel radius limit.
+    let h = pixels.len() / w;
+    let mut vertical = vec![0_u16; pixels.len()];
+    for x in 0..w {
+        let at = |y: usize| alpha12(&pixels[y * w + x]);
+        let mut sum: u32 = (0..ry).map(at).sum();
+        for y in 0..h {
+            if y + ry < h {
+                sum += at(y + ry);
+            }
+            if y > ry {
+                sum -= at(y - ry - 1);
+            }
+            vertical[y * w + x] = (sum / (2 * ry + 1) as u32) as u16;
+        }
+    }
+    for (row, values) in pixels.chunks_exact_mut(w).zip(vertical.chunks_exact(w)) {
+        let mut sum: u32 = values[..rx].iter().copied().map(u32::from).sum();
+        for (x, p) in row.iter_mut().enumerate() {
+            if x + rx < w {
+                sum += u32::from(values[x + rx]);
+            }
+            if x > rx {
+                sum -= u32::from(values[x - rx - 1]);
+            }
+            let average = sum / (2 * rx + 1) as u32;
+            let a = alpha12(p);
+            let factor = ((average * a) >> 11).saturating_sub(4096);
+            reduce_alpha(p, (a * factor) >> 12);
+        }
+    }
 }
 
 fn resize_smooth(
@@ -910,6 +1001,65 @@ mod tests {
         let result = apply(edge, smooth, (2, 1), 44, &mut work).unwrap().unwrap();
         assert_eq!(result.data(), &[128, 0, 0, 128]);
         assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn border_blur_follows_the_rectangle_or_the_source_alpha_not_rgb() {
+        let mut image = Pixmap::new(7, 7).unwrap();
+        let pixels = image.data_mut().as_chunks_mut::<4>().0;
+        pixels.fill([255, 0, 0, 255]);
+        pixels[24] = [0; 4];
+        pixels[0] = [128, 0, 0, 128];
+        let render = |alpha, aspect| {
+            let filter = ScriptFilter::BorderBlur {
+                radius: 2,
+                aspect,
+                alpha,
+            };
+            let bytes = 7 * 7 * 4;
+            let limit = bytes
+                + if alpha {
+                    7 * 7 * 2
+                } else if aspect == -1000 {
+                    0
+                } else {
+                    8
+                };
+            let mut work = bytes;
+            assert!(matches!(
+                apply(image.clone(), filter, (7, 7), limit - 1, &mut work),
+                Err(ScriptRasterError::BufferBudget)
+            ));
+            let out = apply(image.clone(), filter, (7, 7), limit, &mut work)
+                .unwrap()
+                .unwrap();
+            assert_eq!(work, 0);
+            out.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&p| {
+                    assert_eq!(p, [p[3], 0, 0, p[3]]);
+                    p[3]
+                })
+                .collect::<Vec<_>>()
+        };
+        let edge = render(false, 0);
+        assert_eq!(edge[0], 0);
+        assert_eq!(edge[6], 6);
+        assert_eq!(edge[8], 186);
+        assert_eq!(&edge[21..28], &[79, 206, 255, 0, 255, 206, 79]);
+        let vertical = render(false, -1000);
+        assert_eq!(&vertical[21..28], &[255, 255, 255, 0, 255, 255, 255]);
+        assert_eq!(&vertical[0..3], &[0, 79, 79]);
+        let contour = render(true, 0);
+        assert_eq!(contour[6], 0);
+        // The two integer divisions give 3112/4096 at x=1; applying the
+        // contrast step before conversion to 8-bit gives 132.48, not 132.6.
+        assert_eq!(&contour[21..28], &[51, 132, 235, 0, 235, 132, 51]);
+        let horizontal = render(true, 1000);
+        assert_eq!(&horizontal[21..28], &[51, 51, 153, 0, 153, 51, 51]);
+        assert_eq!(horizontal[3], 255);
     }
 
     #[test]

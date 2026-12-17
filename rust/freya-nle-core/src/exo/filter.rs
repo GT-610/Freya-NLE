@@ -203,6 +203,12 @@ pub enum ScriptFilter {
         glow: u32,
         fixed: bool,
     },
+    BorderBlur {
+        radius: u32,
+        aspect: i32,
+        /// Follow the alpha contour instead of the image rectangle.
+        alpha: bool,
+    },
     Monochrome {
         color: u32,
         strength: f32,
@@ -298,6 +304,11 @@ impl ScriptFilter {
                 aspect: 0,
                 glow: 0,
                 fixed: false,
+            },
+            "border_blur" => Self::BorderBlur {
+                radius: 5,
+                aspect: 0,
+                alpha: false,
             },
             "monochrome" => Self::Monochrome {
                 color: 0xffffff,
@@ -470,6 +481,16 @@ impl ScriptFilter {
                 g.blend = value as u8
             }
             (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 1000.0) as u32,
+            (Self::BorderBlur { radius, .. }, "size") => {
+                *radius = value.round_ties_even().clamp(0.0, 2000.0) as u32
+            }
+            (
+                Self::BorderBlur { alpha, .. },
+                "透明度边缘模糊" | "边缘模糊透明度" | "透明度の境界をぼかす" | "blur_alpha",
+            ) => *alpha = value.round_ties_even() != 0.0,
+            (Self::BorderBlur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
+                *aspect = (value.clamp(-100.0, 100.0) * 10.0) as i32
+            }
             (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
                 *aspect = (value.clamp(-100.0, 100.0) * 10.0).round() as i32
             }
@@ -509,8 +530,16 @@ impl ScriptFilter {
 
     /// Aspect is in tenths of a percent, as on the classic trackbar.
     pub fn blur_radii(radius: u32, aspect: i32) -> (u32, u32) {
+        Self::aspect_radii(radius.min(1000), aspect)
+    }
+
+    pub fn border_radii(radius: u32, aspect: i32, w: u32, h: u32) -> (u32, u32) {
+        let (rx, ry) = Self::aspect_radii(radius.min(2000), aspect);
+        (rx.min(w / 2), ry.min(h / 2))
+    }
+
+    fn aspect_radii(radius: u32, aspect: i32) -> (u32, u32) {
         let aspect = aspect.clamp(-1000, 1000);
-        let radius = radius.min(1000);
         (
             radius * (1000 + aspect.min(0)) as u32 / 1000,
             radius * (1000 - aspect.max(0)) as u32 / 1000,

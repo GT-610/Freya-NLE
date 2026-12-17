@@ -2537,8 +2537,11 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ));
         }
     }
-    if matches!(filter, ScriptFilter::QuarterTurns(0)) {
-        // A complete turn does not swap buffers or invalidate a live pixel view.
+    if matches!(
+        filter,
+        ScriptFilter::QuarterTurns(0) | ScriptFilter::BorderBlur { radius: 0, .. }
+    ) {
+        // A no-op does not swap buffers or invalidate a live pixel view.
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
         return Ok(vm.nat_return(function, &[]));
     }
@@ -2546,11 +2549,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         if !matches!(field(vm, state, "animation"), Value::Bool(true)) {
             return Err(unsupported(vm));
         }
-        // These operations change the object texture itself. Resume with
-        // the decoded object even when Lua never explicitly reads a pixel.
+        // These operations need the logical object bounds, without the shape
+        // raster's transparent gutter. Resume even without an explicit pixel read.
         if matches!(
             filter,
             ScriptFilter::Clip { .. }
+                | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
                 | ScriptFilter::ImageLoop { .. }
@@ -3711,6 +3715,33 @@ mod tests {
                 Err(ScriptDrawError::NeedsPixels { resource: None, .. })
             ));
         }
+    }
+
+    #[test]
+    fn border_blur_uses_classic_track_limits_and_does_not_grow_the_image() {
+        let output = evaluate(
+            "load('figure','square',0,5); effect('边缘模糊'); \
+             effect('境界ぼかし','範囲',2.5,'縦横比',-25.5,'透明度の境界をぼかす',1); \
+             effect('Border blur','size',3000,'aspect',105,'blur_alpha',true); \
+             effect('边缘模糊','范围',0); assert(obj.w==10 and obj.h==10)",
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (radius, aspect, alpha)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(5, 0, false), (2, -255, true), (2000, 1000, true)])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::BorderBlur {
+                    radius,
+                    aspect,
+                    alpha
+                })
+            );
+        }
+        assert_eq!(ScriptFilter::border_radii(2000, -250, 4000, 33), (1500, 16));
     }
 
     #[test]

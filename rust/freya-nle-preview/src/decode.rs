@@ -1159,6 +1159,24 @@ mod tests {
     }
 
     #[test]
+    fn border_blur_observes_the_shape_rectangle_and_supports_pixel_retries() {
+        let scene = animation_scene(&[
+            "effect('边缘模糊','范围',2,'横纵比',100); local r,g,b,a=getpixel(0,2,'rgb'); assert(r==255 and a==79)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 6));
+        for row in frame.rgba.as_chunks::<32>().0 {
+            let alpha: Vec<_> = row.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert_eq!(alpha, [79, 206, 255, 255, 255, 255, 206, 79]);
+        }
+    }
+
+    #[test]
     fn animation_quarter_turns_update_dimensions_and_keep_the_pivot() {
         for (turns, x, y, w, h) in [
             (-4, 1, 2, 8, 6),
@@ -1359,6 +1377,30 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let rounded = std::path::Path::new(&root).join("script/杂项/圆角化.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(rounded).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=10; obj.check0=false;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            // Fill the entire 16x16 input so the corners and edge locations
+            // don't depend on the inscribed square's antialiasing.
+            let frame = render(
+                "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
+                &body,
+            );
+            let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
+            assert_eq!(red(16, 16), 255);
+            assert!(red(8, 8) < 10);
+            // A 5-wide box covers 3, then 4, then 5 opaque pixels. After
+            // contrast and compositing over the dark background: 54, 155, 255.
+            assert!(red(8, 16).abs_diff(54) <= 1);
+            assert!(red(9, 16).abs_diff(155) <= 1);
+            assert_eq!(red(10, 16), 255);
             let colors = std::path::Path::new(&root).join("script/文字效果/@TA交替运动.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(colors).unwrap(),
