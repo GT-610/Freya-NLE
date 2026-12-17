@@ -639,8 +639,8 @@ fn probe_script_entries(size: (u32, u32)) {
         // the draw cap and the diagonal cut gains a valid angle. Two formerly
         // draw-free presets also emit draws, rather than skipping their loops.
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (481, 244, 48, 39),
-            (320, 180) => (478, 242, 49, 40),
+            (0, 0) => (484, 246, 49, 39),
+            (320, 180) => (481, 244, 50, 40),
             _ => unreachable!(),
         };
         assert!(
@@ -700,6 +700,59 @@ fn classic_depth_effect_uses_the_default_view_without_enabling_a_camera() {
         .unwrap();
     assert_eq!(blur.params["radiusX"], 5);
     assert_eq!(blur.params["radiusY"], 5);
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_radial_fade_expands_midway_and_stops_after_the_entrance() {
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{TextRasterizer, rasterize_animation};
+
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+         [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=8\n\
+         [0.1]\n_name=动画效果\nname=缩放&放射模糊@淡化+α\ntrack0=10\ntrack1=100\ntrack2=100\ntrack3=100\n\
+         [0.2]\n_name=标准属性\nX=0\nY=0\n".as_bytes(),
+    ).unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let input = VideoFrame {
+        width: 16,
+        height: 16,
+        rgba: [255, 0, 0, 255].repeat(16 * 16),
+        timestamp_seconds: 5.0 / 30.0,
+    };
+    let frame = planner.evaluate(5);
+    let animation = frame.layers[0].animation.as_ref().unwrap();
+    let (image, delta) = rasterize_animation(animation, &input, None, &TextRasterizer::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!((delta.opacity, delta.scale_percent), (0.5, 150.0));
+    assert_eq!((image.width, image.height), (32, 32));
+    let row = &image.rgba.as_chunks::<4>().0[16 * 32..17 * 32];
+    assert_eq!(
+        [row[7][3], row[8][3], row[23][3], row[24][3]],
+        [192, 255, 255, 192]
+    );
+    assert!(planner.evaluate(10).layers[0].animation.is_none());
 }
 
 #[test]

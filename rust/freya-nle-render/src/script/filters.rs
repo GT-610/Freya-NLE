@@ -9,6 +9,7 @@ mod edges;
 mod mask;
 mod noise;
 mod polar;
+mod radial;
 mod raster;
 mod sharpen;
 
@@ -35,6 +36,8 @@ pub(super) fn apply(
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::RadialBlur(r) if r.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::RadialBlur(_) => bytes + image.data().len() / 4 * size_of::<ScriptYc>(),
         ScriptFilter::EdgeDetection { gain: 0, .. } => 0,
         ScriptFilter::EdgeDetection { .. } => edges::scratch_bytes(w, h),
         ScriptFilter::Bevel { width, height, .. } if width == 0 || height == 0 || w.min(h) < 2 => {
@@ -149,6 +152,11 @@ pub(super) fn apply(
         } => {
             let mut dest = new_buffer(w, h, bytes)?;
             polar::project(&image, &mut dest, inner.min(2000), angle, spiral, work)?;
+            image = dest;
+        }
+        ScriptFilter::RadialBlur(r) => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            radial::apply(&image, &mut dest, r, work)?;
             image = dest;
         }
         ScriptFilter::ImageLoop { offset: [x, y], .. } => {

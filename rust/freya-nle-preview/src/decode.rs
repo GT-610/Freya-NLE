@@ -1139,6 +1139,25 @@ mod tests {
     }
 
     #[test]
+    fn radial_blur_offsets_the_pivot_and_exposes_the_expanded_alpha_to_lua() {
+        let scene = animation_scene(&[
+            "effect('放射模糊','范围',50,'X',2); assert(obj.w==16 and obj.h==12 and obj.cx==2 and obj.cy==0); \
+             local r,g,b,a=getpixel(5,6,'rgb'); assert(r==255 and g==0 and b==0 and a==170)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.pivot_x), (8.0, 2.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (16, 12));
+        let pixels = frame.rgba.as_chunks::<4>().0;
+        assert_eq!(pixels[6 * 16 + 14], [255, 0, 0, 85]);
+        assert_eq!(pixels[6 * 16 + 15], [0; 4]);
+    }
+
+    #[test]
     fn animation_mirror_anchors_the_original_and_exposes_the_faded_copy() {
         let scene = animation_scene(&[
             "putpixel(1,4,0x00ff00,1); effect('镜像','界限调整',-1,'透明度',50,'淡化',300); assert(obj.h==10 and obj.cy==-2); local r,g,b,a=getpixel(1,5,'rgb'); assert(g==255 and a==128)",
@@ -1374,6 +1393,14 @@ mod tests {
         let red = |x: usize| ring[(16 * 32 + x) * 4];
         assert_eq!([red(16), red(18), red(26), red(28)], [4, 255, 255, 4]);
         assert!(red(17).abs_diff(130) <= 1);
+        let rays = render(
+            "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
+            "effect('放射模糊','范围',50,'X',4); assert(obj.w==32 and obj.h==32 and obj.cx==4)",
+        );
+        let red = |x: usize| rays[(16 * 32 + x) * 4];
+        // Source columns 0..15 still land at 8..23 despite 12/4 padding.
+        assert_eq!([red(8), red(23), red(26)], [255, 255, 4]);
+        assert!(red(7).abs_diff(214) <= 1 && red(24).abs_diff(171) <= 1);
         let painted = render(
             "",
             "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",

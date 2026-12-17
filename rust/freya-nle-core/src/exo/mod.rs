@@ -32,7 +32,8 @@ pub use draw::{
 };
 pub use encoding::TextEncoding;
 pub use filter::{
-    ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptMask, ScriptNoise, ScriptRgbSplit,
+    ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptMask, ScriptNoise, ScriptRadialBlur,
+    ScriptRgbSplit,
 };
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{

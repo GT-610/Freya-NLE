@@ -211,6 +211,39 @@ impl ScriptRgbSplit {
     }
 }
 
+/// The object filter extends each side along rays from an integer centre.
+/// Keep the host screen dimensions here so layout and rasterization apply
+/// the same limits even when the script overwrites obj.screen_w/h.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptRadialBlur {
+    /// Tenths of a percent, 0..=750.
+    pub strength: u32,
+    pub center: [i32; 2],
+    pub fixed: bool,
+    pub screen: [u32; 2],
+}
+
+impl ScriptRadialBlur {
+    /// Margins before and after the original image on each axis. Classic
+    /// trims the larger margin first, breaking ties on the trailing side.
+    pub fn margins(self, width: u32, height: u32) -> [(u32, u32); 2] {
+        let max = super::MAX_SCRIPT_DIMENSION as u32;
+        if self.fixed || width == 0 || height == 0 || width.max(height) > max {
+            return [(0, 0); 2];
+        }
+        let strength = self.strength.min(750);
+        let extend = |distance: i32| distance.max(0) as u32 * strength / (1000 - strength);
+        std::array::from_fn(|axis| {
+            let size = [width, height][axis];
+            let c = (size / 2) as i32 + self.center[axis].clamp(-2000, 2000);
+            let (before, after) = (extend(c), extend(size as i32 - c));
+            let room = (max - size).min(size.saturating_add(self.screen[axis]));
+            let before = before.min(room.div_ceil(2).max(room.saturating_sub(after)));
+            (before, after.min(room - before))
+        })
+    }
+}
+
 /// Script gradients use offsets in pixels, not normalized catalogue positions.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptGradient {
@@ -322,6 +355,7 @@ pub enum ScriptFilter {
         nearest: bool,
     },
     RgbSplit(ScriptRgbSplit),
+    RadialBlur(ScriptRadialBlur),
     DirectionalBlur {
         radius: u32,
         angle: f32,
@@ -402,7 +436,7 @@ pub enum ScriptFilter {
 }
 
 impl ScriptFilter {
-    pub(super) fn new(id: &str, time: f64) -> Option<Self> {
+    pub(super) fn new(id: &str, time: f64, screen: [u32; 2]) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_mask" => Self::Mask(ScriptMask::default()),
@@ -471,6 +505,12 @@ impl ScriptFilter {
                 angle: 50.0,
                 fixed: false,
             },
+            "radial_blur" => Self::RadialBlur(ScriptRadialBlur {
+                strength: 200,
+                center: [0; 2],
+                fixed: false,
+                screen,
+            }),
             "luminance_key" => Self::LumaKey {
                 threshold: 2048,
                 feather: 512,
@@ -718,6 +758,16 @@ impl ScriptFilter {
             (Self::DirectionalBlur { angle, .. }, "angle") => {
                 *angle = ((value.clamp(-3600.0, 3600.0) * 10.0).round() / 10.0) as f32
             }
+            (Self::RadialBlur(r), "strength" | "range") => {
+                r.strength = (value.clamp(0.0, 75.0) * 10.0) as u32
+            }
+            (Self::RadialBlur(r), "x" | "y") => {
+                r.center[usize::from(param == "y")] =
+                    value.round_ties_even().clamp(-2000.0, 2000.0) as i32
+            }
+            (Self::RadialBlur(r), "固定大小" | "サイズ固定" | "fixed") => {
+                r.fixed = value.round_ties_even() != 0.0
+            }
             (Self::LumaKey { threshold, .. }, "threshold") => {
                 *threshold = value.clamp(-4096.0, 8192.0) as i32
             }
@@ -862,6 +912,7 @@ impl ScriptFilter {
         }
         let diff = |a: u32, b: u32| (f64::from(a) - f64::from(b)) * 0.5;
         match self {
+            Self::RadialBlur(r) => r.margins(width, height).map(|(a, b)| diff(a, b)),
             Self::Mirror {
                 direction,
                 move_center: false,
@@ -1030,6 +1081,10 @@ impl ScriptFilter {
             Self::RgbSplit(split) => {
                 let [x, y] = split.displacement().map(i32::unsigned_abs);
                 (width.saturating_add(2 * x), height.saturating_add(2 * y))
+            }
+            Self::RadialBlur(r) => {
+                let [(l, right), (t, bottom)] = r.margins(width, height);
+                (width + l + right, height + t + bottom)
             }
             Self::DirectionalBlur {
                 radius,

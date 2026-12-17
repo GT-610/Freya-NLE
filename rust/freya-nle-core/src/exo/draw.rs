@@ -1122,6 +1122,8 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
             state_arg,
             Value::Int(context.frame.into()),
             Value::Float(context.time()),
+            Value::Int(context.screen.0.into()),
+            Value::Int(context.screen.1.into()),
         ]),
     );
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
@@ -2686,7 +2688,9 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
         return Ok(vm.nat_return(function, &[]));
     }
-    let mut filter = ScriptFilter::new(mapping.effect_id, time).ok_or_else(|| unsupported(vm))?;
+    let screen = [3, 4].map(|i| number_of(vm.nat_upval(function, i)).expect("host screen") as u32);
+    let mut filter =
+        ScriptFilter::new(mapping.effect_id, time, screen).ok_or_else(|| unsupported(vm))?;
     effect_parameters(vm, function, arguments, &name, |key, value| {
         filter.set(mapping, key, value, frame as i32)
     })?;
@@ -2700,7 +2704,8 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
-    ) || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
+    ) || matches!(filter, ScriptFilter::RadialBlur(r) if r.strength == 0)
+        || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
         || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
     {
         // A no-op does not swap buffers or invalidate a live pixel view.
@@ -2724,6 +2729,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
+                | ScriptFilter::RadialBlur(_)
                 | ScriptFilter::Raster { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
@@ -3781,6 +3787,41 @@ mod tests {
         let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
         assert_eq!((t.ox, t.oy), (1108.0, 2020.0));
+    }
+
+    #[test]
+    fn radial_blur_grows_away_from_the_centre_and_trims_larger_margins_first() {
+        let body = "load('figure','square',0,8); obj.screen_w=100; obj.cx=2; obj.cy=-1; \
+             effect('放射模糊','范围',0.09); assert(obj.w==16 and obj.h==16); \
+             effect('放射ブラー','範囲',50.09,'X',3.5,'Y',-2.5); \
+             assert(obj.w==32 and obj.h==32 and obj.cx==6 and obj.cy==-3); \
+             effect('Radial blur','strength',99,'x',-3000,'y',3000,'fixed',true); \
+             assert(obj.w==32 and obj.h==32 and obj.cx==6 and obj.cy==-3)";
+        let out = evaluate(body).unwrap();
+        assert_eq!(out.buffer_ops.len(), 3);
+        let ScriptBufferTransfer::FilterObject(ScriptFilter::RadialBlur(r)) =
+            out.buffer_ops[2].transfer
+        else {
+            panic!("missing radial blur")
+        };
+        assert_eq!(
+            (r.strength, r.center, r.screen),
+            (750, [-2000, 2000], [1920, 1080])
+        );
+        let mut r = crate::exo::ScriptRadialBlur {
+            fixed: false,
+            screen: [3, 4],
+            ..r
+        };
+        assert_eq!(r.margins(16, 12), [(0, 19), (16, 0)]);
+        r.center = [0, 0];
+        assert_eq!(r.margins(16, 12), [(10, 9), (8, 8)]);
+        assert_eq!(r.margins(8189, 8192), [(2, 1), (0, 0)]);
+        assert_eq!(r.margins(0, 12), [(0, 0); 2]);
+        assert!(matches!(
+            evaluate_script_animation("effect('放射模糊')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
     }
 
     #[test]
