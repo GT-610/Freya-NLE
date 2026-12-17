@@ -157,6 +157,15 @@ impl ScriptColorCorrection {
 pub enum ScriptFilter {
     /// Clockwise quarter turns, normalized to 0..=3.
     QuarterTurns(u8),
+    Raster {
+        width: u32,
+        height: u32,
+        /// Hundredths of a cycle per second, relative to the object start.
+        speed: i32,
+        time: f64,
+        vertical: bool,
+        random: bool,
+    },
     Polar {
         /// Inner radius in pixels, scale in tenths of a percent, angle in
         /// tenths of a degree and spiral in hundredths of a turn.
@@ -247,9 +256,17 @@ pub enum ScriptFilter {
 }
 
 impl ScriptFilter {
-    pub(super) fn new(id: &str) -> Option<Self> {
+    pub(super) fn new(id: &str, time: f64) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
+            "raster" => Self::Raster {
+                width: 100,
+                height: 100,
+                speed: 100,
+                time,
+                vertical: false,
+                random: false,
+            },
             "polar_transform" => Self::Polar {
                 inner: 0,
                 scale: 1000,
@@ -383,6 +400,19 @@ impl ScriptFilter {
         match (self, param) {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
+            }
+            (Self::Raster { width: size, .. }, "width")
+            | (Self::Raster { height: size, .. }, "height") => {
+                *size = value.round_ties_even().clamp(0.0, 2000.0) as u32;
+            }
+            (Self::Raster { speed, .. }, "speed") => {
+                *speed = (value.clamp(-40.0, 40.0) * 100.0) as i32;
+            }
+            (Self::Raster { vertical, .. }, "垂直光栅" | "縦ラスター" | "vertical") => {
+                *vertical = value != 0.0;
+            }
+            (Self::Raster { random, .. }, "随机振幅" | "ランダム振幅" | "random") => {
+                *random = value != 0.0;
             }
             (Self::Polar { inner, .. }, "centerX" | "中心点" | "inner") => {
                 *inner = value.round_ties_even().clamp(0.0, 2000.0) as u32;
@@ -647,6 +677,24 @@ impl ScriptFilter {
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::Raster {
+                width: amplitude,
+                height: wavelength,
+                vertical,
+                ..
+            } => {
+                if width == 0 || height == 0 || wavelength == 0 {
+                    return (width, height);
+                }
+                let size = if vertical { height } else { width };
+                let room = (super::MAX_SCRIPT_DIMENSION as u32).saturating_sub(size) / 2;
+                let expanded = size + 2 * amplitude.min(2000).min(room);
+                if vertical {
+                    (width, expanded)
+                } else {
+                    (expanded, height)
+                }
+            }
             Self::Polar { inner, scale, .. } => {
                 // Truncate before scaling as well as after.
                 let base = Self::polar_band(width, height);

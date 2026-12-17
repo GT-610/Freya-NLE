@@ -4,6 +4,7 @@ use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
 use freya_nle_core::exo::ScriptFilter;
 
 mod polar;
+mod raster;
 
 pub(super) fn apply(
     mut image: Pixmap,
@@ -54,7 +55,11 @@ pub(super) fn apply(
         {
             return Ok(Some(image));
         }
+        ScriptFilter::Raster { .. } if (w, h) == (image.width(), image.height()) => {
+            return Ok(Some(image));
+        }
         ScriptFilter::QuarterTurns(1 | 3)
+        | ScriptFilter::Raster { .. }
         | ScriptFilter::Polar { .. }
         | ScriptFilter::ImageLoop { .. }
         | ScriptFilter::Mirror { .. }
@@ -96,6 +101,18 @@ pub(super) fn apply(
         }
         ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
         ScriptFilter::QuarterTurns(_) => (),
+        ScriptFilter::Raster {
+            height,
+            speed,
+            time,
+            vertical,
+            random,
+            ..
+        } => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            raster::apply(&image, &mut dest, height, speed, time, vertical, random);
+            image = dest;
+        }
         ScriptFilter::Polar {
             inner,
             angle,

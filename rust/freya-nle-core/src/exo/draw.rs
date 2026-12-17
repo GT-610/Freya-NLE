@@ -1062,7 +1062,11 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let draw = vm.native_with(draw, Box::new([state_arg]));
     let effect = vm.native_with(
         effect,
-        Box::new([state_arg, Value::Int(context.frame.into())]),
+        Box::new([
+            state_arg,
+            Value::Int(context.frame.into()),
+            Value::Float(context.time()),
+        ]),
     );
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
@@ -2505,10 +2509,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
-    let mut filter = ScriptFilter::new(mapping.effect_id).ok_or_else(|| unsupported(vm))?;
-    let Value::Int(frame) = vm.nat_upval(function, 1) else {
+    let (Value::Int(frame), Value::Float(time)) =
+        (vm.nat_upval(function, 1), vm.nat_upval(function, 2))
+    else {
         return Err(host_error(vm, "script frame lost"));
     };
+    let mut filter = ScriptFilter::new(mapping.effect_id, time).ok_or_else(|| unsupported(vm))?;
     if arguments.is_multiple_of(2) || arguments > 65 {
         return Err(host_error(
             vm,
@@ -2539,7 +2545,10 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     if matches!(
         filter,
-        ScriptFilter::QuarterTurns(0) | ScriptFilter::BorderBlur { radius: 0, .. }
+        ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::BorderBlur { radius: 0, .. }
+            | ScriptFilter::Raster { width: 0, .. }
+            | ScriptFilter::Raster { height: 0, .. }
     ) {
         // A no-op does not swap buffers or invalidate a live pixel view.
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
@@ -2556,6 +2565,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ScriptFilter::Clip { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
+                | ScriptFilter::Raster { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
                 | ScriptFilter::ImageLoop { .. }
@@ -3722,6 +3732,50 @@ mod tests {
                 Err(ScriptDrawError::NeedsPixels { resource: None, .. })
             ));
         }
+    }
+
+    #[test]
+    fn raster_tracks_use_host_time_and_expand_only_the_displacement_axis() {
+        let output = evaluate_script_draw(
+            "load('figure','square',0,5); obj.cx=1; obj.cy=-2; obj.time=7; obj.frame=50; \
+             effect('光栅','宽度',-1); effect('光栅','高度',0); assert(obj.w==10 and obj.h==10); \
+             effect('光栅','宽度',4.5,'高度',9.5,'周期',-1.125,'垂直光栅',true,'随机振幅',1); \
+             assert(obj.w==10 and obj.h==18 and obj.cx==1 and obj.cy==-2); \
+             effect('ラスター','幅',3000,'高さ',99,'周期',50); assert(obj.w==4010 and obj.h==18)",
+            &ScriptDrawContext {
+                frame: 15,
+                ..context()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 3);
+        let filter = ScriptFilter::Raster {
+            width: 4,
+            height: 10,
+            speed: -112,
+            time: 0.5,
+            vertical: true,
+            random: true,
+        };
+        assert_eq!(
+            output.buffer_ops[1].transfer,
+            ScriptBufferTransfer::FilterObject(filter)
+        );
+        assert_eq!(filter.dimensions(5, 8185), (5, 8191));
+        assert_eq!(filter.dimensions(0, 5), (0, 5));
+        assert!(matches!(
+            output.buffer_ops[2].transfer,
+            ScriptBufferTransfer::FilterObject(ScriptFilter::Raster {
+                speed: 4000,
+                width: 2000,
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_script_animation("effect('Raster')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
     }
 
     #[test]

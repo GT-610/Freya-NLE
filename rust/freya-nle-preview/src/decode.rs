@@ -1384,6 +1384,36 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let presets = std::path::Path::new(&root).join("script/基础预设/@动画效果1.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(presets).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            for name in ["光栅", "随机光栅"] {
+                let entry = script.entries.iter().find(|e| e.name == name).unwrap();
+                let body = format!(
+                    "obj.track0=12; obj.track1=12; obj.track2=0; obj.track3=0; local dir0,dir1,h,iro,ty=1,0,8,0,0;\n{}\nassert(obj.w==30 and obj.h==16)",
+                    entry.source(&source).unwrap()
+                );
+                let frame = render(
+                    "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
+                    &body,
+                );
+                let red = |x: usize, y: usize| frame[(32 * (y + 8) + x) * 4];
+                if name == "光栅" {
+                    // The two crests shift the source left five and right four.
+                    assert_eq!(
+                        [red(2, 2), red(3, 2), red(26, 6), red(27, 6)],
+                        [4, 255, 255, 255]
+                    );
+                    assert_eq!(red(28, 6), 4);
+                } else {
+                    // Only one neighbour shifts: the leading edge is half covered.
+                    assert_eq!([red(6, 4), red(8, 4)], [4, 255]);
+                    assert!(red(7, 4).abs_diff(130) <= 1);
+                }
+            }
             let masks = std::path::Path::new(&root).join("script/[白水]/@白水动画.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(masks).unwrap(),
