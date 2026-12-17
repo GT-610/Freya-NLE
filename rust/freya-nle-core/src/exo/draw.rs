@@ -11,6 +11,8 @@
 //! script's own directory and the package's script root (the two roots ExEdit's own
 //! `package.path` template searches). Only `pcall(require, name)` lookup probes are
 //! available: a script cannot catch budget exhaustion or compile arbitrary source.
+//! `io.open` always returns permission denied, so optional files can be skipped
+//! without exposing file handles, directory contents or writable host paths.
 //!
 //! Fidelity notes, kept honest rather than silent:
 //!
@@ -4616,11 +4618,39 @@ mod tests {
     }
 
     #[test]
+    fn optional_file_probes_never_open_host_files_or_return_handles() {
+        evaluate(
+            r#"
+            assert(require('io')==io and not io.popen and not io.lines and not io.read)
+            assert(not io.input and not io.output and not io.write and not io.tmpfile)
+            for _,path in ipairs({'settings.dat', '../missing', '/etc/hosts', 'plugin.dll'}) do
+                for _,mode in ipairs({'r','rb','w','a','r+'}) do
+                    local f,msg,code = io.open(path,mode)
+                    assert(f==nil and msg=='Permission denied' and code==13)
+                end
+            end
+            package.preload.curve = function()
+                local f = io.open(obj.getinfo('script_path')..'options.dat')
+                if not f then return function(t) return t*t end end
+                error('unexpected file handle')
+            end
+            local ok,curve = pcall(require,'curve')
+            assert(ok and curve(0.5)==0.25)
+        "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate("io.open(nil)"),
+            Err(ScriptDrawError::Runtime(_))
+        ));
+    }
+
+    #[test]
     fn optional_module_probes_cannot_trap_errors_or_enable_dynamic_compilation() {
         evaluate(
             "assert(not xpcall and not math.random and type(load) == 'function'); \
              assert(not loadstring and not loadfile and not dofile and not package.loadlib); \
-             assert(not io and not os and not debug and not _read_motion_module and not _allow_module_probes)",
+             assert(not io.popen and not os and not debug and not _read_motion_module and not _allow_module_probes)",
         )
         .unwrap();
         for body in [

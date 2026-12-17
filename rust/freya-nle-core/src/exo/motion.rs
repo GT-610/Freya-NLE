@@ -192,6 +192,16 @@ const MODULE_LOADER: &str = r#"
             if fn ~= required then error('unsupported:pcall', 0) end
             return resolve(name)
         end
+        -- Some drawing modules probe for optional settings and use their
+        -- built-in curves if opening the file fails. No path is ever looked
+        -- up, including in the module directories, and no handle is created.
+        io = { open = function(path)
+            if type(path) ~= 'string' and type(path) ~= 'number' then
+                error('io.open expects a file name')
+            end
+            return nil, 'Permission denied', 13
+        end }
+        loaded.io = io
     end
 "#;
 

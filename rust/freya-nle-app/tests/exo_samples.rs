@@ -590,6 +590,58 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
 
 #[test]
 #[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_ta_easing_uses_the_builtin_curve_without_a_settings_file() {
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{TextRasterizer, rasterize_animation};
+
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=90\n\
+         [0]\nstart=1\nend=90\nlayer=1\n[0.0]\n_name=図形\nサイズ=16\n\
+         [0.1]\n_name=动画效果\nname=TA-缓动@TA-Easing\ntrack0=1\nparam=local beki=-2;local fade=-1;local RS=100;\n\
+         [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(15);
+    let animation = frame.layers[0].animation.as_ref().unwrap();
+    let input = VideoFrame {
+        width: 16,
+        height: 16,
+        rgba: [20, 100, 200, 255].repeat(16 * 16),
+        timestamp_seconds: 0.5,
+    };
+    let (image, delta) = rasterize_animation(animation, &input, None, &TextRasterizer::new())
+        .unwrap()
+        .unwrap();
+    // Halfway through the entrance, easing.inQuad gives 1/4 opacity and
+    // 3/4 of the initial translation and extra horizontal stretch.
+    assert_eq!((delta.opacity, delta.y), (0.25, 15.0));
+    assert_eq!((image.width, image.height), (28, 16));
+    assert_eq!(&image.rgba[4 * (8 * 28 + 14)..][..4], &[20, 100, 200, 255]);
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
 fn classic_fill_uses_the_default_or_saved_color() {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
