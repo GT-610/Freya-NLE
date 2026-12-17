@@ -7,14 +7,14 @@ use super::mapping::{FilterMapping, filter_mapping};
 // them to the object-file importer as native filters.
 const INVERT: FilterMapping = FilterMapping {
     effect_id: "aviutl_invert",
-    aliases: &["反转", "反転", "Invert"],
+    aliases: &["反转", "翻转", "反転", "Invert"],
     tracks: &[],
     colors: &[],
     integers: &[],
     flags: &[
         (&["左右翻转", "左右反転"], "flipX"),
         (&["上下翻转", "上下反転"], "flipY"),
-        (&["亮度反转", "輝度反転"], "luma"),
+        (&["亮度反转", "亮度翻转", "輝度反転"], "luma"),
         (&["色相反转", "色相反転"], "chroma"),
         (&["透明度反转", "透明度反転"], "alpha"),
     ],

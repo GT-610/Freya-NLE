@@ -1444,6 +1444,34 @@ mod tests {
             assert_eq!(pixel(17, 16), [150, 19, 2, 255]);
             assert_eq!(pixel(16, 17), [241, 97, 33, 255]);
             assert_eq!(render(&body, ""), grain);
+            let legacy = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(legacy).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let film = script.entries.iter().find(|e| e.name == "老电影").unwrap();
+            // A neutral tint lets us check the old brightness switch across
+            // the whole tempbuffer, including the vignette and grain.
+            let mut old_film = |invert| {
+                let body = format!(
+                    "obj.track0=30; obj.track1=100; obj.track2=25; obj.track3=100; local color,ncolor,as,ed,ha=0x666666,0,1,1,{invert};\n{}",
+                    film.source(&source).unwrap()
+                );
+                render(&body, "")
+            };
+            let positive = old_film(0);
+            let negative = old_film(1);
+            let mut range = (255, 0);
+            for y in 8..24 {
+                for x in 8..24 {
+                    let i = (y * 32 + x) * 4;
+                    range = (range.0.min(positive[i]), range.1.max(positive[i]));
+                    assert_eq!(positive[i] as u16 + negative[i] as u16, 255);
+                    assert_eq!(positive[i + 3], 255);
+                }
+            }
+            assert!(range.1 - range.0 > 30);
             for name in ["平滑描边", "滑边", "光彩", "内描边"] {
                 let folder = if name == "内描边" {
                     "杂项"
