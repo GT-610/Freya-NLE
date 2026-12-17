@@ -695,6 +695,11 @@ fn gradient(image: &mut Pixmap, g: freya_nle_core::exo::ScriptGradient) {
                     7 => base.min(color),
                     8 => base + light_delta,
                     9 => color - light_delta,
+                    // Linear light can exceed reference white before the
+                    // gradient strength mixes it back into the base.
+                    10 => (base + color - 1.0).max(0.0),
+                    11 => (base + 2.0 * color - 1.0).clamp(0.0, 2.0),
+                    12 => (base - color).abs(),
                     _ => color,
                 };
                 *channel =

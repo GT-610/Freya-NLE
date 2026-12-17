@@ -3836,7 +3836,7 @@ mod tests {
             "effect('反转','unknown',1)",
             "effect('镜像','type',4)",
             "effect('Mirror','type',-1)",
-            "effect('渐变','blend',10)",
+            "effect('渐变','blend',13)",
             "effect('渐变','type',2)",
             "effect('渐变','blend',0.5)",
             "effect('亮度键','type',4)",

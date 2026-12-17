@@ -502,7 +502,7 @@ impl ScriptFilter {
             }
             (Self::Gradient(g), "type") if value == 0.0 || value == 1.0 => g.radial = value == 1.0,
             (Self::Gradient(g), "blend")
-                if value.fract() == 0.0 && (0.0..=9.0).contains(&value) =>
+                if value.fract() == 0.0 && (0.0..=12.0).contains(&value) =>
             {
                 g.blend = value as u8
             }

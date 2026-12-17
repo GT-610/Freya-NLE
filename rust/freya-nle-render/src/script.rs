@@ -1596,6 +1596,9 @@ mod tests {
             (7, 64),
             (8, 128),
             (9, 64),
+            (10, 33),
+            (11, 129),
+            (12, 96),
         ] {
             let frame = render(
                 &format!(
@@ -1605,6 +1608,16 @@ mod tests {
             );
             assert_eq!(pixel(&frame, 1, 1)[0], expected, "blend {mode}");
         }
+        let frame = render(
+            "effect('渐变','color',0xffffff,'color2',0xffffff,'强度',25,'blend',11)",
+            [32, 128, 224, 255],
+        );
+        assert_eq!(pixel(&frame, 1, 1), [96, 192, 255, 255]);
+        let frame = render(
+            "effect('渐变','color',0xff8080,'color2',0xff8080,'blend',12)",
+            [0, 128, 255, 128],
+        );
+        assert_eq!(pixel(&frame, 1, 1), [255, 0, 128, 128]);
     }
 
     #[test]

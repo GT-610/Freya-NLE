@@ -1384,6 +1384,33 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let masks = std::path::Path::new(&root).join("script/[白水]/@白水动画.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(masks).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let entry = script
+                .entries
+                .iter()
+                .find(|e| e.name == "反转斜向裁剪")
+                .unwrap();
+            let mask = format!(
+                "obj.track0=2; obj.track1=0; obj.track2=90; obj.track3=0; local isRandom,isDialogSetting=0,0;\n{}",
+                entry.source(&source).unwrap()
+            );
+            let quadrants = render("", &mask);
+            // Two perpendicular black/white steps, difference, then alpha
+            // subtraction retain just the two quadrants where the steps differ.
+            for (x, y, keep) in [
+                (13, 13, true),
+                (18, 13, false),
+                (13, 18, false),
+                (18, 18, true),
+            ] {
+                let i = (y * 32 + x) * 4;
+                assert_eq!(quadrants[i], if keep { original[i] } else { original[0] });
+            }
             let wheels = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(wheels).unwrap(),
@@ -1654,6 +1681,9 @@ mod tests {
             "effect('渐变','color',0xffff00,'no_color2',1,'宽',7,'type',1,'强度',70,'blend',5)",
             "effect('渐变','color',0x202020,'color2',0xffffff,'宽',9,'blend',8)",
             "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',9)",
+            "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',10)",
+            "effect('渐变','color',0x1000ff,'color2',0xffffff,'宽',7,'强度',30,'blend',11,'type',1)",
+            "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',12)",
             "effect('渐变','no_color',1,'color2',0x00ff00,'宽',0,'角度',-90); effect('反转','左右翻转',1)",
             "effect('斜向裁剪','角度',45,'模糊',3,'宽',-4)",
         ] {
