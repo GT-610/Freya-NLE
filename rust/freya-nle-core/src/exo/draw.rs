@@ -410,13 +410,15 @@ impl ScriptCamera {
     }
 }
 
-/// Immutable filter list shared by the object's scripts, before any of them
-/// expand to render passes. Enabled indices address the same list.
+/// Immutable object metadata shared by the scripts before any filters expand
+/// to render passes. Enabled indices address the same list.
 #[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct ScriptStack {
     pub names: Vec<String>,
     pub enabled: Vec<usize>,
     pub positions: Vec<usize>,
+    /// Clip-relative section starts, excluding frame zero and the end sentinel.
+    pub midpoints: Arc<[i32]>,
 }
 
 /// A standalone script has no neighbouring filters.
@@ -2376,10 +2378,10 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             };
             Ok(vm.nat_return(function, &[script]))
         }
-        "section_num" => {
-            // Two points, start and end: no midpoints were imported.
-            Ok(vm.nat_return(function, &[Value::Int(1)]))
-        }
+        "section_num" => Ok(vm.nat_return(
+            function,
+            &[Value::Int(options.stack.midpoints.len() as i64 + 1)],
+        )),
         other => Err(unsupported_error(
             vm,
             &format!("obj.getoption(\"{other}\")"),
@@ -2411,9 +2413,15 @@ fn getinfo(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
     Ok(vm.nat_return(function, &[value]))
 }
 
-/// Query stored inputs rather than mutable Lua fields. A section is one
-/// imported clip; absent midpoints resolve to its inclusive end in ExEdit.
+/// Query stored inputs rather than mutable Lua fields. The optional time
+/// offset starts at section zero, a midpoint, or the inclusive end (-1).
 fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let Value::Userdata(data) = vm.nat_upval(function, 5) else {
+        return Err(host_error(vm, "script options lost"));
+    };
+    let options = data.downcast::<ScriptOptions>().expect("host options");
+    let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
+    let end_time = number_of(vm.nat_upval(function, 4)).unwrap_or_default();
     let time = match vm.nat_arg(function, arguments, 1) {
         Value::Nil => None,
         value => {
@@ -2423,7 +2431,12 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
                 Value::Nil => 0.0,
                 v => match number_of(v).filter(|n| n.fract() == 0.0) {
                     Some(0.0) => 0.0,
-                    Some(_) => number_of(vm.nat_upval(function, 4)).unwrap_or_default(),
+                    Some(section) if section > 0.0 => options
+                        .stack
+                        .midpoints
+                        .get(section as usize - 1)
+                        .map_or(end_time, |&frame| f64::from(frame) / fps),
+                    Some(_) => end_time,
                     None => {
                         return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
                     }
@@ -2459,12 +2472,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         let seconds = time
             .or_else(|| number_of(vm.nat_upval(function, 3)))
             .unwrap_or_default();
-        let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
         let offset = (seconds * fps).round() as i32;
-        let Value::Userdata(data) = vm.nat_upval(function, 5) else {
-            return Err(host_error(vm, "script options lost"));
-        };
-        let options = data.downcast::<ScriptOptions>().expect("host options");
         if let Some(layers) = &options.layers {
             let remaining = Cell::new(vm.instr_budget_remaining().unwrap_or(0));
             let sampled = layers.sample(layer, key, offset, seconds, &remaining);
@@ -2477,8 +2485,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         // In a standalone invocation the caller is the only known object.
         if number_of(vm.nat_upval(function, 7)) != Some(f64::from(layer))
             || offset < 0
-            || offset
-                > (number_of(vm.nat_upval(function, 4)).unwrap_or_default() * fps).round() as i32
+            || offset > (end_time * fps).round() as i32
         {
             return Ok(0);
         }

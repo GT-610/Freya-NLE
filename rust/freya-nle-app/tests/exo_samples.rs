@@ -891,6 +891,83 @@ fn classic_blinds_emit_four_ordered_negative_width_cuts() {
 
 #[test]
 #[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_convex_polygon_cuts_each_edge_at_the_object_section_vertices() {
+    use freya_nle_core::exo::{ScriptBufferTransfer, ScriptDrawError, ScriptFilter, TextEncoding};
+    use freya_nle_render::{TextRasterizer, rasterize_script_object};
+    use serde_json::json;
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts =
+        ScriptCatalog::scan_with_classic_encoding(Path::new(&root), Some(TextEncoding::Gbk));
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=128\nheight=96\nrate=30\nscale=1\nlength=31\n\
+         [0]\nstart=1\nend=31\nlayer=1\n[0.0]\n_name=自定义物件\nname=凸多边形@任意多边形\n\
+         [0.1]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    // Coincident endpoints give a zero-length edge. Don't invent a vertex or
+    // silently replace the resulting non-finite centre with a valid number.
+    let frame = plan.evaluate(0);
+    assert!(
+        matches!(frame.layers[0].script.as_ref().unwrap().evaluate(&Default::default()), Err(ScriptDrawError::Unsupported(name)) if name.contains("斜向裁剪"))
+    );
+    let clip = &mut project.clips[0];
+    clip.extra.insert("midpoints".into(), json!([15]));
+    let transform = clip
+        .effects
+        .iter_mut()
+        .find(|e| e.id == "transform")
+        .unwrap();
+    let track = |mid, end| json!({"start":{"frame":0,"value":0},"points":[{"frame":15,"value":mid},{"frame":30,"value":end}]});
+    transform.keyframes = Some(serde_json::Map::from_iter([
+        ("x".into(), track(20, 0)),
+        ("y".into(), track(0, 10)),
+    ]));
+    let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = plan.evaluate(0);
+    let output = frame.layers[0]
+        .script
+        .as_ref()
+        .unwrap()
+        .evaluate(&Default::default())
+        .unwrap();
+    assert_eq!(
+        output
+            .buffer_ops
+            .iter()
+            .filter(|op| matches!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::DiagonalClip { .. })
+            ))
+            .count(),
+        3
+    );
+    let rendered =
+        rasterize_script_object(&output, (128, 96), &TextRasterizer::new(), 0.0).unwrap();
+    for (i, p) in rendered.rgba.as_chunks::<4>().0.iter().enumerate() {
+        let x = (i % 128) as i32 - 64;
+        let y = (i / 128) as i32 - 48;
+        let inside = x >= 0 && y >= 0 && (2 * x + 1) + 2 * (2 * y + 1) < 40;
+        assert_eq!(p[3], if inside { 255 } else { 0 }, "{x},{y}");
+    }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
 fn classic_rounded_line_writes_a_sized_temp_canvas_and_presents_it() {
     use freya_nle_core::exo::{ScriptDrawTarget, TextEncoding};
     use freya_nle_render::{TextRasterizer, evaluate_script_layer, rasterize_script_object};

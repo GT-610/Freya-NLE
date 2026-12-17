@@ -967,6 +967,7 @@ struct CachedClip {
     start_frame: i32,
     duration_frames: i32,
     end_frame: i32,
+    midpoints: Arc<[i32]>,
     clip_by_upper_object: bool,
     clip_type: String,
     audio_plugins: Vec<CachedEffect>,
@@ -1003,6 +1004,7 @@ impl CachedClip {
         });
         let mut stack = crate::exo::ScriptStack {
             positions: vec![0; entries.len()],
+            midpoints: Arc::clone(&self.midpoints),
             ..Default::default()
         };
         for (position, (index, effect)) in entries.into_iter().enumerate() {
@@ -1038,6 +1040,12 @@ impl CachedClip {
             start_frame: clip.start,
             duration_frames: clip.duration,
             end_frame: clip.start.saturating_add(clip.duration.max(0)),
+            midpoints: crate::midpoint::sanitize(
+                crate::midpoint::read_midpoints(&clip.extra),
+                clip.duration,
+            )
+            .frames()
+            .into(),
             clip_by_upper_object: clip.clip_by_upper_object,
             clip_type: clip.clip_type.clone(),
             audio_plugins,
@@ -3850,6 +3858,7 @@ mod tests {
                 end_frame: input
                     .start_frame
                     .saturating_add(input.duration_frames.max(0)),
+                midpoints: Arc::default(),
                 clip_by_upper_object: input.clip_by_upper_object,
                 clip_type: input.clip_type,
                 audio_plugins: Vec::new(),
@@ -5268,6 +5277,51 @@ mod tests {
             .evaluate(&Default::default())
             .expect("layer query evaluates");
         assert_eq!(output.transform.ox, 20.0);
+    }
+
+    #[test]
+    fn script_sections_use_clip_midpoints_not_parameter_keyframes() {
+        let input = json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":10,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":45,"fps":10}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","start":5,"duration":21,"layer":0,
+                "midpoints":[14,0,5,14,-1,21],
+                "effects":[
+                    {"id":"transform","params":{"x":0},"keyframes":{"x":{"start":{"frame":0,"value":0},"points":[{"frame":10,"value":100},{"frame":20,"value":200}]}}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.oy=getvalue('x',-0.1,2)"}},
+                    {"id":"aviutl_script","params":{"track0":0,"scriptBody":r#"
+                        obj.framerate=100; obj.totalframe=999
+                        assert(getoption('section_num')==3)
+                        assert(getvalue('time',0,0)==0 and getvalue('time',0,1)==0.5)
+                        assert(getvalue('time',0,2)==1.4 and getvalue('time',0,3)==2)
+                        assert(getvalue('time',0,-1)==2 and getvalue('time',0,100)==2)
+                        assert(getvalue('x',0,1)==50 and getvalue('layer1.x',0.1,2)==150)
+                        obj.ox=getvalue(0,0.1,1)
+                    "#},"keyframes":{"track0":{"start":{"frame":0,"value":0},"points":[{"frame":20,"value":40}]}}}
+                ]}]
+        });
+        let mut doc =
+            crate::project::parse_project_document(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let mut plan = SceneRenderPlan::from_document(&doc, 1).unwrap();
+        let frame = plan.evaluate(11);
+        let layer = &frame.layers[0];
+        assert_eq!(layer.transform.y, 130.0);
+        let script = layer.script.as_ref().unwrap();
+        assert_eq!(
+            script.evaluate(&Default::default()).unwrap().transform.ox,
+            12.0
+        );
+        // Changing only the object's section markers changes the deferred plan.
+        doc.clips[0]
+            .extra
+            .insert("midpoints".into(), json!([5, 15]));
+        let mut edited = SceneRenderPlan::from_document(&doc, 1).unwrap();
+        let next = edited.evaluate(11);
+        assert_eq!(next.layers[0].transform.y, 140.0);
+        assert_ne!(
+            script.options,
+            next.layers[0].script.as_ref().unwrap().options
+        );
     }
 
     #[test]
