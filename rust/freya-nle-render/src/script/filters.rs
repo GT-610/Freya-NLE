@@ -6,6 +6,7 @@ use freya_nle_core::exo::{ScriptFilter, ScriptPixel, ScriptYc};
 
 mod bevel;
 mod edges;
+mod glow;
 mod mask;
 mod noise;
 mod polar;
@@ -36,6 +37,8 @@ pub(super) fn apply(
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::Glow(g) if g.intensity == 0 => return Ok(Some(image)),
+        ScriptFilter::Glow(_) => glow::scratch_bytes(w as usize, h as usize),
         ScriptFilter::RadialBlur(r) if r.strength == 0 => return Ok(Some(image)),
         ScriptFilter::RadialBlur(_) => bytes + image.data().len() / 4 * size_of::<ScriptYc>(),
         ScriptFilter::EdgeDetection { gain: 0, .. } => 0,
@@ -97,8 +100,14 @@ pub(super) fn apply(
     if image.data().len() + extra > available {
         return Err(ScriptRasterError::BufferBudget);
     }
+    // Glow revisits both axes for all six levels, reusing the same planes.
+    let cost = if matches!(filter, ScriptFilter::Glow(_)) {
+        bytes * 12
+    } else {
+        bytes
+    };
     *work = work
-        .checked_sub(extra.max(bytes))
+        .checked_sub(extra.max(cost))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
         ScriptFilter::QuarterTurns(turns @ (1 | 3)) => {
@@ -154,6 +163,7 @@ pub(super) fn apply(
             polar::project(&image, &mut dest, inner.min(2000), angle, spiral, work)?;
             image = dest;
         }
+        ScriptFilter::Glow(g) => glow::apply(&mut image, g),
         ScriptFilter::RadialBlur(r) => {
             let mut dest = new_buffer(w, h, bytes)?;
             radial::apply(&image, &mut dest, r, work)?;
@@ -558,6 +568,12 @@ fn straight_yc([r, g, b, a]: [u8; 4]) -> ScriptYc {
 fn weighted_yc([y, cb, cr, a]: ScriptYc) -> ScriptYc {
     let [y, cb, cr] = [y, cb, cr].map(|v| ((i32::from(v) * i32::from(a)) >> 12) as i16);
     [y, cb, cr, a]
+}
+
+fn premultiplied_yc(yc: ScriptYc) -> [u8; 4] {
+    let [r, g, b, a] = ScriptPixel::Yc(yc).rgba();
+    let [r, g, b] = [r, g, b].map(|v| ((u32::from(v) * u32::from(a) + 127) / 255) as u8);
+    [r, g, b, a]
 }
 
 fn replace_color(p: &mut [u8; 4], yc: ScriptYc) {

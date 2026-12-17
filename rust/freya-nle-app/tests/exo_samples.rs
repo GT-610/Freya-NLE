@@ -459,6 +459,45 @@ fn probe_script_entries(size: (u32, u32)) {
                 }
             };
             let result = evaluate(&context);
+            if reference_cn && context.script_name == "透过叶子的阳光@自定义物件" {
+                use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter, ScriptGlow};
+                use freya_nle_render::{TextRasterizer, rasterize_script_object};
+                // On a small canvas the default 100 px blur spreads every
+                // ray below the 44% light threshold. Keep the highlights.
+                let narrow = [("track0".to_owned(), 1.0)];
+                let small = freya_nle_core::exo::ScriptDrawContext {
+                    screen: (320, 180),
+                    tracks: &narrow,
+                    script_name: context.script_name.clone(),
+                    options: Default::default(),
+                    pixels: None,
+                    ..context
+                };
+                let mut output = evaluate(&small).unwrap();
+                let text = TextRasterizer::new();
+                let lit = rasterize_script_object(&output, (320, 180), &text, 0.0).unwrap();
+                let last = output.buffer_ops.pop().unwrap();
+                assert_eq!(
+                    last.transfer,
+                    ScriptBufferTransfer::FilterObject(ScriptFilter::Glow(ScriptGlow {
+                        intensity: 697,
+                        radius: 554,
+                        threshold: 440,
+                        ..Default::default()
+                    }))
+                );
+                let unlit = rasterize_script_object(&output, (320, 180), &text, 0.0).unwrap();
+                let peak = unlit.rgba.iter().skip(3).step_by(4).max().unwrap();
+                assert!(*peak > 112, "max alpha {peak}");
+                assert!(
+                    lit.rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(unlit.rgba.as_chunks::<4>().0)
+                        .any(|(a, b)| a[3] > b[3])
+                );
+            }
             if reference_cn && context.script_name == "振动Plus@动画效果1" {
                 context.frame = 15;
                 let mid = evaluate(&context).unwrap();
@@ -639,8 +678,8 @@ fn probe_script_entries(size: (u32, u32)) {
         // the draw cap and the diagonal cut gains a valid angle. Two formerly
         // draw-free presets also emit draws, rather than skipping their loops.
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (484, 246, 49, 39),
-            (320, 180) => (481, 244, 50, 40),
+            (0, 0) => (487, 246, 49, 39),
+            (320, 180) => (484, 244, 50, 40),
             _ => unreachable!(),
         };
         assert!(

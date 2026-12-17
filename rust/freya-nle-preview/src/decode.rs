@@ -1139,6 +1139,27 @@ mod tests {
     }
 
     #[test]
+    fn glow_projects_only_the_script_transform_and_returns_readable_light() {
+        let scene = animation_scene(&[
+            "obj.ox=5; obj.cy=1; obj.alpha=0.5; effect('发光','阈值',200); \
+             assert(obj.w==32 and obj.h==24 and obj.ox==0 and obj.cy==0 and obj.alpha==1); \
+             local r,g,b,a=getpixel(17,8,'rgb'); assert(r==255 and g==0 and b==0 and a==128)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.opacity), (10.0, 0.8));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (32, 24));
+        for (i, p) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let inside = (17..25).contains(&(i % 32)) && (8..14).contains(&(i / 32));
+            assert_eq!(*p, if inside { [255, 0, 0, 128] } else { [0; 4] });
+        }
+    }
+
+    #[test]
     fn radial_blur_offsets_the_pivot_and_exposes_the_expanded_alpha_to_lua() {
         let scene = animation_scene(&[
             "effect('放射模糊','范围',50,'X',2); assert(obj.w==16 and obj.h==12 and obj.cx==2 and obj.cy==0); \
@@ -1401,6 +1422,14 @@ mod tests {
         // Source columns 0..15 still land at 8..23 despite 12/4 padding.
         assert_eq!([red(8), red(23), red(26)], [255, 255, 4]);
         assert!(red(7).abs_diff(214) <= 1 && red(24).abs_diff(171) <= 1);
+        let spot =
+            "for y=0,15 do for x=0,15 do putpixel(x,y,0,0) end end; putpixel(8,8,0xffffff,1)";
+        let glow = "effect('发光','固定大小',1,'扩散度',10,'阈值',0,'扩散速度',10)";
+        let lit = render(spot, glow);
+        assert_eq!(lit, render(&format!("{spot}; {glow}"), ""));
+        let red = |x: usize| lit[(16 * 32 + x) * 4];
+        assert_eq!(red(16), 255);
+        assert!(red(16) > red(15) && red(15) > red(12) && red(12) > red(8) && red(8) > red(7));
         let painted = render(
             "",
             "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",

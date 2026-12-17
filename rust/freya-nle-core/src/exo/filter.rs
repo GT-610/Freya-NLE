@@ -211,6 +211,55 @@ impl ScriptRgbSplit {
     }
 }
 
+/// Object glow uses tenths of a percent for intensity and threshold, but
+/// whole pixels for diffusion. The colour and its enable flag are independent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptGlow {
+    pub intensity: u32,
+    pub radius: u32,
+    pub threshold: u32,
+    pub speed: u32,
+    pub color: u32,
+    pub no_color: bool,
+    pub fixed: bool,
+}
+
+impl Default for ScriptGlow {
+    fn default() -> Self {
+        Self {
+            intensity: 1000,
+            radius: 250,
+            threshold: 800,
+            speed: 0,
+            color: 0xffffff,
+            no_color: true,
+            fixed: false,
+        }
+    }
+}
+
+impl ScriptGlow {
+    fn set(&mut self, param: &str, value: f64) -> bool {
+        let percent = || (value.clamp(0.0, 200.0) * 10.0) as u32;
+        let integer = value.round_ties_even();
+        match param {
+            "intensity" | "強度" | "strength" => self.intensity = percent(),
+            "threshold" | "閾値" => self.threshold = percent(),
+            "radius" | "扩散" | "拡散度" => self.radius = integer.clamp(10.0, 2000.0) as u32,
+            "扩散速度" | "拡散速度" | "speed" => {
+                self.speed = integer.clamp(0.0, 60.0) as u32
+            }
+            "固定大小" | "サイズ固定" | "fixed" => self.fixed = integer != 0.0,
+            "color" => self.color = integer as i64 as u32 & 0xffffff,
+            "no_color" => self.no_color = (integer as i64 & 1) != 0,
+            // The colour picker is a button, not the packed RGB value.
+            "光线颜色" | "光色" => (),
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// The object filter extends each side along rays from an integer centre.
 /// Keep the host screen dimensions here so layout and rasterization apply
 /// the same limits even when the script overwrites obj.screen_w/h.
@@ -355,6 +404,7 @@ pub enum ScriptFilter {
         nearest: bool,
     },
     RgbSplit(ScriptRgbSplit),
+    Glow(ScriptGlow),
     RadialBlur(ScriptRadialBlur),
     DirectionalBlur {
         radius: u32,
@@ -505,6 +555,7 @@ impl ScriptFilter {
                 angle: 50.0,
                 fixed: false,
             },
+            "glow" => Self::Glow(ScriptGlow::default()),
             "radial_blur" => Self::RadialBlur(ScriptRadialBlur {
                 strength: 200,
                 center: [0; 2],
@@ -611,6 +662,7 @@ impl ScriptFilter {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
             (Self::Noise(n), name) => return n.set(name, value, frame),
+            (Self::Glow(g), name) => return g.set(name, value),
             (Self::EdgeDetection { gain, .. }, "strength") => {
                 *gain = (value.clamp(0.0, 1000.0) * 10.0) as i32 * 4096 / 1000
             }

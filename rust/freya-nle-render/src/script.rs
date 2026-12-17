@@ -324,6 +324,33 @@ fn apply_buffer_transfer(
             destination,
             resource,
         } => (destination, resource),
+        ScriptBufferTransfer::ProjectObject(transform) => {
+            let Some(source) = buffers.get("obj").and_then(Option::as_ref) else {
+                return Ok(());
+            };
+            if *transform == ScriptTransform::default()
+                && (source.width(), source.height()) == screen
+            {
+                return Ok(());
+            }
+            let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
+            let mut dest = new_buffer(screen.0, screen.1, available)?;
+            budget.work_remaining -= dest.data().len();
+            // Project into the private object, never onto earlier frame draws.
+            let draw = ScriptDraw {
+                after_effect: 0,
+                transform: *transform,
+                font: ScriptFont::default(),
+                resource: None,
+                quad: None,
+                blend: ScriptBlend::Normal,
+                target: ScriptDrawTarget::Frame,
+            };
+            let center = Point::from_xy(screen.0 as f32 / 2.0, screen.1 as f32 / 2.0);
+            stamp_pixmap(&mut dest, &draw, center, source, None)?;
+            buffers.insert("obj".into(), Some(dest));
+            return Ok(());
+        }
         ScriptBufferTransfer::FilterObject(filter) => {
             let Some(image) = buffers.get_mut("obj").and_then(Option::take) else {
                 return Ok(());

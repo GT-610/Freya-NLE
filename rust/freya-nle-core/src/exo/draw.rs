@@ -741,6 +741,8 @@ pub enum ScriptBufferTransfer {
         destination: Arc<str>,
         resource: Option<ScriptResource>,
     },
+    /// Draw into a transparent screen-sized object, not the composited frame.
+    ProjectObject(ScriptTransform),
     /// Mutate the private object buffer once, between the surrounding draws.
     FilterObject(ScriptFilter),
 }
@@ -1426,7 +1428,7 @@ fn collect_output(
                 Value::Int(count) => count.max(0) as usize,
                 _ => continue,
             };
-            if let Value::Userdata(value) = field(vm, record, "temp_op") {
+            if let Value::Userdata(value) = field(vm, record, "operation") {
                 let transfer = value
                     .downcast::<ScriptBufferTransfer>()
                     .ok_or(ScriptDrawError::InvalidInput)?
@@ -1434,17 +1436,6 @@ fn collect_output(
                 output.buffer_ops.push(ScriptBufferOp {
                     after_draw,
                     transfer,
-                    font: ScriptFont::default(),
-                });
-                continue;
-            }
-            if let Value::Userdata(value) = field(vm, record, "filter") {
-                let filter = value
-                    .downcast::<ScriptFilter>()
-                    .ok_or(ScriptDrawError::InvalidInput)?;
-                output.buffer_ops.push(ScriptBufferOp {
-                    after_draw,
-                    transfer: ScriptBufferTransfer::FilterObject(*filter),
                     font: ScriptFont::default(),
                 });
                 continue;
@@ -1493,6 +1484,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
     // A failed load leaves the object empty, not backed by the input layer.
     set_table_field(vm, state, "has_input", Value::Bool(false))?;
+    set_table_field(vm, state, "projected", Value::Bool(false))?;
     let kind = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.load expects a resource kind"))?;
     match kind.as_bytes() {
@@ -1586,7 +1578,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                     set_table_field(vm, obj, "h", Value::Int(0))?;
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 }
-                record_temp_op(
+                record_operation(
                     vm,
                     state,
                     ScriptBufferTransfer::LoadTempRegion {
@@ -1849,6 +1841,7 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
             // when the renderer reaches this transfer, so one private slot suffices.
             let source_resource = buffer_resource(vm, &name)?;
             record_transfer(vm, state, "obj", source_resource)?;
+            set_table_field(vm, state, "projected", Value::Bool(false))?;
             let (w, h) = if name == "tmp" {
                 temp_dimensions(vm, state).unwrap_or_default()
             } else {
@@ -1920,10 +1913,14 @@ fn select_object_buffer(vm: &mut Vm, state: Gc<Table>, w: i64, h: i64) -> Result
     set_table_field(vm, obj, "h", Value::Int(h))
 }
 
-fn record_temp_op(vm: &mut Vm, state: Gc<Table>, op: ScriptBufferTransfer) -> Result<(), LuaError> {
-    let record = record_transfer(vm, state, "tmp", Value::Nil)?;
+fn record_operation(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    op: ScriptBufferTransfer,
+) -> Result<(), LuaError> {
+    let record = record_transfer(vm, state, "", Value::Nil)?;
     let data = vm.create_userdata(op);
-    set_table_field(vm, record, "temp_op", data)
+    set_table_field(vm, record, "operation", data)
 }
 
 /// Records one transfer at the current point in the draw sequence.
@@ -2635,6 +2632,22 @@ fn effect_parameters(
     Ok(())
 }
 
+/// Non-fixed light filters first consume the current draw transform. Later
+/// light filters on the same object reuse the canvas without a second draw.
+fn project_object(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> Result<(), LuaError> {
+    let transform = ScriptTransform::read(vm, obj);
+    record_operation(vm, state, ScriptBufferTransfer::ProjectObject(transform))?;
+    for key in [
+        "ox", "oy", "oz", "rx", "ry", "rz", "cx", "cy", "cz", "aspect",
+    ] {
+        set_table_field(vm, obj, key, Value::Float(0.0))?;
+    }
+    for key in ["alpha", "zoom"] {
+        set_table_field(vm, obj, key, Value::Float(1.0))?;
+    }
+    set_table_field(vm, state, "projected", Value::Bool(true))
+}
+
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
@@ -2705,6 +2718,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
     ) || matches!(filter, ScriptFilter::RadialBlur(r) if r.strength == 0)
+        || matches!(filter, ScriptFilter::Glow(g) if g.intensity == 0)
         || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
         || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
     {
@@ -2729,6 +2743,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
+                | ScriptFilter::Glow(_)
                 | ScriptFilter::RadialBlur(_)
                 | ScriptFilter::Raster { .. }
                 | ScriptFilter::Resize { .. }
@@ -2771,12 +2786,16 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     {
         record_transfer(vm, state, "obj", Value::Table(current))?;
     }
-    let op = record_transfer(vm, state, "obj", Value::Nil)?;
-    let data = vm.create_userdata(filter);
-    set_table_field(vm, op, "filter", data)?;
     let obj = obj_table(vm, state)?;
-    let w = read_number(vm, current, "width").unwrap_or_default() as u32;
-    let h = read_number(vm, current, "height").unwrap_or_default() as u32;
+    let [w, h] = if matches!(filter, ScriptFilter::Glow(g) if !g.fixed)
+        && !matches!(field(vm, state, "projected"), Value::Bool(true))
+    {
+        project_object(vm, state, obj)?;
+        screen
+    } else {
+        ["width", "height"].map(|k| read_number(vm, current, k).unwrap_or_default() as u32)
+    };
+    record_operation(vm, state, ScriptBufferTransfer::FilterObject(filter))?;
     let resource = buffer_resource(vm, "obj")?;
     if let Value::Table(buffer) = resource
         && w > 0
@@ -2882,7 +2901,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 if w == 0 || h == 0 {
                     return Ok(0);
                 }
-                record_temp_op(
+                record_operation(
                     vm,
                     state,
                     ScriptBufferTransfer::ClearTemp {
@@ -3787,6 +3806,66 @@ mod tests {
         let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
         assert_eq!((t.ox, t.oy), (1108.0, 2020.0));
+    }
+
+    #[test]
+    fn glow_projects_once_per_object_and_keeps_fixed_transforms_live() {
+        let output = evaluate("load('figure','square',0xffffff,8); obj.ox=3; obj.cy=-1; obj.zoom=2; obj.alpha=0.5; \
+            effect('发光','强度',0.09); assert(obj.w==16 and obj.ox==3); \
+            effect('グロー','サイズ固定',1,'強さ',69.79,'拡散',554.5,'しきい値',44.09,'拡散速度',5.5,'color',0xaabbcc,'no_color',0); \
+            assert(obj.w==16 and obj.h==16 and obj.alpha==0.5 and obj.zoom==2); \
+            effect('Glow'); assert(obj.w==1920 and obj.h==1080 and obj.ox==0 and obj.cy==0 and obj.alpha==1 and obj.zoom==1); \
+            obj.ox=5; effect('发光','扩散',0,'强度',999,'阈值',-1,'扩散速度',99); assert(obj.ox==5); \
+            load('figure','square',0,2); effect('Glow'); assert(obj.w==1920 and obj.ox==0)").unwrap();
+        let mut lights = Vec::new();
+        let mut projections = Vec::new();
+        for op in output.buffer_ops {
+            match op.transfer {
+                ScriptBufferTransfer::ProjectObject(t) => projections.push(t),
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Glow(g)) => lights.push(g),
+                _ => (),
+            }
+        }
+        assert_eq!(projections.len(), 2);
+        assert_eq!(
+            projections[0],
+            ScriptTransform {
+                ox: 3.0,
+                cy: -1.0,
+                zoom: 2.0,
+                alpha: 0.5,
+                ..Default::default()
+            }
+        );
+        assert_eq!(projections[1].ox, 5.0);
+        use crate::exo::ScriptGlow;
+        assert_eq!(
+            lights,
+            [
+                ScriptGlow {
+                    intensity: 697,
+                    radius: 554,
+                    threshold: 440,
+                    speed: 6,
+                    color: 0xaabbcc,
+                    no_color: false,
+                    fixed: true
+                },
+                ScriptGlow::default(),
+                ScriptGlow {
+                    radius: 10,
+                    intensity: 2000,
+                    threshold: 0,
+                    speed: 60,
+                    ..Default::default()
+                },
+                ScriptGlow::default(),
+            ]
+        );
+        assert!(matches!(
+            evaluate_script_animation("effect('发光')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
     }
 
     #[test]

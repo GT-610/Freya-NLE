@@ -1,7 +1,7 @@
 //! Object-space radial blur. Each ray starts at the output pixel centre
 //! and walks towards the origin. Outside samples still count towards alpha.
 
-use super::{Pixmap, ScriptPixel, ScriptRasterError, ScriptYc, straight_yc, weighted_yc};
+use super::{Pixmap, ScriptRasterError, ScriptYc, premultiplied_yc, straight_yc, weighted_yc};
 use freya_nle_core::exo::ScriptRadialBlur;
 
 const ONE: i32 = 1 << 16;
@@ -48,9 +48,7 @@ fn average([y, cb, cr, alpha]: [i32; 4], count: i32) -> [u8; 4] {
         return [0; 4];
     }
     let [y, cb, cr] = [y, cb, cr].map(|v| (i64::from(v) * 4096 / i64::from(alpha)) as i16);
-    let [r, g, b, a] = ScriptPixel::Yc([y, cb, cr, (alpha / count) as i16]).rgba();
-    let [r, g, b] = [r, g, b].map(|v| ((u32::from(v) * u32::from(a) + 127) / 255) as u8);
-    [r, g, b, a]
+    premultiplied_yc([y, cb, cr, (alpha / count) as i16])
 }
 
 pub(super) fn apply(
