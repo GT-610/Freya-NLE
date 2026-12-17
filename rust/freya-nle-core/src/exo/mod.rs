@@ -30,7 +30,9 @@ pub use draw::{
 };
 pub(crate) use draw::{ScriptStack, evaluate as evaluate_script_frame};
 pub use encoding::TextEncoding;
-pub use filter::{ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptMask, ScriptRgbSplit};
+pub use filter::{
+    ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptMask, ScriptNoise, ScriptRgbSplit,
+};
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,
@@ -40,6 +42,15 @@ pub use track::TrackValue;
 
 use serde_json::Value;
 use std::fmt::{Display, Formatter};
+
+/// Signed 32-bit mixer shared by classic obj.rand and the noise lattice.
+/// The unsigned raster oscillator uses a different shift and remainder.
+pub fn exedit_random_step(state: i32) -> i32 {
+    let n = (state.wrapping_mul(73) ^ 0x137b_d137)
+        .wrapping_add(state)
+        .wrapping_add(state % 0x1c2d);
+    n ^ (n << 7) ^ (n >> 2)
+}
 
 /// Trackbar values off a script effect's `exoTracks`. Object files store every value
 /// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as

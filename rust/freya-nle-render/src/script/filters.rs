@@ -4,6 +4,7 @@ use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
 use freya_nle_core::exo::ScriptFilter;
 
 mod mask;
+mod noise;
 mod polar;
 mod raster;
 
@@ -29,6 +30,7 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
+        ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
         ScriptFilter::Mask(m) => {
             mask::apply(&mut image, m, screen, available, work)?;
             return Ok(Some(image));
@@ -303,6 +305,15 @@ pub(super) fn apply(
             }
         }
         ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
+        ScriptFilter::Noise(n) => {
+            // All but the raw grid accumulate six noise octaves in place.
+            if n.kind != 3 {
+                *work = work
+                    .checked_sub(bytes.saturating_mul(5))
+                    .ok_or(ScriptRasterError::BufferBudget)?;
+            }
+            noise::apply(&mut image, n);
+        }
         ScriptFilter::Gradient(g) => gradient(&mut image, g),
         ScriptFilter::Monochrome {
             color,

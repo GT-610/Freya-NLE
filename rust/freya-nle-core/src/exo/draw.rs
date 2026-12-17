@@ -2563,7 +2563,8 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
-    ) || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
+    ) || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
+        || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
     {
         // A no-op does not swap buffers or invalidate a live pixel view.
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
@@ -2579,6 +2580,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             filter,
             ScriptFilter::Clip { .. }
                 | ScriptFilter::Mask(_)
+                | ScriptFilter::Noise(_)
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
@@ -2865,11 +2867,8 @@ fn unsupported(vm: &mut Vm, function: u32, _arguments: u32) -> Result<u32, LuaEr
 /// Classic ExEdit mixer. Signed shifts and remainder matter for negative
 /// frames; the last arithmetic shift and XOR always clear the sign bit.
 fn exedit_random(base: i32, frame: i32) -> i32 {
-    let mix = |v: i32| v ^ (v << 7) ^ (v >> 2);
-    let state = base.wrapping_add(mix(frame));
-    let value = mix((state.wrapping_mul(73) ^ 0x137b_d137)
-        .wrapping_add(state)
-        .wrapping_add(state % 0x1c2d));
+    let state = base.wrapping_add(frame ^ (frame << 7) ^ (frame >> 2));
+    let value = super::exedit_random_step(state);
     value ^ (value >> 16)
 }
 
@@ -3837,6 +3836,57 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn noise_scales_spatial_and_evolution_tracks_before_sampling() {
+        use crate::exo::ScriptNoise;
+        let output = evaluate_script_draw(
+            "load('figure','square',0,5); effect('Noise'); \
+             effect('噪波','强度',110,'周期X',0.01,'周期Y',0,'速度X',-0.99,'速度Y',0.1,'变化速度',0.19,'阈值',100,'type',3,'seed',-1,'mode',1); \
+             effect('ノイズ','強さ',220,'変化速度',1,'しきい値',50,'周期Y',200); assert(obj.w==10 and obj.h==10)",
+            &ScriptDrawContext { frame: 3, ..context() }, &Default::default(),
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        let expected = [
+            ScriptNoise::default(),
+            ScriptNoise {
+                kind: 3,
+                luma: true,
+                seed: -1,
+                offset: [-691, 76, 7],
+                step: [2, 0],
+                strength: 4505,
+                threshold: 4095,
+            },
+            ScriptNoise {
+                offset: [0, 0, 76],
+                step: [256, 25600],
+                strength: 8192,
+                threshold: 2048,
+                ..Default::default()
+            },
+        ];
+        for (op, n) in output.buffer_ops[1..].iter().zip(expected) {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Noise(n))
+            );
+        }
+        assert!(matches!(
+            evaluate_script_animation("effect('噪波')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
+        evaluate_script_animation("effect('噪波','强度',0)", &context(), &Default::default())
+            .unwrap();
+        for key in ["type", "mode"] {
+            assert!(matches!(
+                evaluate(&format!(
+                    "load('figure','square',0,5); effect('Noise','{key}',6)"
+                )),
+                Err(ScriptDrawError::Unsupported(_))
+            ));
+        }
     }
 
     #[test]

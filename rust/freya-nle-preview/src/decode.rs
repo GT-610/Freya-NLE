@@ -1428,6 +1428,22 @@ mod tests {
             assert!(lit[top] > dim[top]);
             assert_eq!(lit[bottom..bottom + 4], dim[bottom..bottom + 4]);
             assert_ne!(lit[bottom..bottom + 4], lit[..4]);
+            let noise = script
+                .entries
+                .iter()
+                .find(|e| e.name == "彩色噪波")
+                .unwrap();
+            let body = format!(
+                "obj.track0=16; obj.track1=16; obj.track2=0; obj.track3=0; obj.check0=false;\n{}\nassert(obj.w==16 and obj.h==16)",
+                noise.source(&source).unwrap()
+            );
+            let grain = render(&body, "");
+            // RGB split takes R, G, B from noise rows +50, -50, 0.
+            let pixel = |x: usize, y: usize| grain.as_chunks::<4>().0[y * 32 + x];
+            assert_eq!(pixel(16, 16), [117, 131, 212, 255]);
+            assert_eq!(pixel(17, 16), [150, 19, 2, 255]);
+            assert_eq!(pixel(16, 17), [241, 97, 33, 255]);
+            assert_eq!(render(&body, ""), grain);
             for name in ["平滑描边", "滑边", "光彩", "内描边"] {
                 let folder = if name == "内描边" {
                     "杂项"

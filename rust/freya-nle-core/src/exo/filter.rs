@@ -116,6 +116,65 @@ impl ScriptMask {
     }
 }
 
+/// Noise coordinates have eight fractional bits. `offset` already includes
+/// the object's frame-relative travel but not the seed or image centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptNoise {
+    pub kind: u8,
+    pub luma: bool,
+    pub seed: i32,
+    pub offset: [i32; 3],
+    pub step: [i32; 2],
+    pub strength: i32,
+    pub threshold: i32,
+}
+
+impl Default for ScriptNoise {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            luma: false,
+            seed: 0,
+            offset: [0; 3],
+            step: [256; 2],
+            strength: 4096,
+            threshold: 0,
+        }
+    }
+}
+
+impl ScriptNoise {
+    fn set(&mut self, name: &str, value: f64, frame: i32) -> bool {
+        let travel = |low, scale| {
+            let speed = (value.clamp(low, 800.0) * 10.0) as i32;
+            (f64::from(speed.wrapping_mul(frame)) * scale) as i64 as i32
+        };
+        match name {
+            "strength" => self.strength = (value.clamp(0.0, 200.0) * 10.0) as i32 * 4096 / 1000,
+            "阈值" | "しきい値" | "threshold" => {
+                self.threshold = ((value.clamp(0.0, 100.0) * 10.0) as i32 * 4096 / 1000).min(4095)
+            }
+            // The catalogue maps 速度X to speed. Y is independent in Lua.
+            "speed" | "speedX" => self.offset[0] = travel(-400.0, 25.6),
+            "速度Y" | "speedY" => self.offset[1] = travel(-400.0, 25.6),
+            "演化速度" | "变化速度" | "変化速度" | "evolution" => {
+                self.offset[2] = travel(0.0, 2.56)
+            }
+            "周期X" | "周期Y" | "periodX" | "periodY" => {
+                self.step[usize::from(name.ends_with('Y'))] =
+                    (value.clamp(0.0, 100.0) * 100.0) as i32 * 256 / 100
+            }
+            "type" if value.fract() == 0.0 && (0.0..=5.0).contains(&value) => {
+                self.kind = value as u8
+            }
+            "mode" if value == 0.0 || value == 1.0 => self.luma = value == 1.0,
+            "seed" => self.seed = value.round_ties_even() as i32,
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScriptRgbSplit {
     distance: u32,
@@ -265,6 +324,7 @@ pub enum ScriptFilter {
     ColorCorrection(ScriptColorCorrection),
     Gradient(ScriptGradient),
     Mask(ScriptMask),
+    Noise(ScriptNoise),
     Blur {
         radius: u32,
         aspect: i32,
@@ -316,6 +376,7 @@ impl ScriptFilter {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_mask" => Self::Mask(ScriptMask::default()),
+            "noise" => Self::Noise(ScriptNoise::default()),
             "raster" => Self::Raster {
                 width: 100,
                 height: 100,
@@ -463,6 +524,7 @@ impl ScriptFilter {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
+            (Self::Noise(n), name) => return n.set(name, value, frame),
             (Self::Mask(m), name) => match name {
                 "type" if value.fract() == 0.0 && (0.0..=7.0).contains(&value) => {
                     m.kind = value as u8
