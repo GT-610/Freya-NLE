@@ -299,6 +299,20 @@ pub struct ScriptPixels {
 }
 
 impl ScriptPixels {
+    /// A filter can remove the entire object. This is distinct from having
+    /// no decoded image yet, and must not trigger another raster request.
+    pub fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 && self.height == 0 && self.rgba.is_empty()
+    }
+
     fn valid(&self) -> bool {
         (1..=MAX_SCRIPT_DIMENSION).contains(&self.width)
             && (1..=MAX_SCRIPT_DIMENSION).contains(&self.height)
@@ -752,8 +766,11 @@ pub(crate) fn evaluate(
     layer_size: Option<(u32, u32)>,
     image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    if image.as_ref().is_some_and(|p| !p.valid())
-        || context.pixels.as_ref().is_some_and(|p| !p.valid())
+    if image.as_ref().is_some_and(|p| !p.is_empty() && !p.valid())
+        || context
+            .pixels
+            .as_ref()
+            .is_some_and(|p| !p.is_empty() && !p.valid())
         || body.len() > MAX_SCRIPT_BODY_BYTES
         || !context.fps.is_finite()
         || context.fps <= 0.0
@@ -2526,6 +2543,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         table_set(vm, effects, Value::Int(count + 1), data)?;
         return Ok(vm.nat_return(function, &[]));
     };
+    set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+    // ExEdit skips filters on an empty object; dimensions alone may also
+    // be unknown (text or a cache), so check the actual pixel resource.
+    if PixelData::from_value(field(vm, current, "pixels")).is_some_and(|p| p.image.is_empty()) {
+        return Ok(vm.nat_return(function, &[]));
+    }
     // Only the initial filter materializes the current resource. Chained
     // filters can reuse the private slot after earlier draws have consumed it.
     if read_string(vm, current, "kind").as_deref() != Some("buffer")
@@ -2545,6 +2568,14 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         && h > 0
     {
         let (width, height) = filter.dimensions(w, h);
+        if width == 0 || height == 0 {
+            let empty = PixelData::new(vm, state, ScriptPixels::empty());
+            let resource = pixel_resource(vm, empty);
+            set_table_field(vm, state, "resource", resource)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            return Ok(vm.nat_return(function, &[]));
+        }
         // Keep the original pixels anchored. Lua can explicitly cancel the
         // half-pixel shift by editing obj.cx/cy after the operation.
         let shift = filter.center_shift((w, h), (width, height));
@@ -2563,7 +2594,6 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
     }
     set_table_field(vm, state, "resource", resource)?;
-    set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
     Ok(vm.nat_return(function, &[]))
 }
 

@@ -92,6 +92,10 @@ impl Display for ScriptRasterError {
 
 impl Error for ScriptRasterError {}
 
+/// A present slot with no pixels is a successful, fully cropped image. An
+/// absent key still means that the requested buffer was never populated.
+type ScriptBuffers = BTreeMap<Arc<str>, Option<Pixmap>>;
+
 /// Renders one draw onto `canvas`, resolving buffer resources against `buffers`.
 fn stamp_draw(
     canvas: &mut Pixmap,
@@ -99,7 +103,7 @@ fn stamp_draw(
     center: Point,
     text: &TextRasterizer,
     timestamp_seconds: f64,
-    buffers: &BTreeMap<Arc<str>, Pixmap>,
+    buffers: &ScriptBuffers,
     budget: &mut BufferBudget,
 ) -> Result<(), ScriptRasterError> {
     if let Some(quad) = draw.quad {
@@ -166,7 +170,7 @@ fn stamp_draw(
             }
         }
         Some(ScriptResource::Buffer { name }) => {
-            if let Some(source) = buffers.get(name) {
+            if let Some(Some(source)) = buffers.get(name) {
                 texture(source)?;
             }
         }
@@ -206,7 +210,7 @@ impl BufferBudget {
 /// Applies one buffer transfer: the named buffer takes the source content. An object
 /// source renders into a buffer sized to the resource; a buffer source copies it.
 fn apply_buffer_transfer(
-    buffers: &mut BTreeMap<Arc<str>, Pixmap>,
+    buffers: &mut ScriptBuffers,
     op: &ScriptBufferOp,
     budget: &mut BufferBudget,
     screen: (u32, u32),
@@ -219,7 +223,7 @@ fn apply_buffer_transfer(
             let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
             let image = new_buffer(*width, *height, available)?;
             budget.work_remaining -= image.data().len();
-            buffers.insert("tmp".into(), image);
+            buffers.insert("tmp".into(), Some(image));
             return Ok(());
         }
         ScriptBufferTransfer::LoadTempRegion {
@@ -229,7 +233,7 @@ fn apply_buffer_transfer(
             height,
         } => {
             buffers.remove("obj");
-            let Some(source) = buffers.get("tmp") else {
+            let Some(Some(source)) = buffers.get("tmp") else {
                 return Ok(());
             };
             if *width > source.width()
@@ -250,7 +254,7 @@ fn apply_buffer_transfer(
                 let start = ((row + *y as usize) * source.width() as usize + *x as usize) * 4;
                 dst.copy_from_slice(&source.data()[start..start + dst.len()]);
             }
-            buffers.insert("obj".into(), image);
+            buffers.insert("obj".into(), Some(image));
             return Ok(());
         }
         ScriptBufferTransfer::BufferFromResource {
@@ -258,19 +262,18 @@ fn apply_buffer_transfer(
             resource,
         } => (destination, resource),
         ScriptBufferTransfer::FilterObject(filter) => {
-            let Some(image) = buffers.remove("obj") else {
+            let Some(image) = buffers.get_mut("obj").and_then(Option::take) else {
                 return Ok(());
             };
             let available = buffer_space(buffers, budget.live_limit);
-            if let Some(image) = filters::apply(
+            let result = filters::apply(
                 image,
                 *filter,
                 screen,
                 available,
                 &mut budget.work_remaining,
-            )? {
-                buffers.insert("obj".into(), image);
-            }
+            )?;
+            buffers.insert("obj".into(), result);
             return Ok(());
         }
     };
@@ -281,6 +284,7 @@ fn apply_buffer_transfer(
     // the replacement is a copy of a different named buffer.
     let previous_size = buffers
         .remove(destination)
+        .flatten()
         .map(|old| (old.width(), old.height()));
     // Bound allocations and pixel conversion before they happen. Replacing a
     // buffer, including clearing it, still costs one full destination image.
@@ -288,11 +292,18 @@ fn apply_buffer_transfer(
     let source = match resource {
         Some(ScriptResource::Buffer { name }) => {
             if let Some(source) = buffers.get(name) {
-                let copy = budget.snapshot(source, available)?;
+                let copy = source
+                    .as_ref()
+                    .map(|src| budget.snapshot(src, available))
+                    .transpose()?;
                 buffers.insert(destination.clone(), copy);
                 return Ok(());
             }
             None
+        }
+        Some(ScriptResource::Pixels(pixels)) if pixels.is_empty() => {
+            buffers.insert(destination.clone(), None);
+            return Ok(());
         }
         Some(resource) => resource_pixmap(resource, text, timestamp_seconds, &op.font, available)?,
         None => None,
@@ -303,7 +314,7 @@ fn apply_buffer_transfer(
         (None, None) => return Ok(()),
     };
     budget.work_remaining -= image.data().len();
-    buffers.insert(destination.clone(), image);
+    buffers.insert(destination.clone(), Some(image));
     Ok(())
 }
 
@@ -316,6 +327,7 @@ fn resource_pixmap(
     available: usize,
 ) -> Result<Option<Pixmap>, ScriptRasterError> {
     match resource {
+        ScriptResource::Pixels(image) if image.is_empty() => Ok(None),
         ScriptResource::Pixels(image) => {
             if image.rgba.len() > available {
                 return Err(ScriptRasterError::BufferBudget);
@@ -422,6 +434,9 @@ fn request_pixels(
             .buffers
             .get(&request.name)
             .ok_or_else(|| format!("script buffer {:?} holds no image", request.name))?;
+        let Some(map) = map else {
+            return Ok(freya_nle_core::exo::ScriptPixels::empty());
+        };
         return Ok(freya_nle_core::exo::ScriptPixels {
             width: i64::from(map.width()),
             height: i64::from(map.height()),
@@ -442,7 +457,7 @@ fn request_pixels(
 /// One sequence's frame canvas and the buffers it built.
 struct RenderedScript {
     canvas: Pixmap,
-    buffers: BTreeMap<Arc<str>, Pixmap>,
+    buffers: ScriptBuffers,
 }
 
 /// Composes one evaluation's draws into a frame-sized texture.
@@ -499,7 +514,7 @@ fn render_sequence(
     let center = Point::from_xy(width as f32 / 2.0, height as f32 / 2.0);
     // The buffers a script draws into or copies: the virtual buffer under "tmp", named
     // caches under "cache:…", and the current `copybuffer("obj", …)` snapshot.
-    let mut buffers: BTreeMap<Arc<str>, Pixmap> = BTreeMap::new();
+    let mut buffers = ScriptBuffers::new();
     let mut budget = BufferBudget {
         live_limit: limit,
         work_remaining: limit,
@@ -521,7 +536,7 @@ fn render_sequence(
         if draw.target == ScriptDrawTarget::Temp {
             // Only a self-composite needs a copy of the old target. A preceding
             // transfer may have resized it to the source rather than the scene.
-            let previous = buffers.remove("tmp");
+            let previous = buffers.remove("tmp").flatten();
             let mut buffer = match previous {
                 Some(buffer) => buffer,
                 None => new_buffer(width, height, buffer_space(&buffers, limit))?,
@@ -529,7 +544,7 @@ fn render_sequence(
             if matches!(&draw.resource, Some(ScriptResource::Buffer { name }) if name.as_ref() == "tmp")
             {
                 let available = buffer_space(&buffers, limit).saturating_sub(buffer.data().len());
-                buffers.insert("tmp".into(), budget.snapshot(&buffer, available)?);
+                buffers.insert("tmp".into(), Some(budget.snapshot(&buffer, available)?));
             }
             let midpoint =
                 Point::from_xy(buffer.width() as f32 / 2.0, buffer.height() as f32 / 2.0);
@@ -542,7 +557,7 @@ fn render_sequence(
                 &buffers,
                 &mut budget,
             )?;
-            buffers.insert("tmp".into(), buffer);
+            buffers.insert("tmp".into(), Some(buffer));
             continue;
         }
         stamp_draw(
@@ -569,9 +584,10 @@ fn render_sequence(
 }
 
 /// The live map excludes a destination that has already been released.
-fn buffer_space(buffers: &BTreeMap<Arc<str>, Pixmap>, limit: usize) -> usize {
+fn buffer_space(buffers: &ScriptBuffers, limit: usize) -> usize {
     buffers
         .values()
+        .flatten()
         .fold(limit, |free, map| free.saturating_sub(map.data().len()))
 }
 
@@ -1844,7 +1860,14 @@ mod tests {
             0.0,
         )
         .unwrap();
-        assert!(rendered.buffers["tmp"].data().iter().all(|&v| v == 0));
+        assert!(
+            rendered.buffers["tmp"]
+                .as_ref()
+                .unwrap()
+                .data()
+                .iter()
+                .all(|&v| v == 0)
+        );
         assert_eq!(rendered.canvas.pixel(8, 8).unwrap().green(), 255);
         assert_eq!(rendered.canvas.pixel(9, 8).unwrap().alpha(), 0);
         assert!(matches!(

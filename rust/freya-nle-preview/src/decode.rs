@@ -794,7 +794,8 @@ fn decode_scene(
                             _ => None,
                         };
                         match freya_nle_render::rasterize_animation(plan, &frame, size, text) {
-                            Ok((next, delta)) if *passes <= effects.len() => {
+                            Ok(None) => continue,
+                            Ok(Some((next, delta))) if *passes <= effects.len() => {
                                 frame = Arc::new(next);
                                 effects.drain(..*passes);
                                 // LayerTransform adds the pivot back after rotation.
@@ -1062,6 +1063,52 @@ mod tests {
         assert_eq!(&frame.rgba[..4], &[0x12, 0x34, 0x56, 255]);
         assert_eq!(&frame.rgba[47 * 4..], &frame.rgba[..4]);
         assert_eq!(&frame.rgba[4..8], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn empty_animation_objects_disappear_without_restoring_the_unfiltered_source() {
+        for body in [
+            "effect('镜像','界限调整',-6)",
+            "effect('Clipping','left',8)",
+            "effect('Resize','Y',0)",
+            "copybuffer('cache:src','obj'); copybuffer('obj','cache:src'); effect('Clipping','top',6)",
+            "effect('Resize','X',0); copybuffer('cache:empty','obj'); copybuffer('obj','cache:empty'); local w,h=getpixel(); assert(w==0 and h==0)",
+        ] {
+            let scene = animation_scene(&[body, "effect('Invert','alpha',1)"]);
+            let mut errors = Vec::new();
+            let result = decode_scene(
+                scene,
+                &mut HashMap::new(),
+                &mut ImageCache::default(),
+                &mut HashMap::new(),
+                &TextRasterizer::new(),
+                &mut errors,
+            );
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+            assert!(result.layers.is_empty(), "{body}");
+        }
+        let mut errors = Vec::new();
+        let scene = animation_scene(&["copybuffer('obj','cache:absent')"]);
+        let layer = decode_animation(scene, &mut errors);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("buffer has no image"));
+        assert!(matches!(layer.content, DecodedContent::Frame(_)));
+    }
+
+    #[test]
+    fn later_scripts_can_read_and_replace_an_empty_object() {
+        let scene = animation_scene(&[
+            "effect('Resize','X',0); assert(obj.w==0 and obj.h==0); effect('Blur','size',1); local w,h=getpixel(); assert(w==0 and h==0)",
+            "local p,w,h=getpixeldata(); assert(#p==0 and w==0 and h==0 and obj.w==0 and obj.h==0); putpixel(0,0,0xff0000,1); local c,a=getpixel(0,0); assert(c==0 and a==0); load('figure','square',0x00ff00,2)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (4, 4));
+        assert_eq!(frame.rgba.as_chunks::<4>().0[5], [0, 255, 0, 255]);
     }
 
     #[test]
