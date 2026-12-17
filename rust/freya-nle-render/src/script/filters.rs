@@ -7,6 +7,7 @@ mod mask;
 mod noise;
 mod polar;
 mod raster;
+mod sharpen;
 
 pub(super) fn apply(
     mut image: Pixmap,
@@ -31,6 +32,10 @@ pub(super) fn apply(
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::Sharpen { strength: 0, .. } | ScriptFilter::Sharpen { radius: 0, .. } => {
+            return Ok(Some(image));
+        }
+        ScriptFilter::Sharpen { .. } => sharpen::scratch_bytes(w as usize, h as usize),
         ScriptFilter::Mask(m) => {
             mask::apply(&mut image, m, screen, available, work)?;
             return Ok(Some(image));
@@ -305,6 +310,7 @@ pub(super) fn apply(
             }
         }
         ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
+        ScriptFilter::Sharpen { strength, radius } => sharpen::apply(&mut image, strength, radius),
         ScriptFilter::Noise(n) => {
             // All but the raw grid accumulate six noise octaves in place.
             if n.kind != 3 {

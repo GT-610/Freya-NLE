@@ -325,6 +325,11 @@ pub enum ScriptFilter {
     Gradient(ScriptGradient),
     Mask(ScriptMask),
     Noise(ScriptNoise),
+    Sharpen {
+        /// Tenths of a percent, up to eight times the original detail.
+        strength: u32,
+        radius: u32,
+    },
     Blur {
         radius: u32,
         aspect: i32,
@@ -377,6 +382,10 @@ impl ScriptFilter {
             "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_mask" => Self::Mask(ScriptMask::default()),
             "noise" => Self::Noise(ScriptNoise::default()),
+            "sharpen" => Self::Sharpen {
+                strength: 500,
+                radius: 5,
+            },
             "raster" => Self::Raster {
                 width: 100,
                 height: 100,
@@ -525,6 +534,12 @@ impl ScriptFilter {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
             (Self::Noise(n), name) => return n.set(name, value, frame),
+            (Self::Sharpen { strength, .. }, "strength") => {
+                *strength = (value.clamp(0.0, 800.0) * 10.0) as u32
+            }
+            (Self::Sharpen { radius, .. }, "range") => {
+                *radius = value.round_ties_even().clamp(0.0, 100.0) as u32
+            }
             (Self::Mask(m), name) => match name {
                 "type" if value.fract() == 0.0 && (0.0..=7.0).contains(&value) => {
                     m.kind = value as u8

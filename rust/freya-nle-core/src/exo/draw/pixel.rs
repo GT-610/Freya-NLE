@@ -1,10 +1,12 @@
 //! ExEdit's single-pixel fixed-point colour space. Each product is rounded
 //! down separately (signed high word), including negative chroma terms.
 
-pub(super) type Yc = [i16; 4];
+pub type Yc = [i16; 4];
 
+/// Straight RGBA or classic signed YC with 12-bit alpha. Convert only at the
+/// image boundary so intermediate filter passes retain signed chroma.
 #[derive(Clone, Copy)]
-pub(super) enum Pixel {
+pub enum Pixel {
     Rgba([u8; 4]),
     Yc(Yc),
 }
@@ -64,7 +66,7 @@ impl Pixel {
         Self::Yc(result)
     }
 
-    pub(super) fn yc(self) -> Yc {
+    pub fn yc(self) -> Yc {
         let [r, g, b, a] = match self {
             Self::Yc(yc) => return yc,
             Self::Rgba(bytes) => bytes.map(i32::from),
@@ -81,7 +83,7 @@ impl Pixel {
         ]
     }
 
-    pub(super) fn rgba(self) -> [u8; 4] {
+    pub fn rgba(self) -> [u8; 4] {
         let [y, cb, cr, a] = match self {
             Self::Yc(yc) => yc.map(i32::from),
             Self::Rgba(rgba) => return rgba,

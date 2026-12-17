@@ -1385,6 +1385,33 @@ mod tests {
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
             let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            let vhs = std::path::Path::new(&root).join("script/杂项/VHS风.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(vhs).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            // On a 16-pixel scene the 31-tap blur averages the entire noise
+            // row. Use the preset's maximum noise track to pass the luma key.
+            let mut tape = |strength, noise| {
+                let body = format!(
+                    "obj.track0=40; obj.track1={strength}; obj.track2=3; obj.track3=500; obj.check0={noise};\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                render(
+                    "for y=0,15 do for x=0,15 do putpixel(x,y,x<8 and 0x606060 or 0xa0a0a0,1) end end",
+                    &body,
+                )
+            };
+            let soft = tape(0, false);
+            let sharp = tape(90, false);
+            // Compare both sides of the grey step after blur and RGB split.
+            let red = |frame: &[u8], x: usize| frame[(16 * 32 + x) * 4];
+            assert!(red(&sharp, 12) < red(&soft, 12));
+            assert!(red(&sharp, 19) > red(&soft, 19));
+            let grainy = tape(90, true);
+            assert!(sharp != grainy);
+            assert!(grainy == tape(90, true));
             for (name, kind) in [("MaskingSlider", 1), ("遮罩滑动-beta", 2)] {
                 let path =
                     std::path::Path::new(&root).join(format!("script/[Aodaruma]/{name}.anm"));

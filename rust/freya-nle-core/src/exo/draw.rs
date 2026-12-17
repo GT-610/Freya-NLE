@@ -45,7 +45,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod pixel;
-use pixel::{Pixel, Yc};
+pub use pixel::{Pixel, Yc};
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
 /// Largest Lua body one evaluation accepts. The importer applies the same limit
@@ -2607,6 +2607,8 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Sharpen { strength: 0, .. }
+            | ScriptFilter::Sharpen { radius: 0, .. }
             | ScriptFilter::Border { radius: 0, .. }
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
@@ -2629,6 +2631,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ScriptFilter::Clip { .. }
                 | ScriptFilter::Mask(_)
                 | ScriptFilter::Noise(_)
+                | ScriptFilter::Sharpen { .. }
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
@@ -3890,6 +3893,30 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn sharpen_quantizes_strength_and_skips_empty_passes() {
+        let output = evaluate(
+            "load('figure','square',0,5); effect('锐化'); \
+             effect('シャープ','強さ',60.09,'範囲',4.5); effect('Sharpen','strength',900,'range',222); \
+             effect('锐化','强度',0.09); effect('锐化','范围',0); assert(obj.w==10 and obj.h==10)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (strength, radius)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(500, 5), (600, 4), (8000, 100)])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Sharpen { strength, radius })
+            );
+        }
+        assert!(matches!(
+            evaluate_script_animation("effect('锐化')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
     }
 
     #[test]
