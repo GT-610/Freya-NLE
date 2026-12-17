@@ -1065,6 +1065,26 @@ mod tests {
     }
 
     #[test]
+    fn animation_mirror_anchors_the_original_and_exposes_the_faded_copy() {
+        let scene = animation_scene(&[
+            "putpixel(1,4,0x00ff00,1); effect('镜像','界限调整',-1,'透明度',50,'淡化',300); assert(obj.h==10 and obj.cy==-2); local r,g,b,a=getpixel(1,5,'rgb'); assert(g==255 and a==128)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.y, layer.transform.pivot_y), (2.0, -2.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 10));
+        let pixels = frame.rgba.as_chunks::<4>().0;
+        assert_eq!(pixels[4 * 8 + 1], [0, 255, 0, 255]);
+        assert_eq!(pixels[5 * 8 + 1], [0, 255, 0, 128]);
+        assert_eq!(pixels[6 * 8 + 1], [255, 0, 0, 96]);
+        assert_eq!(pixels[9 * 8 + 1], [0; 4]);
+    }
+
+    #[test]
     fn animation_quarter_turns_update_dimensions_and_keep_the_pivot() {
         for (turns, x, y, w, h) in [
             (-4, 1, 2, 8, 6),
@@ -1224,6 +1244,11 @@ mod tests {
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&painted[center..center + 4], &[255, 0, 0, 255]);
         assert_eq!(render("", ""), original);
+        let mirrored = render("putpixel(3,4,0xff0000,1)", "effect('镜像','界限调整',-8)");
+        for y in [12, 19] {
+            let i = (y * 32 + 11) * 4;
+            assert_eq!(&mirrored[i..i + 4], &[255, 0, 0, 255]);
+        }
         // The same calls on the CPU sprite and on the layer must see the
         // filtered object, not the result of blending previous draws.
         for mode in 0..=9 {
@@ -1320,6 +1345,24 @@ mod tests {
             let red = |y: usize| shifted[((8 + y) * 32 + 10) * 4];
             assert_eq!(red(7), 255);
             assert!(red(5) < 100);
+            let arrow = std::path::Path::new(&root).join("script/基础预设/环状箭头.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(arrow).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=12; obj.track1=2; obj.track2=4; obj.track3=260; local col,fig,jgh,syh,cc,siri=0xffff00,'三角形',0,0,0,0;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            let arrow = render("", &body);
+            assert!(
+                arrow
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] > 200 && p[1] > 200 && p[2] == 0)
+            );
             for name in [
                 "MBL flare风",
                 "MBL flare风 ver2",

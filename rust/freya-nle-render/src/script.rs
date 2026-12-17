@@ -209,6 +209,7 @@ fn apply_buffer_transfer(
     buffers: &mut BTreeMap<Arc<str>, Pixmap>,
     op: &ScriptBufferOp,
     budget: &mut BufferBudget,
+    screen: (u32, u32),
     text: &TextRasterizer,
     timestamp_seconds: f64,
 ) -> Result<(), ScriptRasterError> {
@@ -261,9 +262,13 @@ fn apply_buffer_transfer(
                 return Ok(());
             };
             let available = buffer_space(buffers, budget.live_limit);
-            if let Some(image) =
-                filters::apply(image, *filter, available, &mut budget.work_remaining)?
-            {
+            if let Some(image) = filters::apply(
+                image,
+                *filter,
+                screen,
+                available,
+                &mut budget.work_remaining,
+            )? {
                 buffers.insert("obj".into(), image);
             }
             return Ok(());
@@ -503,7 +508,14 @@ fn render_sequence(
     for (index, draw) in draws.iter().enumerate() {
         while ops.peek().is_some_and(|op| op.after_draw <= index) {
             let op = ops.next().expect("peeked");
-            apply_buffer_transfer(&mut buffers, op, &mut budget, text, timestamp_seconds)?;
+            apply_buffer_transfer(
+                &mut buffers,
+                op,
+                &mut budget,
+                screen,
+                text,
+                timestamp_seconds,
+            )?;
         }
         // A draw aimed at the virtual buffer lands there, not on the frame.
         if draw.target == ScriptDrawTarget::Temp {
@@ -544,7 +556,14 @@ fn render_sequence(
         )?;
     }
     for op in ops {
-        apply_buffer_transfer(&mut buffers, op, &mut budget, text, timestamp_seconds)?;
+        apply_buffer_transfer(
+            &mut buffers,
+            op,
+            &mut budget,
+            screen,
+            text,
+            timestamp_seconds,
+        )?;
     }
     Ok(RenderedScript { canvas, buffers })
 }
@@ -1358,6 +1377,7 @@ mod tests {
                     angle,
                     fixed,
                 },
+                (1, 1),
                 1024,
                 &mut { budget },
             )
@@ -1767,11 +1787,11 @@ mod tests {
                 work_remaining: 128,
             };
             for remaining in [64, 0] {
-                apply_buffer_transfer(&mut buffers, &op, &mut budget, &text, 0.0).unwrap();
+                apply_buffer_transfer(&mut buffers, &op, &mut budget, (4, 4), &text, 0.0).unwrap();
                 assert_eq!(budget.work_remaining, remaining);
             }
             assert!(matches!(
-                apply_buffer_transfer(&mut buffers, &op, &mut budget, &text, 0.0),
+                apply_buffer_transfer(&mut buffers, &op, &mut budget, (4, 4), &text, 0.0),
                 Err(ScriptRasterError::BufferBudget)
             ));
         }

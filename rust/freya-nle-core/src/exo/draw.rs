@@ -2503,6 +2503,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
                 | ScriptFilter::QuarterTurns(_)
+                | ScriptFilter::Mirror { .. }
         ) {
             return Err(host_error(vm, PIXEL_REQUEST_MARKER));
         }
@@ -2546,32 +2547,11 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         let (width, height) = filter.dimensions(w, h);
         // Keep the original pixels anchored. Lua can explicitly cancel the
         // half-pixel shift by editing obj.cx/cy after the operation.
-        let margins = match filter {
-            ScriptFilter::Expand {
-                left,
-                top,
-                right,
-                bottom,
-                ..
-            } => Some([
-                ScriptFilter::expansion(w, left, right),
-                ScriptFilter::expansion(h, top, bottom),
-            ]),
-            ScriptFilter::Clip {
-                left,
-                top,
-                right,
-                bottom,
-            } if width > 0 && height > 0 => Some([(right, left), (bottom, top)]),
-            _ => None,
-        };
-        if let Some(margins) = margins {
-            for (key, (before, after)) in ["cx", "cy"].into_iter().zip(margins) {
-                if before != after {
-                    let shift = (f64::from(before) - f64::from(after)) * 0.5;
-                    let value = read_number(vm, obj, key).unwrap_or_default() + shift;
-                    set_table_field(vm, obj, key, Value::Float(value))?;
-                }
+        let shift = filter.center_shift((w, h), (width, height));
+        for (key, shift) in ["cx", "cy"].into_iter().zip(shift) {
+            if shift != 0.0 {
+                let value = read_number(vm, obj, key).unwrap_or_default() + shift;
+                set_table_field(vm, obj, key, Value::Float(value))?;
             }
         }
         set_table_field(vm, obj, "w", Value::Int(width.into()))?;
@@ -3412,6 +3392,32 @@ mod tests {
     }
 
     #[test]
+    fn mirror_uses_the_adjusted_edge_and_optional_center_compensation() {
+        let output = evaluate(
+            "load('figure','square',0,4); effect('镜像','界限调整',-2); \
+             assert(obj.w==8 and obj.h==12 and obj.cy==-2 and obj.cx==0); \
+             effect('ミラー','type',2,'境界調整',1); \
+             assert(obj.w==18 and obj.h==12 and obj.cx==5 and obj.cy==-2); \
+             effect('镜像','type',0,'中心点实时变化',1,'淡化',501,'透明度',32.5); \
+             assert(obj.w==18 and obj.h==24 and obj.cx==5 and obj.cy==-2)",
+        )
+        .unwrap();
+        assert!(matches!(
+            output.buffer_ops.last().unwrap().transfer,
+            ScriptBufferTransfer::FilterObject(ScriptFilter::Mirror {
+                direction: 0,
+                move_center: true,
+                transparency: 325,
+                fade: 5000,
+                ..
+            })
+        ));
+        evaluate("load('figure','square',0,2); effect('Mirror','boundary',-4); assert(obj.w==0 and obj.h==0 and obj.cy==0)").unwrap();
+        evaluate("load('figure','square',0,2000); effect('Mirror','boundary',2000); assert(obj.h==8192 and obj.cy==-2096)").unwrap();
+        evaluate("load('figure','square',0,2500); effect('Mirror','boundary',-2000); assert(obj.h==5000 and obj.cy==0)").unwrap();
+    }
+
+    #[test]
     fn resize_rounds_each_percentage_and_truncates_pixel_tracks() {
         let output = evaluate(
             "load('figure','circle',0,5); effect('尺寸调整','缩放率',50); assert(obj.w==5 and obj.h==5); \
@@ -3447,6 +3453,8 @@ mod tests {
             "effect('Blur','size',0/0)",
             "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
+            "effect('镜像','type',4)",
+            "effect('Mirror','type',-1)",
             "effect('渐变','blend',10)",
             "effect('渐变','type',2)",
             "effect('渐变','blend',0.5)",

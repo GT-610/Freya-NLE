@@ -157,6 +157,15 @@ impl ScriptColorCorrection {
 pub enum ScriptFilter {
     /// Clockwise quarter turns, normalized to 0..=3.
     QuarterTurns(u8),
+    Mirror {
+        /// Reflection above, below, left or right, in that order.
+        direction: u8,
+        boundary: i32,
+        /// Both tracks use tenths of a percent.
+        transparency: u32,
+        fade: u32,
+        move_center: bool,
+    },
     Expand {
         left: u32,
         top: u32,
@@ -222,6 +231,13 @@ impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
+            "mirror" => Self::Mirror {
+                direction: 1,
+                boundary: 0,
+                transparency: 0,
+                fade: 0,
+                move_center: false,
+            },
             "aviutl_expand" => Self::Expand {
                 left: 0,
                 top: 0,
@@ -327,6 +343,26 @@ impl ScriptFilter {
         match (self, param) {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
+            }
+            (Self::Mirror { direction, .. }, "type")
+                if value.fract() == 0.0 && (0.0..=3.0).contains(&value) =>
+            {
+                *direction = value as u8;
+            }
+            (Self::Mirror { boundary, .. }, "界限调整" | "境界調整" | "boundary") => {
+                *boundary = value.clamp(-2000.0, 2000.0) as i32;
+            }
+            (Self::Mirror { transparency, .. }, "transparency") => {
+                *transparency = (value.clamp(0.0, 100.0) * 10.0) as u32;
+            }
+            (Self::Mirror { fade, .. }, "decay" | "減衰" | "fade") => {
+                *fade = (value.clamp(0.0, 500.0) * 10.0) as u32;
+            }
+            (
+                Self::Mirror { move_center, .. },
+                "中心点实时变化" | "中心の位置を変更" | "moveCenter",
+            ) => {
+                *move_center = value != 0.0;
             }
             (Self::Expand { left, .. }, "左" | "left") => *left = (value as u32).min(4000),
             (Self::Expand { top, .. }, "上" | "top") => *top = (value as u32).min(4000),
@@ -466,10 +502,76 @@ impl ScriptFilter {
         (before, after.min(space - before))
     }
 
+    /// Classic checks whether the unadjusted axis can double before cropping.
+    /// A mirror with no room is skipped, even with a negative boundary.
+    pub fn mirror_fits(direction: u8, width: u32, height: u32) -> bool {
+        let size = if direction < 2 { height } else { width };
+        size <= super::MAX_SCRIPT_DIMENSION as u32 / 2
+    }
+
+    /// Displacement of the old image centre in the new canvas, in pixels.
+    pub(super) fn center_shift(self, (width, height): (u32, u32), (w, h): (u32, u32)) -> [f64; 2] {
+        if w == 0 || h == 0 {
+            return [0.0; 2];
+        }
+        let diff = |a: u32, b: u32| (f64::from(a) - f64::from(b)) * 0.5;
+        match self {
+            Self::Mirror {
+                direction,
+                move_center: false,
+                ..
+            } => {
+                let sign = if direction.is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                [sign * diff(w, width), sign * diff(h, height)]
+            }
+            Self::Expand {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => {
+                let (l, r) = Self::expansion(width, left, right);
+                let (t, b) = Self::expansion(height, top, bottom);
+                [diff(l, r), diff(t, b)]
+            }
+            Self::Clip {
+                left,
+                top,
+                right,
+                bottom,
+            } => [diff(right, left), diff(bottom, top)],
+            _ => [0.0; 2],
+        }
+    }
+
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::Mirror {
+                direction,
+                boundary,
+                ..
+            } => {
+                if !Self::mirror_fits(direction, width, height) {
+                    return (width, height);
+                }
+                let size = if direction < 2 { height } else { width };
+                let limit = super::MAX_SCRIPT_DIMENSION as u32 / 2;
+                let half = size.saturating_add_signed(boundary).min(limit);
+                if half == 0 {
+                    (0, 0)
+                } else if direction < 2 {
+                    (width, half * 2)
+                } else {
+                    (half * 2, height)
+                }
+            }
             Self::Expand {
                 left,
                 top,
