@@ -1925,6 +1925,19 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         ));
     }
     let current = field(vm, state, "resource");
+    // The no-argument forms query bounds, not pixels. Use the resource's
+    // own dimensions (not writable obj.w/h) without binding the one retry
+    // raster. Zero can mean an unmeasured cache, so keep the fallback.
+    let dimensions_only = arguments == 0 && matches!(name.as_str(), "getpixel" | "putpixel");
+    if dimensions_only
+        && let Value::Table(resource) = current
+        && let (Value::Int(w), Value::Int(h)) =
+            (field(vm, resource, "width"), field(vm, resource, "height"))
+        && w > 0
+        && h > 0
+    {
+        return Ok(vm.nat_return(function, &[Value::Int(w), Value::Int(h)]));
+    }
     // A retry supplies one raster. Never reuse it after another load/copy.
     let pixels = match current {
         Value::Table(resource) => field(vm, resource, "pixels"),
@@ -1960,7 +1973,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         data
     };
     let (width, height) = (data.image.width, data.image.height);
-    if arguments == 0 && matches!(name.as_str(), "getpixel" | "putpixel") {
+    if dimensions_only {
         return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
     }
     let arg = |vm: &mut Vm, i| number_arg(vm, function, arguments, i).unwrap_or_default();
@@ -4786,6 +4799,37 @@ mod tests {
     }
 
     #[test]
+    fn pixel_size_queries_follow_resources_without_consuming_the_raster_retry() {
+        let body = r#"
+            load('figure','square',0,4); obj.w=999
+            local w,h=getpixel(); assert(w==8 and h==8)
+            effect('裁剪遮罩','左',2,'上',1); w,h=putpixel(); assert(w==6 and h==7)
+            load('figure','square',255,1); w,h=getpixel(); assert(w==2 and h==2)
+        "#;
+        evaluate(body).unwrap();
+        let body = format!("{body} assert(getpixel(0,0)==255)");
+        assert!(matches!(
+            evaluate(&body),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+        let ctx = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 2,
+                height: 2,
+                rgba: [0, 0, 255, 255].repeat(4),
+            }),
+            ..context()
+        };
+        evaluate_script_draw(&body, &ctx, &Default::default()).unwrap();
+        assert!(matches!(
+            evaluate(
+                "load('figure','square',0,4); copybuffer('cache:a','obj'); copybuffer('obj','cache:a'); getpixel()"
+            ),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+    }
+
+    #[test]
     fn pixel_views_are_isolated_and_never_reused_after_reload() {
         let ctx = ScriptDrawContext {
             pixels: Some(ScriptPixels {
@@ -4803,7 +4847,8 @@ mod tests {
             a[1]=500; assert(b[1]==0); putpixeldata(a); a[1]=0
             pixeloption('type','rgb'); local r,g,b,alpha=getpixel(0,0)
             assert(r==255 and b==255 and alpha==255)
-            load('figure','circle',0,1); getpixel()
+            load('figure','circle',0,1); local w,h=getpixel(); assert(w==2 and h==2)
+            getpixel(0,0)
         "#,
             &ctx,
             &ScriptDrawBudget::default(),
