@@ -45,8 +45,16 @@ use serde_json::Value;
 use std::fmt::{Display, Formatter};
 
 /// Signed 32-bit mixer shared by classic obj.rand and the noise lattice.
-/// The unsigned raster oscillator uses a different shift and remainder.
+/// The unsigned oscillators use a different shift and remainder.
 pub fn exedit_random_step(state: i32) -> i32 {
+    let n = (state.wrapping_mul(73) ^ 0x137b_d137)
+        .wrapping_add(state)
+        .wrapping_add(state % 0x1c2d);
+    n ^ (n << 7) ^ (n >> 2)
+}
+
+/// Unsigned mixer shared by raster displacement and vibration amplitudes.
+pub fn exedit_oscillator_step(state: u32) -> u32 {
     let n = (state.wrapping_mul(73) ^ 0x137b_d137)
         .wrapping_add(state)
         .wrapping_add(state % 0x1c2d);

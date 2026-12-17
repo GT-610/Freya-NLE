@@ -45,6 +45,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod pixel;
+mod vibration;
 pub use pixel::{Pixel, Yc};
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
@@ -931,6 +932,10 @@ fn run_frame(
         Input::Animation(size) => *size,
         Input::Decoded(image) => Some((image.width as u32, image.height as u32)),
     };
+    if bounds.is_none_or(|(w, h)| w != 0 && h != 0) {
+        set_table_field(vm, state, "has_input", Value::Bool(true))
+            .map_err(|e| runtime_error(vm, &e))?;
+    }
     if let Some((width, height)) = bounds {
         set_table_field(vm, obj, "w", Value::Int(width.into()))
             .map_err(|e| runtime_error(vm, &e))?;
@@ -1484,6 +1489,8 @@ fn collect_output(
 /// `obj.load([type], …)`: selects the resource subsequent draws place.
 fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
+    // A failed load leaves the object empty, not backed by the input layer.
+    set_table_field(vm, state, "has_input", Value::Bool(false))?;
     let kind = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.load expects a resource kind"))?;
     match kind.as_bytes() {
@@ -2587,6 +2594,45 @@ fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaEr
     Ok(0)
 }
 
+fn effect_parameters(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    name: &str,
+    mut set: impl FnMut(&str, f64) -> bool,
+) -> Result<(), LuaError> {
+    if arguments.is_multiple_of(2) || arguments > 65 {
+        return Err(host_error(
+            vm,
+            "obj.effect expects up to 32 parameter pairs",
+        ));
+    }
+    for index in (1..arguments).step_by(2) {
+        let key = string_arg(vm, function, arguments, index)
+            .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
+        // Generic effect controllers pass an empty name for unused slots.
+        // Classic skips those pairs without even reading their values.
+        if key.is_empty() {
+            continue;
+        }
+        let value = match vm.nat_arg(function, arguments, index + 1) {
+            Value::Bool(b) => f64::from(b),
+            // Lua's numeric conversions also accept quoted track values,
+            // checkbox flags and packed colours such as "0xffffff".
+            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
+            value => number_of(value)
+                .ok_or_else(|| unsupported_error(vm, &format!("obj.effect({name:?})")))?,
+        };
+        if !(value as f32).is_finite() || !set(&key, value) {
+            return Err(unsupported_error(
+                vm,
+                &format!("obj.effect({name:?}, {key:?})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
@@ -2614,35 +2660,36 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     else {
         return Err(host_error(vm, "script frame lost"));
     };
-    let mut filter = ScriptFilter::new(mapping.effect_id, time).ok_or_else(|| unsupported(vm))?;
-    if arguments.is_multiple_of(2) || arguments > 65 {
-        return Err(host_error(
-            vm,
-            "obj.effect expects up to 32 parameter pairs",
-        ));
-    }
-    for index in (1..arguments).step_by(2) {
-        let key = string_arg(vm, function, arguments, index)
-            .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
-        // Generic effect controllers pass an empty name for unused slots.
-        // Classic skips those pairs without even reading their values.
-        if key.is_empty() {
-            continue;
-        }
-        let value = match vm.nat_arg(function, arguments, index + 1) {
-            Value::Bool(b) => f64::from(b),
-            // Lua's numeric conversions also accept quoted track values,
-            // checkbox flags and packed colours such as "0xffffff".
-            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
-            value => number_of(value).ok_or_else(|| unsupported(vm))?,
+    if mapping.effect_id == "vibration" {
+        let mut vibration = vibration::Vibration::default();
+        effect_parameters(vm, function, arguments, &name, |k, v| vibration.set(k, v))?;
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        let obj = obj_table(vm, state)?;
+        // Unknown dimensions are not an empty image. Do not trigger a
+        // pixel retry just to change the offsets of the next draw.
+        let empty = match field(vm, state, "resource") {
+            Value::Table(r) if read_string(vm, r, "kind").as_deref() == Some("buffer") => false,
+            Value::Table(r) => ["width", "height"]
+                .iter()
+                .any(|k| read_number(vm, r, k) == Some(0.0)),
+            _ => !matches!(field(vm, state, "has_input"), Value::Bool(true)),
         };
-        if !(value as f32).is_finite() || !filter.set(mapping, &key, value, frame as i32) {
-            return Err(unsupported_error(
-                vm,
-                &format!("obj.effect({name:?}, {key:?})"),
-            ));
+        if !empty {
+            for (key, delta) in ["ox", "oy", "oz"]
+                .into_iter()
+                .zip(vibration.offsets(frame as i32))
+            {
+                let base = (read_number(vm, obj, key).unwrap_or_default() * 4096.0) as i64 as i32;
+                let value = f64::from(base.wrapping_add(delta)) / 4096.0;
+                set_table_field(vm, obj, key, Value::Float(value))?;
+            }
         }
+        return Ok(vm.nat_return(function, &[]));
     }
+    let mut filter = ScriptFilter::new(mapping.effect_id, time).ok_or_else(|| unsupported(vm))?;
+    effect_parameters(vm, function, arguments, &name, |key, value| {
+        filter.set(mapping, key, value, frame as i32)
+    })?;
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
@@ -3871,6 +3918,52 @@ mod tests {
                 Err(ScriptDrawError::NeedsPixels { resource: None, .. })
             ));
         }
+    }
+
+    #[test]
+    fn vibration_moves_draws_and_animation_offsets_without_filtering_pixels() {
+        let ctx = ScriptDrawContext {
+            frame: 3,
+            ..context()
+        };
+        let body = "obj.ox=-0.1; obj.oz=2; obj.index=9; obj.frame=9; obj.time=1; obj.w=0; \
+                    effect('振动','X',3.5,'Y',-2.5,'Z','600','周期',6,'强度随机变化',0)";
+        let output = evaluate_script_animation(body, &ctx, &Default::default()).unwrap();
+        let t = output.transform;
+        assert_eq!([t.ox, t.oy, t.oz], [4.0 - 409.0 / 4096.0, -2.0, 502.0]);
+        assert!(
+            output.effects.is_empty() && output.buffer_ops.is_empty() && output.draws.is_empty()
+        );
+        let empty =
+            evaluate_script_animation_with_size(body, &ctx, &Default::default(), (0, 0)).unwrap();
+        assert_eq!(empty.transform.ox, -0.1);
+        let failed =
+            "assert(not load('figure','background',0,0)); obj.w=1; obj.h=1; effect('振动')";
+        assert_eq!(
+            evaluate_script_animation(failed, &context(), &Default::default())
+                .unwrap()
+                .transform,
+            ScriptTransform::default()
+        );
+        let output = evaluate_script_draw(
+            "load('figure','square',0,4); draw(); \
+             effect('振動','X',11,'Y',-5,'Z',3,'周期',6,'复杂振动',true); draw(); \
+             effect('Vibration','x',11,'y',-5,'z',3,'period',6,'反复振动',1); draw()",
+            &ctx,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(output.effects.is_empty() && output.buffer_ops.is_empty());
+        let xyz = |i: usize| {
+            let t = output.draws[i].transform;
+            [t.ox, t.oy, t.oz].map(|v| v * 4096.0)
+        };
+        assert_eq!(xyz(0), [0.0; 3]);
+        assert_eq!(xyz(1), [2095.0, -14474.0, 9227.0]);
+        assert_eq!(xyz(2), [7606.0, -29354.0, 18767.0]);
+        assert!(
+            matches!(evaluate("for i=1,129 do effect('振动') end"), Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit"))
+        );
     }
 
     #[test]

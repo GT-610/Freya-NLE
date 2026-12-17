@@ -84,11 +84,9 @@ fn offset(line: i32, phase: i32, period: i32, amplitude: i32, random: bool) -> i
 // Unlike obj.rand, this mixer uses unsigned shifts, remainder and a 16-bit
 // result. A named Lua call uses the standalone raster descriptor (seed zero).
 fn sample(cycle: i32, seed: u32) -> u32 {
-    let mix = |v: u32| v ^ (v << 7) ^ (v >> 2);
-    let state = seed.wrapping_add(mix(cycle as u32));
-    let value = mix((state.wrapping_mul(73) ^ 0x137b_d137)
-        .wrapping_add(state)
-        .wrapping_add(state % 0x1c2d));
+    let cycle = cycle as u32;
+    let state = seed.wrapping_add(cycle ^ (cycle << 7) ^ (cycle >> 2));
+    let value = freya_nle_core::exo::exedit_oscillator_step(state);
     (value ^ (value >> 16)) & 0xffff
 }
 

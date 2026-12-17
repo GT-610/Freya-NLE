@@ -459,6 +459,43 @@ fn probe_script_entries(size: (u32, u32)) {
                 }
             };
             let result = evaluate(&context);
+            if reference_cn && context.script_name == "振动Plus@动画效果1" {
+                context.frame = 15;
+                let mid = evaluate(&context).unwrap();
+                assert!(
+                    mid.effects.is_empty() && mid.buffer_ops.is_empty() && mid.draws.is_empty()
+                );
+                assert_eq!(
+                    neutral.with_script_animation(&mid) == neutral,
+                    size == (0, 0)
+                );
+                context.frame = 29;
+                evaluate(&context).unwrap();
+                context.frame = 15;
+                assert_eq!(mid, evaluate(&context).unwrap());
+                context.frame = 0;
+            }
+            if reference_cn && context.script_name == "仿twitch@动画效果1" {
+                // Isolate the two vibration calls from the optional flash.
+                let mut quiet = tracks.clone();
+                quiet.iter_mut().find(|(k, _)| k == "track0").unwrap().1 = 100.0;
+                let t = evaluate(&freya_nle_core::exo::ScriptDrawContext {
+                    tracks: &quiet,
+                    frame: 15,
+                    script_name: context.script_name.clone(),
+                    options: Default::default(),
+                    pixels: None,
+                    ..context
+                })
+                .unwrap()
+                .transform;
+                let expected = if size == (0, 0) {
+                    [0.0; 3]
+                } else {
+                    [-114550.0, -583900.0, -669750.0]
+                };
+                assert_eq!([t.ox, t.oy, t.oz].map(|n| n * 4096.0), expected);
+            }
             if reference_cn && context.script_name == "随机字组" {
                 use freya_nle_core::exo::ScriptResource;
                 // The preset re-seeds for every character, then skips i draws.
@@ -601,15 +638,15 @@ fn probe_script_entries(size: (u32, u32)) {
         // At 320x180 three pixel loops start reading, sphere fragments hit
         // the draw cap and the diagonal cut gains a valid angle. Two formerly
         // draw-free presets also emit draws, rather than skipping their loops.
-        let (completed, draw_free, filtered) = match size {
-            (0, 0) => (480, 243, 39),
-            (320, 180) => (477, 241, 40),
+        let (completed, draw_free, mutations, filtered) = match size {
+            (0, 0) => (481, 244, 48, 39),
+            (320, 180) => (478, 242, 49, 40),
             _ => unreachable!(),
         };
         assert!(
             evaluated >= completed
                 && animation_draw_free >= draw_free
-                && animation_mutations >= 48
+                && animation_mutations >= mutations
                 && filtered_animations >= filtered,
             "CN corpus regression at {size:?}: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
