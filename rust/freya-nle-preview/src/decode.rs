@@ -1407,6 +1407,14 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        let pattern =
+            "for y=0,15 do for x=0,15 do putpixel(x,y,(x*16)*65536 + (y*16)*256 + 80,1) end end";
+        for (size, tile) in [(2, 0), (3, 1), (7, 1), (12, 0), (2000, 1)] {
+            let filter = format!("effect('马赛克','大小',{size},'瓷砖风格',{tile})");
+            let gpu = render(pattern, &filter);
+            let cpu = render(&format!("{pattern}; {filter}"), "");
+            assert_eq!(gpu, cpu, "mosaic size={size}, tile={tile}");
+        }
         let ring = render(
             "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
             "effect('极坐标变换','中心径',2); assert(obj.w==24 and obj.h==24); local _,a=getpixel(12,12); assert(a==0)",
@@ -1424,6 +1432,12 @@ mod tests {
         assert!(red(7).abs_diff(214) <= 1 && red(24).abs_diff(171) <= 1);
         let spot =
             "for y=0,15 do for x=0,15 do putpixel(x,y,0,0) end end; putpixel(8,8,0xffffff,1)";
+        let mosaic = "effect('马赛克','大小',8)";
+        let block = render(spot, mosaic);
+        assert_eq!(block, render(&format!("{spot}; {mosaic}"), ""));
+        let red = |x: usize| block[(16 * 32 + x) * 4];
+        assert!(red(16) > red(15));
+        assert_eq!(red(16), red(23));
         let glow = "effect('发光','固定大小',1,'扩散度',10,'阈值',0,'扩散速度',10)";
         let lit = render(spot, glow);
         assert_eq!(lit, render(&format!("{spot}; {glow}"), ""));

@@ -3022,9 +3022,12 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ]),
             )
         }
-        ScriptFilter::Mosaic { size } => (
-            "mosaic",
-            BTreeMap::from([("size".into(), Value::from(size))]),
+        ScriptFilter::Mosaic { size, tile } => (
+            "aviutl_mosaic",
+            BTreeMap::from([
+                ("size".into(), Value::from(size)),
+                ("tile".into(), Value::from(tile)),
+            ]),
         ),
         ScriptFilter::Monochrome {
             color,

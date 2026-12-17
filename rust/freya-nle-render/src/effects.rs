@@ -49,6 +49,10 @@ pub enum VisualEffect {
         glow: u32,
         fixed: bool,
     },
+    ExEditMosaic {
+        size: u32,
+        tile: bool,
+    },
     ExEditRgbSplit {
         displacement: [i32; 2],
         strength: f32,
@@ -357,6 +361,7 @@ impl VisualEffect {
                 | Self::DirectionalBlur { .. }
                 | Self::ExEditDirectionalBlur { .. }
                 | Self::ExEditBlur { .. }
+                | Self::ExEditMosaic { .. }
                 | Self::ExEditDraw { .. }
                 | Self::ExEditRgbSplit { .. }
                 | Self::RadialBlur { .. }
@@ -385,6 +390,7 @@ impl VisualEffect {
     pub(crate) fn pass_count(&self) -> usize {
         match self {
             Self::ExEditBlur { radii, .. } => blur_passes(*radii).count().max(1),
+            Self::ExEditMosaic { .. } => 3,
             Self::Blur { .. } => 2,
             Self::BorderBlur { .. } => 3,
             Self::Glow { .. } | Self::DropShadow { .. } => 2,
@@ -395,6 +401,9 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditMosaic { size, tile } => {
+                values[..3].copy_from_slice(&[51.0, size.clamp(1, 2000) as f32, f32::from(tile)]);
+            }
             Self::ExEditDraw {
                 blend,
                 alpha,

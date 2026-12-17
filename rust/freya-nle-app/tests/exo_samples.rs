@@ -459,6 +459,24 @@ fn probe_script_entries(size: (u32, u32)) {
                 }
             };
             let result = evaluate(&context);
+            if reference_cn && context.script_name == "轮廓提取" {
+                use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter};
+                // The first size expression is 0/0. Its integer track clamps
+                // to a no-op and all eight luma slices must still draw.
+                let output = result.as_ref().unwrap();
+                assert_eq!(output.draws.len(), 8);
+                assert_eq!(
+                    output
+                        .buffer_ops
+                        .iter()
+                        .filter(|op| matches!(
+                            op.transfer,
+                            ScriptBufferTransfer::FilterObject(ScriptFilter::LumaKey { .. })
+                        ))
+                        .count(),
+                    8
+                );
+            }
             if reference_cn && context.script_name == "噪波蒙版@噪波遮罩ver2" {
                 use freya_nle_core::exo::{
                     ScriptBlend, ScriptBufferTransfer, ScriptDrawTarget, ScriptFilter,
@@ -706,8 +724,8 @@ fn probe_script_entries(size: (u32, u32)) {
         // the draw cap and the diagonal cut gains a valid angle. Two formerly
         // draw-free presets also emit draws, rather than skipping their loops.
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (488, 246, 49, 39),
-            (320, 180) => (485, 244, 50, 40),
+            (0, 0) => (489, 246, 49, 39),
+            (320, 180) => (486, 244, 50, 40),
             _ => unreachable!(),
         };
         assert!(

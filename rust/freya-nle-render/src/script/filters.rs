@@ -8,6 +8,7 @@ mod bevel;
 mod edges;
 mod glow;
 mod mask;
+mod mosaic;
 mod noise;
 mod polar;
 mod radial;
@@ -36,6 +37,7 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
+        ScriptFilter::Mosaic { size: 0..=1, .. } => return Ok(Some(image)),
         ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
         ScriptFilter::Glow(g) if g.intensity == 0 => return Ok(Some(image)),
         ScriptFilter::Glow(_) => glow::scratch_bytes(w as usize, h as usize),
@@ -489,32 +491,7 @@ pub(super) fn apply(
             copy_rows(&image, &mut dest, (left, top), (0, 0), (w, h));
             image = dest;
         }
-        ScriptFilter::Mosaic { size } => {
-            let step = size.clamp(1, w.max(h));
-            for y in (0..h).step_by(step as usize) {
-                for x in (0..w).step_by(step as usize) {
-                    let right = (x + step).min(w);
-                    let bottom = (y + step).min(h);
-                    let count = u64::from((right - x) * (bottom - y));
-                    let mut sum = [0u64; 4];
-                    let row = |j| ((j * w + x) * 4) as usize..((j * w + right) * 4) as usize;
-                    for j in y..bottom {
-                        for pixel in image.data()[row(j)].as_chunks::<4>().0 {
-                            for c in 0..4 {
-                                sum[c] += u64::from(pixel[c]);
-                            }
-                        }
-                    }
-                    let average = sum.map(|v| ((v + count / 2) / count) as u8);
-                    for j in y..bottom {
-                        image.data_mut()[row(j)]
-                            .as_chunks_mut::<4>()
-                            .0
-                            .fill(average);
-                    }
-                }
-            }
-        }
+        ScriptFilter::Mosaic { size, tile } => mosaic::apply(&mut image, size, tile),
         ScriptFilter::BorderBlur {
             radius,
             aspect,

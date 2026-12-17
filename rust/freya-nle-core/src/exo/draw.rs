@@ -2616,6 +2616,17 @@ fn effect_parameters(
         }
         let value = match vm.nat_arg(function, arguments, index + 1) {
             Value::Bool(b) => f64::from(b),
+            // A zero loop index in contour scripts can yield NaN or infinity.
+            // The classic integer conversion falls below the size minimum.
+            Value::Float(v)
+                if !v.is_finite()
+                    && script_filter_mapping(name).is_some_and(|m| {
+                        m.effect_id == "mosaic"
+                            && m.tracks.iter().any(|t| t.keys.contains(&key.as_str()))
+                    }) =>
+            {
+                1.0
+            }
             // Lua's numeric conversions also accept quoted track values,
             // checkbox flags and packed colours such as "0xffffff".
             Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
@@ -2717,6 +2728,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Mosaic { size: 1, .. }
             | ScriptFilter::Bevel { width: 0, .. }
             | ScriptFilter::Sharpen { strength: 0, .. }
             | ScriptFilter::Sharpen { radius: 0, .. }
@@ -3813,6 +3825,24 @@ mod tests {
         let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
         assert_eq!((t.ox, t.oy), (1108.0, 2020.0));
+    }
+
+    #[test]
+    fn mosaic_uses_integer_sizes_and_skips_degenerate_blocks() {
+        let script = "effect('马赛克'); effect('モザイク','サイズ',2.5,'タイル風',1); \
+                      effect('Mosaic','size',2001,'tile',0.5); \
+                      effect('马赛克','大小',3.5,'瓷砖风格',true)";
+        let output = evaluate_script_animation(script, &context(), &Default::default()).unwrap();
+        assert_eq!(
+            output.effects,
+            [(12, false), (2, true), (2000, false), (4, true)].map(|(size, tile)| {
+                ScriptEffectCall::LayerFilter(ScriptFilter::Mosaic { size, tile })
+            })
+        );
+        let output = evaluate("load('figure','square',0,8); effect('马赛克','大小',0/0); \
+            effect('Mosaic','size',1/0); effect('モザイク','サイズ',-1); effect('Mosaic','size',1,'tile',1)").unwrap();
+        assert!(output.buffer_ops.is_empty());
+        assert!(evaluate("load('figure','square',0,8); effect('Mosaic','tile',0/0)").is_err());
     }
 
     #[test]

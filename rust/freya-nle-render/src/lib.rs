@@ -1421,9 +1421,96 @@ fn split_sample(pos: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(p.rgb*p.a,p.a);
 }
 
+fn mosaic_bytes(pos: vec2<i32>) -> vec4<i32> {
+    return vec4<i32>(round(textureLoad(layer_texture, pos, 0) * 255.0));
+}
+
+// Match ScriptPixel's signed YC conversion before weighting by coverage.
+fn mosaic_sample(pos: vec2<i32>) -> vec4<i32> {
+    let p = mosaic_bytes(pos);
+    let a = ((p.a * 64 + 1) * 16448) >> 16u;
+    let rgb = p.rgb * 64 + vec3<i32>(18);
+    let yc = ((rgb.r * vec3<i32>(4918, -2775, 8224)) >> vec3<u32>(16u))
+           + ((rgb.g * vec3<i32>(9655, -5449, -6887)) >> vec3<u32>(16u))
+           + ((rgb.b * vec3<i32>(1875, 8224, -1337)) >> vec3<u32>(16u))
+           + vec3<i32>(-3, 1, 1);
+    return vec4<i32>((yc * a) >> vec3<u32>(12u), a);
+}
+
+fn mosaic_pack(v: vec4<i32>, index: i32) -> vec4<f32> {
+    return vec4<f32>((v >> vec4<u32>(u32(index) * 8u)) & vec4<i32>(255)) / 255.0;
+}
+
+fn mosaic_row(start: vec2<i32>, width: i32) -> vec4<i32> {
+    if width < 3 {
+        var sum = mosaic_sample(start);
+        if width == 2 { sum += mosaic_sample(start + vec2<i32>(1, 0)); }
+        return sum;
+    }
+    let low = mosaic_bytes(start);
+    let mid = mosaic_bytes(start + vec2<i32>(1, 0));
+    let high = mosaic_bytes(start + vec2<i32>(2, 0));
+    return low + mid * 256 + ((high << vec4<u32>(24u)) >> vec4<u32>(8u));
+}
+
+fn exedit_mosaic(p: vec2<i32>, size: i32, tile: bool, stage: i32) -> vec4<f32> {
+    if size <= 1 { return textureLoad(layer_texture, p, 0); }
+    let dims = vec2<i32>(textureDimensions(layer_texture));
+    let step = vec2<i32>(size);
+    let edge = p - (p + step - (dims / 2) % step) % step;
+    let lo = max(edge, vec2<i32>(0));
+    let hi = min(edge + step, dims);
+    let span = hi - lo;
+    let count = span.x * span.y;
+    if stage == 0 {
+        // A row of up to 2000 pixels fits in signed 24 bits. Keep its sum
+        // in three unorm texels so sparse highlights survive both axes.
+        if span.x < 3 { return textureLoad(layer_texture, p, 0); }
+        if p.x - lo.x >= 3 { return vec4<f32>(0.0); }
+        var sum = vec4<i32>(0);
+        for (var x = lo.x; x < hi.x; x++) { sum += mosaic_sample(vec2<i32>(x, p.y)); }
+        return mosaic_pack(sum, p.x - lo.x);
+    }
+    // Store the block mean in two adjacent texels, vertically for a narrow
+    // edge. A one-pixel corner needs no intermediate representation.
+    let next = lo + select(vec2<i32>(1, 0), vec2<i32>(0, 1), span.x == 1);
+    if stage == 1 {
+        if count == 1 { return textureLoad(layer_texture, p, 0); }
+        if any(p != lo) && any(p != next) { return vec4<f32>(0.0); }
+        var total = vec4<f32>(0.0);
+        for (var y = lo.y; y < hi.y; y++) {
+            total += vec4<f32>(mosaic_row(vec2<i32>(lo.x, y), span.x));
+        }
+        let mean = vec4<f32>(total.xyz * 4096.0 / max(total.w, 1.0), total.w / f32(count));
+        return mosaic_pack(vec4<i32>(mean), i32(all(p == next)));
+    }
+    var yc: vec4<i32>;
+    if count == 1 {
+        let s = mosaic_sample(p);
+        yc = vec4<i32>(s.xyz * 4096 / max(s.w, 1), s.w);
+    } else {
+        let high = mosaic_bytes(next);
+        yc = mosaic_bytes(lo) + ((high << vec4<u32>(24u)) >> vec4<u32>(16u));
+    }
+    if tile && any(p + vec2<i32>(1) == edge + step) {
+        yc = vec4<i32>(yc.xyz - (yc.xyz >> vec3<u32>(2u)), yc.w);
+    } else if tile && any(p == edge) {
+        yc.x += yc.x >> 2u;
+    }
+    let y = (yc.x * 16320) >> 16u;
+    let rgb = vec3<i32>(y + ((yc.z * 22881) >> 16u),
+        y + ((yc.y * -5616) >> 16u) + ((yc.z * -11655) >> 16u), y + ((yc.y * 28919) >> 16u));
+    let rgba = vec4<i32>(rgb, (yc.w * 16320) >> 16u);
+    return vec4<f32>((rgba + vec4<i32>(3)) >> vec4<u32>(2u)) / 255.0;
+}
+
 @fragment
 fn effect_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let first = effect_chain.values[0];
+    if first.x == 51.0 {
+        return exedit_mosaic(vec2<i32>(input.position.xy), i32(first.y), first.z > 0.5,
+                             i32(effect_chain.values[1].w));
+    }
     if first.x == 50.0 {
         let pos = vec2<i32>(input.position.xy);
         let src = textureLoad(layer_texture,pos,0);

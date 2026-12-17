@@ -1869,7 +1869,8 @@ mod tests {
         let text = text_rasterizer();
         let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
         let frame = rasterize_script_object(&output, (3, 1), &text, 0.0).unwrap();
-        assert_eq!(frame.rgba, [255, 0, 0, 128, 255, 0, 0, 128, 0, 0, 255, 255]);
+        // The centre at x=1 splits the red pixel from transparent + blue.
+        assert_eq!(frame.rgba, [255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 255, 128]);
     }
 
     #[test]

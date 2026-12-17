@@ -469,6 +469,7 @@ pub enum ScriptFilter {
     },
     Mosaic {
         size: u32,
+        tile: bool,
     },
     Invert {
         flip_x: bool,
@@ -612,7 +613,10 @@ impl ScriptFilter {
                 right: 0,
                 bottom: 0,
             },
-            "mosaic" => Self::Mosaic { size: 10 },
+            "mosaic" => Self::Mosaic {
+                size: 12,
+                tile: false,
+            },
             "aviutl_invert" => Self::Invert {
                 flip_x: false,
                 flip_y: false,
@@ -901,7 +905,12 @@ impl ScriptFilter {
             (Self::Clip { top, .. }, "top") => *top = value as u32,
             (Self::Clip { right, .. }, "right") => *right = value as u32,
             (Self::Clip { bottom, .. }, "bottom") => *bottom = value as u32,
-            (Self::Mosaic { size }, "size") => *size = (value as u32).max(1),
+            (Self::Mosaic { size, .. }, "size") => {
+                *size = value.round_ties_even().clamp(1.0, 2000.0) as u32
+            }
+            (Self::Mosaic { tile, .. }, "瓷砖风格" | "タイル風" | "tile") => {
+                *tile = value.round_ties_even() != 0.0
+            }
             (Self::Invert { flip_x, .. }, "flipX") => *flip_x = value != 0.0,
             (Self::Invert { flip_y, .. }, "flipY") => *flip_y = value != 0.0,
             (Self::Invert { luma, .. }, "luma") => *luma = value != 0.0,
