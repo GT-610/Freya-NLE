@@ -493,15 +493,12 @@ fn apply_visual_effects(
                 color.a *= first.y;
             }
             case 2u: {
-                let luma = dot(color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-                var gray = vec3<f32>(luma);
-                if first.z <= 0.5 {
-                    let base_luma = dot(third.rgb, vec3<f32>(0.299, 0.587, 0.114));
-                    if base_luma > 0.001 {
-                        gray = third.rgb * (luma / base_luma);
-                    }
+                var delta = third.rgb - color.rgb;
+                if first.z > 0.5 {
+                    // In preserve mode ExEdit mixes only Cb/Cr, leaving Y intact.
+                    delta -= vec3<f32>(dot(delta, vec3<f32>(0.299, 0.587, 0.114)));
                 }
-                color = vec4<f32>(mix(color.rgb, gray, first.y), color.a);
+                color = vec4<f32>(clamp(color.rgb + delta * first.y, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
             }
             case 46u: {
                 let dy = round(4096.0 * dot(color.rgb, vec3<f32>(0.299,0.587,0.114))) - first.y;
