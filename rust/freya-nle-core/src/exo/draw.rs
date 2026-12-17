@@ -2630,12 +2630,17 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             };
             set_table_field_str(vm, state, "blend", &blend)?;
         }
-        b"drawtarget" => {
+        b"drawtarget" | b"dst" => {
             let target = string_arg(vm, function, arguments, 1).ok_or_else(|| {
                 host_error(vm, "obj.setoption(\"drawtarget\") expects a target name")
             })?;
-            set_table_field_str(vm, state, "drawtarget", &target)?;
-            if matches!(target.as_str(), "temp" | "tempbuffer") && arguments > 2 {
+            let target = match target.as_str() {
+                "temp" | "tempbuffer" | "tmp" => "tempbuffer",
+                "frame" | "framebuffer" | "frm" => "frame",
+                _ => return Ok(0),
+            };
+            set_table_field_str(vm, state, "drawtarget", target)?;
+            if target == "tempbuffer" && arguments > 2 {
                 let [w, h] = [2, 3].map(|i| {
                     (number_arg(vm, function, arguments, i).unwrap_or_default() as i64)
                         .min(MAX_SCRIPT_DIMENSION)
@@ -2660,7 +2665,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             }
         }
         _ => {
-            // Other options (billboard, antialias, dst, …) are recorded for the caller;
+            // Other options (billboard, antialias, …) are recorded for the caller;
             // drawing does not act on them yet.
             let options = match field(vm, state, "options") {
                 Value::Table(options) => options,
@@ -2934,7 +2939,7 @@ fn read_blend(vm: &mut Vm, table: Gc<Table>, target: ScriptDrawTarget) -> Script
 
 fn read_target(vm: &mut Vm, table: Gc<Table>) -> ScriptDrawTarget {
     match read_string(vm, table, "drawtarget").as_deref() {
-        Some("temp") | Some("tempbuffer") => ScriptDrawTarget::Temp,
+        Some("tempbuffer") => ScriptDrawTarget::Temp,
         _ => ScriptDrawTarget::Frame,
     }
 }
@@ -3325,6 +3330,33 @@ mod tests {
             "#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn dst_and_drawtarget_share_the_sized_canvas_and_frame_aliases() {
+        for (key, temp, frame) in [
+            ("dst", "tmp", "frm"),
+            ("drawtarget", "tmp", "framebuffer"),
+            ("dst", "tempbuffer", "frm"),
+        ] {
+            let output = evaluate(&format!(
+                "setoption('{key}','{temp}',7,9); load('figure','circle'); draw(); \
+                 setoption('{key}','unknown'); draw(); load('tempbuffer'); \
+                 assert(obj.w==7 and obj.h==9); setoption('{key}','{frame}'); draw()"
+            ))
+            .unwrap();
+            assert_eq!(output.draws.len(), 3);
+            assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
+            assert_eq!(output.draws[1].target, ScriptDrawTarget::Temp);
+            assert_eq!(output.draws[2].target, ScriptDrawTarget::Frame);
+            assert!(matches!(
+                output.buffer_ops[0].transfer,
+                ScriptBufferTransfer::ClearTemp {
+                    width: 7,
+                    height: 9
+                }
+            ));
+        }
     }
 
     #[test]
