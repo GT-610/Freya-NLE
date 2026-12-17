@@ -147,27 +147,77 @@ pub fn evaluate_motion(
 }
 
 /// Do not use luna's package library: its live `package.path` allows unrestricted
-/// file reads, and its loader byte limit applies only after those reads.
-pub(super) const MODULE_LOADER: &str = r#"
+/// file reads, and its loader byte limit applies only after those reads. Share
+/// the per-VM cache with Lua, never the native search paths or a DLL loader.
+const MODULE_LOADER: &str = r#"
     local read_module, type, error = _read_motion_module, type, error
     _read_motion_module, load, loadstring, print, collectgarbage = nil, nil, nil, nil, nil
-    -- This VM disarms its instruction budget when exhausted. A motion must not catch that error.
+    -- The VM disarms its instruction budget when exhausted. Never catch errors.
     pcall, xpcall, newproxy, getfenv, setfenv = nil, nil, nil, nil, nil
     math.random, math.randomseed = nil, nil
-    local loaded, loading, requests = {}, {}, 0
-    function require(name)
+    local loaded = { _G = _G, math = math, string = string, table = table }
+    local preload, loading, requests = {}, {}, 0
+    package = { loaded = loaded, preload = preload, path = '', cpath = '' }
+    loaded.package = package
+    local function resolve(name)
         if type(name) ~= 'string' then error('expected a Lua module name') end
-        if loaded[name] ~= nil then return loaded[name] end
+        if loaded[name] then return true, loaded[name] end
         if loading[name] then error('recursive Lua module load') end
         requests = requests + 1
         if requests > 8 then error('too many Lua module loads') end
+        local loader, reason = preload[name]
+        if loader == nil then loader, reason = read_module(name) end
+        if loader == nil then return false, reason end
         loading[name] = true
-        local value = read_module(name)(name)
-        if value == nil then value = true end
+        loaded[name] = nil
+        local value = loader(name)
+        if value == nil then
+            value = loaded[name]
+            if value == nil then value = true end
+        end
         loading[name], loaded[name] = nil, value
+        return true, value
+    end
+    local function required(name)
+        local ok, value = resolve(name)
+        if not ok then error(value, 0) end
         return value
     end
+    require = required
+    -- Draw scripts probe for optional modules with pcall(require, name).
+    -- Only lookup misses are recoverable, not errors from executing a module.
+    if _allow_module_probes then
+        _allow_module_probes = nil
+        function pcall(fn, name)
+            if fn ~= required then error('unsupported:pcall', 0) end
+            return resolve(name)
+        end
+    end
 "#;
+
+pub(super) fn install_module_loader(
+    vm: &mut Vm,
+    search: [Option<&Path>; 2],
+    encoding: Option<TextEncoding>,
+    allow_probes: bool,
+) -> Result<(), LuaError> {
+    let search = search.map(|directory| {
+        directory
+            .and_then(Path::to_str)
+            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
+    });
+    let [local, root] = search;
+    let code_page = encoding
+        .and_then(TextEncoding::legacy_code_page)
+        .map_or(Value::Nil, Value::Int);
+    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
+    vm.set_global("_read_motion_module", loader)?;
+    if allow_probes {
+        vm.set_global("_allow_module_probes", true)?;
+    }
+    vm.eval_chunk(MODULE_LOADER, "ExEdit module setup")?;
+    Ok(())
+}
 
 fn evaluate_frame(
     vm: &mut Vm,
@@ -176,20 +226,7 @@ fn evaluate_frame(
     search: [Option<&Path>; 2],
     frame: i32,
 ) -> Result<f64, MotionError> {
-    let search = search.map(|directory| {
-        directory
-            .and_then(Path::to_str)
-            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
-    });
-    let [local, root] = search;
-    let code_page = context
-        .module_encoding
-        .and_then(TextEncoding::legacy_code_page)
-        .map_or(Value::Nil, Value::Int);
-    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
-    vm.set_global("_read_motion_module", loader)
-        .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
-    vm.eval_chunk(MODULE_LOADER, "ExEdit motion setup")
+    install_module_loader(vm, search, context.module_encoding, false)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
 
     let getpoint = vm.native_with(
@@ -223,7 +260,7 @@ fn evaluate_frame(
 /// Reads a required AviUtl Lua module from the script's own directory or the package's
 /// script root, the two roots ExEdit's own `package.path` template searches. Shared with
 /// the custom-object runtime, which resolves modules under the same rules.
-pub(super) fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let Value::Str(name) = vm.nat_arg(function, arguments, 0) else {
         return Err(host_error(vm, "expected a Lua module name"));
     };
@@ -290,10 +327,10 @@ pub(super) fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<
             return Ok(vm.nat_return(function, &[Value::Closure(chunk)]));
         }
     }
-    Err(host_error(
-        vm,
-        "AviUtl Lua module not available in the module directory",
-    ))
+    let reason = vm.intern_str(&format!(
+        "AviUtl Lua module '{name}' not available in the module directory"
+    ));
+    Ok(vm.nat_return(function, &[Value::Nil, Value::Str(reason)]))
 }
 
 /// Charges Lua source bytes to the VM's instruction budget, so compilation and repeated
@@ -461,6 +498,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(samples[0].value, 0.5);
+    }
+
+    #[test]
+    fn motion_modules_have_a_fresh_cache_for_each_sample() {
+        let samples = evaluate_motion(
+            "assert(not package.loaded.helper and not _read_motion_module and not _allow_module_probes); \
+             package.preload.helper=function() return { value=obj.getpoint('time') } end; \
+             local h=require('helper'); assert(package.loaded.helper==h); return h.value",
+            &context(),
+            &MotionBudget::default(),
+        ).unwrap();
+        assert_eq!(samples[5].value, 0.25);
     }
 
     #[test]

@@ -9,8 +9,8 @@
 //! The evaluation follows the sandbox contract proven by the motion runtime: a fresh VM
 //! per call, an instruction budget shared across a batch, `require` restricted to the
 //! script's own directory and the package's script root (the two roots ExEdit's own
-//! `package.path` template searches), and `pcall`/`load`/`math.random` removed so a
-//! budget exhaustion cannot be caught and no nondeterminism can enter the render.
+//! `package.path` template searches). Only `pcall(require, name)` lookup probes are
+//! available: a script cannot catch budget exhaustion or compile arbitrary source.
 //!
 //! Fidelity notes, kept honest rather than silent:
 //!
@@ -30,7 +30,7 @@
 //! with positive squeezing horizontally, and `obj.frame`/`obj.time` are object-relative.
 
 use super::encoding::TextEncoding;
-use super::motion::{MODULE_LOADER, charge_source, read_module};
+use super::motion::{charge_source, install_module_loader};
 use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
@@ -832,20 +832,7 @@ fn run_frame(
     layer_size: Option<(u32, u32)>,
     image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    let search = search.map(|directory| {
-        directory
-            .and_then(Path::to_str)
-            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
-    });
-    let [local, root] = search;
-    let code_page = context
-        .module_encoding
-        .and_then(TextEncoding::legacy_code_page)
-        .map_or(Value::Nil, Value::Int);
-    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
-    vm.set_global("_read_motion_module", loader)
-        .map_err(|error| runtime_error(vm, &error))?;
-    vm.eval_chunk(MODULE_LOADER, "ExEdit script setup")
+    install_module_loader(vm, search, context.module_encoding, true)
         .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm, layer_size.is_some());
@@ -4537,15 +4524,33 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_compilation_and_error_traps_stay_absent() {
-        // pcall/xpcall and math.random read as nil, so the first assertion passes. The
-        // bare `load` global is obj.load's alias — a controlled native that loads a
-        // resource — while the standard library's compiler entry points stay absent:
-        // a script cannot compile new code or catch its budget error.
+    fn optional_module_probes_cannot_trap_errors_or_enable_dynamic_compilation() {
         evaluate(
-            "assert(not pcall and not xpcall and not math.random and type(load) == 'function')",
+            "assert(not xpcall and not math.random and type(load) == 'function'); \
+             assert(not loadstring and not loadfile and not dofile and not package.loadlib); \
+             assert(not io and not os and not debug and not _read_motion_module and not _allow_module_probes)",
         )
         .unwrap();
+        for body in [
+            "pcall(function() error('no') end)",
+            "require = function() end; pcall(require,'anything')",
+        ] {
+            assert_eq!(
+                evaluate(body).unwrap_err(),
+                ScriptDrawError::Unsupported("pcall".into())
+            );
+        }
+        let budget = ScriptDrawBudget::new(1000);
+        let body = "package.preload.busy=function() while true do end end; pcall(require,'busy')";
+        assert_eq!(
+            evaluate_script_draw(body, &context(), &budget).unwrap_err(),
+            ScriptDrawError::Budget
+        );
+        assert_eq!(budget.remaining(), 0);
+        assert!(matches!(
+            evaluate("package.preload.a=function() getpixel() end; pcall(require,'a')"),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
         // loadstring and the compiler half of `load` (a string argument compiles
         // source) are the escape the sandbox must not offer: `load("while true")`
         // fails because obj.load expects a resource kind, not source text.
@@ -4560,16 +4565,75 @@ mod tests {
     }
 
     #[test]
+    fn package_cache_is_local_to_each_vm_and_tracks_loader_results() {
+        let script = r#"
+            assert(require('math')==math and require('package')==package)
+            assert(not package.loaded.test)
+            local n = 0
+            package.preload.test=function(name)
+                assert(name=='test'); n=n+1
+                if n==1 then return false end
+                if n==2 then package.loaded[name]={ n=n } end
+            end
+            local ok,v=pcall(require,'test'); assert(ok and v==false)
+            local a=require('test'); assert(a.n==2 and a==package.loaded.test)
+            assert(require('test')==a and n==2)
+            package.loaded.test=nil
+            assert(require('test')==true and n==3)
+            package.path='../?.lua'; package.cpath='?.dll'
+            local found,why=pcall(require,'optional_module')
+            assert(not found and why:find('optional_module') and not package.loaded.optional_module)
+            package.preload.optional_module=function() return 42 end
+            assert(require('optional_module')==42)
+        "#;
+        evaluate(script).unwrap();
+        evaluate(script).unwrap();
+        for (body, reason) in [
+            ("require('absent_module')", "absent_module"),
+            ("pcall(require,'../outside')", "invalid AviUtl module name"),
+            (
+                "for i=1,9 do pcall(require,'absent') end",
+                "too many Lua module loads",
+            ),
+            (
+                "package.preload.a=function() require('a') end; pcall(require,'a')",
+                "recursive Lua module load",
+            ),
+            (
+                "package.preload.a=function() error('module failed') end; pcall(require,'a')",
+                "module failed",
+            ),
+        ] {
+            let err = evaluate(body).unwrap_err();
+            assert!(
+                matches!(&err, ScriptDrawError::Runtime(message) if message.contains(reason)),
+                "{body}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn require_resolves_modules_from_the_script_directory() {
         let dir = std::env::temp_dir().join("freya-draw-test-module");
-        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local");
+        std::fs::create_dir_all(&local).unwrap();
         std::fs::write(dir.join("probe.lua"), b"return { value = 42 }").unwrap();
         let context = ScriptDrawContext {
-            module_dir: Some(&dir),
+            module_dir: Some(&local),
             ..context()
         };
         evaluate_script_draw(
-            "local probe = require('probe')\nassert(probe.value == 42)",
+            "package.path='../?.lua'; local ok,why=pcall(require,'probe'); assert(not ok and why:find('probe'))",
+            &context,
+            &ScriptDrawBudget::default(),
+        ).unwrap();
+        let context = ScriptDrawContext {
+            module_root: Some(&dir),
+            ..context
+        };
+        evaluate_script_draw(
+            "local ok,probe = pcall(require,'probe'); assert(ok and probe.value == 42); \
+             assert(probe == package.loaded.probe and require('probe') == probe)",
             &context,
             &ScriptDrawBudget::default(),
         )
