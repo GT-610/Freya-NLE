@@ -377,8 +377,12 @@ impl ScriptRenderPlan {
     ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
         let mut context = self.context();
         context.pixels = retry;
-        let size = (image.width as u32, image.height as u32);
-        crate::exo::evaluate_script_frame(&self.body, &context, budget, Some(size), Some(image))
+        crate::exo::evaluate_script_frame(
+            &self.body,
+            &context,
+            budget,
+            crate::exo::ScriptInput::Decoded(image),
+        )
     }
 
     /// Retry with an owned raster and preserve the actual Lua error, if any.
@@ -1931,8 +1935,7 @@ impl BakePlan {
                         &mut transform,
                         shape
                             .as_ref()
-                            .map(|s| (s.width.round() as u32, s.height.round() as u32))
-                            .unwrap_or_default(),
+                            .map(|s| (s.width.round() as u32, s.height.round() as u32)),
                         make_script,
                         &script_budget,
                     )
@@ -2796,7 +2799,7 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
-    object_size: (u32, u32),
+    mut object_size: Option<(u32, u32)>,
     make_script: impl Fn(&EvaluatedEffect) -> ScriptRenderPlan,
     budget: &crate::exo::ScriptDrawBudget,
 ) -> Option<Box<AnimationRasterPlan>> {
@@ -2823,11 +2826,12 @@ fn apply_animation_scripts(
             &script.body,
             &script.context(),
             budget,
-            Some(object_size),
-            None,
+            crate::exo::ScriptInput::Animation(object_size),
         ) {
             Ok(output) => output,
             Err(crate::exo::ScriptDrawError::NeedsPixels { .. }) => {
+                // The decoded script may replace or resize the object.
+                object_size = None;
                 scripts.push(AnimationStep {
                     script,
                     replay: false,
@@ -2838,6 +2842,7 @@ fn apply_animation_scripts(
             Err(_) => continue,
         };
         if !output.draws.is_empty() || !output.buffer_ops.is_empty() {
+            object_size = None;
             let passes = animation_draw_passes(effect.effect_index, &output);
             let replay = passes.is_some();
             if let Some(passes) = passes {
@@ -2857,6 +2862,7 @@ fn apply_animation_scripts(
         let before = effects.len();
         for call in output.effects {
             if let crate::exo::ScriptEffectCall::LayerFilter(filter) = call {
+                object_size = object_size.map(|(w, h)| filter.dimensions(w, h));
                 effects.push(animation_filter(effect_index, filter));
             }
         }

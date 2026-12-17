@@ -802,26 +802,43 @@ pub fn evaluate_script_draw(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, None, None)
+    evaluate(body, context, budget, Input::Custom)
 }
 
-/// Unlike a custom object, an animation starts with the clip's existing image.
+/// Plan an animation before the clip's image dimensions are known. A script
+/// that reads them requests the decoded object, just like a pixel read.
 pub fn evaluate_script_animation(
     body: &str,
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, Some((0, 0)), None)
+    evaluate(body, context, budget, Input::Animation(None))
+}
+
+/// Plan against the logical object size, excluding transparent raster padding.
+/// An explicit (0, 0) represents an empty object, not an unmeasured one.
+pub fn evaluate_script_animation_with_size(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+    size: (u32, u32),
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate(body, context, budget, Input::Animation(Some(size)))
+}
+
+pub(crate) enum Input {
+    Custom,
+    Animation(Option<(u32, u32)>),
+    Decoded(Arc<ScriptPixels>),
 }
 
 pub(crate) fn evaluate(
     body: &str,
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
-    layer_size: Option<(u32, u32)>,
-    image: Option<Arc<ScriptPixels>>,
+    input: Input,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    if image.as_ref().is_some_and(|p| !p.is_empty() && !p.valid())
+    if matches!(&input, Input::Decoded(p) if !p.is_empty() && !p.valid())
         || context
             .pixels
             .as_ref()
@@ -840,7 +857,7 @@ pub(crate) fn evaluate(
     let [local, root] = directories.each_ref().map(Option::as_deref);
     let search = [local, root.filter(|&root| Some(root) != local)];
 
-    let cap = if context.pixels.is_some() || image.is_some() {
+    let cap = if context.pixels.is_some() || matches!(input, Input::Decoded(_)) {
         RASTER_INSTRUCTION_BUDGET
     } else {
         DEFAULT_INSTRUCTION_BUDGET
@@ -859,15 +876,7 @@ pub(crate) fn evaluate(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(
-        &mut vm,
-        body,
-        context,
-        search,
-        budget.image_decoder,
-        layer_size,
-        image,
-    );
+    let output = run_frame(&mut vm, body, context, search, budget.image_decoder, input);
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
     if left <= 0 {
@@ -884,15 +893,14 @@ fn run_frame(
     context: &ScriptDrawContext<'_>,
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
-    layer_size: Option<(u32, u32)>,
-    image: Option<Arc<ScriptPixels>>,
+    input: Input,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     super::globals::install(vm, context.frame, context.totalframe, Default::default())
         .map_err(|error| runtime_error(vm, &error))?;
     install_module_loader(vm, search, context.module_encoding, true)
         .map_err(|error| runtime_error(vm, &error))?;
 
-    let state = build_state_table(vm, layer_size.is_some());
+    let state = build_state_table(vm, !matches!(input, Input::Custom));
     let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
     set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
     if let Some(decoder) = decoder {
@@ -914,21 +922,47 @@ fn run_frame(
         }
     }
     let obj = build_obj_table(vm, context, state);
-    // The input object exists from instruction one. Keep the retry slot free
-    // for reads after a filter, load, or buffer transfer.
-    if let Some(image) = image {
-        let data = PixelData::shared(vm, state, image);
-        let resource = pixel_resource(vm, data);
-        set_table_field(vm, state, "resource", resource).map_err(|e| runtime_error(vm, &e))?;
-    }
-    if let Some((width, height)) = layer_size {
+    set_table_field(vm, state, "obj", Value::Table(obj))
+        .map_err(|error| runtime_error(vm, &error))?;
+    let bounds = match &input {
+        Input::Custom => Some((0, 0)),
+        Input::Animation(size) => *size,
+        Input::Decoded(image) => Some((image.width as u32, image.height as u32)),
+    };
+    if let Some((width, height)) = bounds {
         set_table_field(vm, obj, "w", Value::Int(width.into()))
             .map_err(|e| runtime_error(vm, &e))?;
         set_table_field(vm, obj, "h", Value::Int(height.into()))
             .map_err(|e| runtime_error(vm, &e))?;
+    } else {
+        // Trigger only on a real Lua read, including indexed accesses from a
+        // helper module. A load or an explicit assignment supplies a raw field
+        // and bypasses __index. Host-side planning uses raw reads throughout.
+        let index = vm.native(|vm, function, arguments| {
+            if let Value::Str(key) = vm.nat_arg(function, arguments, 1)
+                && matches!(key.as_bytes(), b"w" | b"h")
+            {
+                return Err(host_error(vm, PIXEL_REQUEST_MARKER));
+            }
+            Ok(vm.nat_return(function, &[Value::Nil]))
+        });
+        let meta = vm
+            .new_table()
+            .with("__index", index)
+            .with("__metatable", false)
+            .build();
+        let globals = vm.globals();
+        let set = field(vm, globals, "setmetatable");
+        vm.call_value(set, &[Value::Table(obj), Value::Table(meta)])
+            .map_err(|e| runtime_error(vm, &e))?;
     }
-    set_table_field(vm, state, "obj", Value::Table(obj))
-        .map_err(|error| runtime_error(vm, &error))?;
+    // The input object exists from instruction one. Keep the retry slot free
+    // for reads after a filter, load, or buffer transfer.
+    if let Input::Decoded(image) = input {
+        let data = PixelData::shared(vm, state, image);
+        let resource = pixel_resource(vm, data);
+        set_table_field(vm, state, "resource", resource).map_err(|e| runtime_error(vm, &e))?;
+    }
     vm.set_global("obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
     // ExEdit registers every drawing API both on `obj` and as a bare global — lua.txt
@@ -1212,8 +1246,6 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("x", Value::Float(context.base.map_or(0.0, |b| b.x)))
         .with("y", Value::Float(context.base.map_or(0.0, |b| b.y)))
         .with("z", Value::Float(context.base.map_or(0.0, |b| b.z)))
-        .with("w", Value::Int(0))
-        .with("h", Value::Int(0))
         .with("index", Value::Int(0))
         .with("num", Value::Int(1))
         .with("layer", Value::Int(i64::from(context.layer)))
@@ -3688,14 +3720,9 @@ mod tests {
     #[test]
     fn blur_uses_tenths_of_percent_and_updates_both_script_sizes() {
         let body = "effect('模糊','范围',1500,'长宽比',-45.6,'发光强度',100); effect('Blur','fixed',true); obj.ox=obj.w; obj.oy=obj.h";
-        let output = super::evaluate(
-            body,
-            &context(),
-            &ScriptDrawBudget::default(),
-            Some((10, 15)),
-            None,
-        )
-        .unwrap();
+        let output =
+            evaluate_script_animation_with_size(body, &context(), &Default::default(), (10, 15))
+                .unwrap();
         assert_eq!((output.transform.ox, output.transform.oy), (1098.0, 2015.0));
         let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
@@ -3705,14 +3732,9 @@ mod tests {
     #[test]
     fn directional_blur_expands_both_axes_unless_fixed() {
         let body = "effect('方向模糊','范围',3,'角度',90); effect('方向ブラー','サイズ固定',1); obj.ox=obj.w; obj.oy=obj.h";
-        let output = super::evaluate(
-            body,
-            &context(),
-            &ScriptDrawBudget::default(),
-            Some((10, 15)),
-            None,
-        )
-        .unwrap();
+        let output =
+            evaluate_script_animation_with_size(body, &context(), &Default::default(), (10, 15))
+                .unwrap();
         assert_eq!((output.transform.ox, output.transform.oy), (16.0, 21.0));
         let output = evaluate(&format!("load('figure','circle',0,10); {body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
@@ -3785,6 +3807,40 @@ mod tests {
         evaluate("load('figure','square',0,2); effect('Mirror','boundary',-4); assert(obj.w==0 and obj.h==0 and obj.cy==0)").unwrap();
         evaluate("load('figure','square',0,2000); effect('Mirror','boundary',2000); assert(obj.h==8192 and obj.cy==-2096)").unwrap();
         evaluate("load('figure','square',0,2500); effect('Mirror','boundary',-2000); assert(obj.h==5000 and obj.cy==0)").unwrap();
+    }
+
+    #[test]
+    fn only_reads_of_unknown_animation_bounds_request_the_decoded_object() {
+        let ctx = context();
+        let plan = |body| evaluate_script_animation(body, &ctx, &Default::default());
+        let diagonal =
+            "effect('斜向裁剪','角度',math.deg(math.atan(obj.h/obj.w)),'宽',0,'中心X',0,'中心Y',0)";
+        for body in [
+            diagonal,
+            "local k='w'; obj.ox=obj[k]",
+            "effect('Blur','size',2); obj.oy=obj.h",
+        ] {
+            assert!(
+                matches!(
+                    plan(body),
+                    Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+                ),
+                "{body}"
+            );
+        }
+        plan("assert(obj.missing==nil); if false then obj.ox=obj.w end; effect('Blur','size',2)")
+            .unwrap();
+        plan(
+            "obj.w=5; assert(obj.w==5); load('figure','square',0,2); assert(obj.w==4 and obj.h==4)",
+        )
+        .unwrap();
+        evaluate("assert(obj.w==0 and obj.h==0)").unwrap();
+        let known =
+            evaluate_script_animation_with_size(diagonal, &ctx, &Default::default(), (8, 6))
+                .unwrap();
+        assert!(
+            matches!(known.effects.as_slice(), [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {angle,..})] if (*angle - 36.8699).abs()<0.0001)
+        );
     }
 
     #[test]

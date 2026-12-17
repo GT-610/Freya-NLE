@@ -1227,6 +1227,25 @@ mod tests {
     }
 
     #[test]
+    fn animation_bounds_follow_the_previous_script_even_without_pixel_reads() {
+        let scene = animation_scene(&[
+            "effect('Resize','X',50)",
+            "obj.ox=obj.w; obj.oy=obj.h; effect('斜向裁剪','角度',math.deg(math.atan(obj.h/obj.w)))",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.y), (14.0, 6.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (4, 6));
+        for (i, p) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(p[3] != 0, (2 * (i % 4) + 1) * 6 > (2 * (i / 4) + 1) * 4);
+        }
+    }
+
+    #[test]
     fn animation_resize_and_crop_change_the_object_before_implicit_drawing() {
         let scene = animation_scene(&[
             "effect('裁剪遮罩','左',2,'下',2); assert(obj.w==6 and obj.h==4); effect('尺寸调整','X',50,'无插补',1)",
@@ -1404,6 +1423,24 @@ mod tests {
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
             let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            let diagonal = std::path::Path::new(&root).join("script/[Aodaruma]/对角线裁剪.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(diagonal).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let clipped = render(
+                solid,
+                &format!(
+                    "obj.track0=0; obj.track1=0; obj.track2=0; obj.track3=0; local twoang,reva=0,0;\n{}",
+                    script.entries[0].source(&source).unwrap()
+                ),
+            );
+            let red = |x: usize, y: usize| clipped[(y * 32 + x) * 4];
+            assert_eq!(
+                [red(19, 12), red(12, 19), red(12, 12 + 1), red(19, 19 - 1)],
+                [255, 4, 4, 255]
+            );
             let edges = std::path::Path::new(&root).join("script/[ティム]/提取彩色边缘.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(edges).unwrap(),

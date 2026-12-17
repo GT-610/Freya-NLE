@@ -331,7 +331,16 @@ fn uf_easing_exponential_uses_the_package_module_formula() {
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
 fn custom_object_scripts_evaluate_with_neutral_parameters() {
-    use freya_nle_core::exo::{ScriptDrawError, evaluate_script_draw};
+    // Retain the original empty-object baseline and separately exercise loops
+    // and geometry that only run with a non-empty animation source.
+    probe_script_entries((0, 0));
+    probe_script_entries((320, 180));
+}
+
+fn probe_script_entries(size: (u32, u32)) {
+    use freya_nle_core::exo::{
+        ScriptDrawError, evaluate_script_animation_with_size, evaluate_script_draw,
+    };
     let root =
         std::env::var("AVIUTL_SAMPLES").expect("set AVIUTL_SAMPLES to the AviUtl package root");
     let root = Path::new(&root);
@@ -442,18 +451,20 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 animation_entries += 1;
             }
             let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
-            let evaluate = if is_animation {
-                freya_nle_core::exo::evaluate_script_animation
-            } else {
-                evaluate_script_draw
+            let evaluate = |context: &freya_nle_core::exo::ScriptDrawContext<'_>| {
+                if is_animation {
+                    evaluate_script_animation_with_size(body, context, &budget, size)
+                } else {
+                    evaluate_script_draw(body, context, &budget)
+                }
             };
-            let result = evaluate(body, &context, &budget);
+            let result = evaluate(&context);
             if reference_cn && context.script_name == "随机字组" {
                 use freya_nle_core::exo::ScriptResource;
                 // The preset re-seeds for every character, then skips i draws.
                 for (frame, expected) in [(0, "MhDOSN"), (3, "dKqeYS"), (0, "MhDOSN")] {
                     context.frame = frame;
-                    let output = evaluate(body, &context, &budget).unwrap();
+                    let output = evaluate(&context).unwrap();
                     let Some(ScriptResource::Text { text, .. }) = &output.draws[0].resource else {
                         panic!("expected shuffled text at frame {frame}");
                     };
@@ -469,7 +480,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                     Err(err) => err.to_string().replace(['\n', '\r', '\t'], " "),
                 };
                 eprintln!(
-                    "entry\t{}\t{}\t{status}",
+                    "entry\t{}\t{}\t{status}\t{size:?}",
                     path.strip_prefix(root).unwrap_or(&path).display(),
                     context.script_name
                 );
@@ -482,13 +493,10 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                         // The directional preset samples another frame ahead
                         // for its angle, including beyond the current segment.
                         context.frame = 17;
-                        let later = evaluate(body, &context, &budget).unwrap();
+                        let later = evaluate(&context).unwrap();
                         assert_eq!(later.draws.len(), 3);
                         assert_ne!(output.draws[0].transform.ox, later.draws[0].transform.ox);
-                        assert_eq!(
-                            later.draws,
-                            evaluate(body, &context, &budget).unwrap().draws
-                        );
+                        assert_eq!(later.draws, evaluate(&context).unwrap().draws);
                         expected_paths.retain(|name| *name != context.script_name);
                     }
                     if !output.draws.is_empty() {
@@ -507,7 +515,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                     for frame in [0, 15, 29] {
                         if frame != 0 {
                             context.frame = frame;
-                            output = match evaluate(body, &context, &budget) {
+                            output = match evaluate(&context) {
                                 Ok(sample) => sample,
                                 Err(ScriptDrawError::Budget) => {
                                     budget_errors += 1;
@@ -558,7 +566,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     }
     let unsupported_count = unsupported.values().sum::<usize>();
     eprintln!(
-        "entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
+        "object {size:?}, entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
          (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}, filtered animations: {filtered_animations}), \
          runtime errors: {runtime_errors}, budget errors: {budget_errors}, pixel requests: {needs_pixels}, \
          invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
@@ -590,12 +598,20 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
+        // At 320x180 three pixel loops start reading, sphere fragments hit
+        // the draw cap and the diagonal cut gains a valid angle. Two formerly
+        // draw-free presets also emit draws, rather than skipping their loops.
+        let (completed, draw_free, filtered) = match size {
+            (0, 0) => (480, 243, 39),
+            (320, 180) => (477, 241, 40),
+            _ => unreachable!(),
+        };
         assert!(
-            evaluated >= 480
-                && animation_draw_free >= 243
+            evaluated >= completed
+                && animation_draw_free >= draw_free
                 && animation_mutations >= 48
-                && filtered_animations >= 39,
-            "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
+                && filtered_animations >= filtered,
+            "CN corpus regression at {size:?}: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }
 }
