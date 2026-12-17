@@ -3178,6 +3178,29 @@ mod tests {
     }
 
     #[test]
+    fn global_bit_operations_use_signed_words_and_mask_shift_counts() {
+        let output = evaluate(
+            r#"
+            assert(AND(0x1234,0xf00)==0x200 and XOR(-1,0xff)==-256)
+            assert(OR(SHIFT(AND(0x1234,255),8),SHIFT(0x1234,-8))==0x3412)
+            assert(SHIFT(-3,-1)==-2 and SHIFT(1,31)==-2147483648)
+            assert(SHIFT(1,33)==2 and SHIFT(-17,-34)==-5)
+            assert(SHIFT(1,-2147483648)==1 and SHIFT('4',-1.5)==1)
+            assert(OR(1,2,4)==3 and AND(0xffffffff,255)==0)
+            assert(select('#',debug_print('test'))==0 and not print)
+        "#,
+        )
+        .unwrap();
+        assert!(output.draws.is_empty());
+        for body in ["OR(1)", "AND(true,1)", "SHIFT(1,'x')", "XOR({},1)"] {
+            assert!(
+                matches!(evaluate(body), Err(ScriptDrawError::Runtime(_))),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
     fn color_globals_convert_packed_channels_and_follow_host_time() {
         evaluate(
             r#"

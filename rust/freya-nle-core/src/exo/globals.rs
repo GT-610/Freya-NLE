@@ -10,7 +10,15 @@ pub(super) fn install(vm: &mut Vm, frame: i32, duration: i32) -> Result<(), LuaE
         let helper = vm.native_with(callback, Box::new(clock));
         vm.set_global(name, helper)?;
     }
-    Ok(())
+    for name in ["OR", "AND", "XOR", "SHIFT"] {
+        let op = Value::Str(vm.intern_str(name));
+        let helper = vm.native_with(bitwise, Box::new([op]));
+        vm.set_global(name, helper)?;
+    }
+    // ExEdit forwards this to OutputDebugString, not the rendered text or
+    // stdout. There is no attached debugger in the render sandbox.
+    let debug_print = vm.native(|_, _, _| Ok(0));
+    vm.set_global("debug_print", debug_print)
 }
 
 /// The bundled Lua 5.1 `luaL_checkinteger` uses a signed 32-bit x87 FISTP,
@@ -37,6 +45,25 @@ fn integer(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Result<i32
             i32::MIN
         },
     )
+}
+
+fn bitwise(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let a = integer(vm, function, arguments, 0)?;
+    let b = integer(vm, function, arguments, 1)?;
+    let Value::Str(op) = vm.nat_upval(function, 0) else {
+        unreachable!("bitwise helper name")
+    };
+    // x86 SAR sign-extends, and both shifts use only the low five bits
+    // of the magnitude, including for a shift of i32::MIN.
+    let result = match op.as_bytes() {
+        b"OR" => a | b,
+        b"AND" => a & b,
+        b"XOR" => a ^ b,
+        b"SHIFT" if b < 0 => a.wrapping_shr(b.unsigned_abs()),
+        b"SHIFT" => a.wrapping_shl(b as u32),
+        _ => unreachable!("registered bitwise helper"),
+    };
+    Ok(vm.nat_return(function, &[Value::Int(result.into())]))
 }
 
 fn color<const HSV: bool>(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
