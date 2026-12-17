@@ -2486,6 +2486,11 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ));
         }
     }
+    if matches!(filter, ScriptFilter::QuarterTurns(0)) {
+        // A complete turn does not swap buffers or invalidate a live pixel view.
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
     let Value::Table(current) = field(vm, state, "resource") else {
         if !matches!(field(vm, state, "animation"), Value::Bool(true)) {
             return Err(unsupported(vm));
@@ -2494,7 +2499,10 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         // the decoded object even when Lua never explicitly reads a pixel.
         if matches!(
             filter,
-            ScriptFilter::Clip { .. } | ScriptFilter::Resize { .. } | ScriptFilter::Expand { .. }
+            ScriptFilter::Clip { .. }
+                | ScriptFilter::Resize { .. }
+                | ScriptFilter::Expand { .. }
+                | ScriptFilter::QuarterTurns(_)
         ) {
             return Err(host_error(vm, PIXEL_REQUEST_MARKER));
         }

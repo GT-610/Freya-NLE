@@ -3055,7 +3055,10 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("blur".into(), Value::from(blur)),
             ]),
         ),
-        ScriptFilter::Clip { .. } | ScriptFilter::Resize { .. } | ScriptFilter::Expand { .. } => {
+        ScriptFilter::Clip { .. }
+        | ScriptFilter::Resize { .. }
+        | ScriptFilter::Expand { .. }
+        | ScriptFilter::QuarterTurns(_) => {
             unreachable!("image geometry filters run on the decoded object")
         }
     };

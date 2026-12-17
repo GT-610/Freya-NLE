@@ -1065,6 +1065,37 @@ mod tests {
     }
 
     #[test]
+    fn animation_quarter_turns_update_dimensions_and_keep_the_pivot() {
+        for (turns, x, y, w, h) in [
+            (-4, 1, 2, 8, 6),
+            (-3, 3, 1, 6, 8),
+            (-2, 6, 3, 8, 6),
+            (-1, 2, 6, 6, 8),
+            (0, 1, 2, 8, 6),
+            (1, 3, 1, 6, 8),
+            (2, 6, 3, 8, 6),
+            (3, 2, 6, 6, 8),
+            (4, 1, 2, 8, 6),
+        ] {
+            let scene = animation_scene(&[
+                "putpixel(1,2,0x00ff00,1)",
+                &format!(
+                    "obj.cx=1.5; obj.cy=-2; effect('ローテーション','90度回転',{turns}); assert(obj.w=={w} and obj.h=={h} and obj.cx==1.5 and obj.cy==-2); assert(getpixel({x},{y})==0x00ff00)"
+                ),
+            ]);
+            let mut errors = Vec::new();
+            let layer = decode_animation(scene, &mut errors);
+            assert!(errors.is_empty(), "turns={turns}: {errors:?}");
+            let DecodedContent::Frame(frame) = layer.content else {
+                unreachable!()
+            };
+            assert_eq!((frame.width, frame.height), (w, h));
+            let i = ((y * w + x) * 4) as usize;
+            assert_eq!(&frame.rgba[i..i + 4], &[0, 255, 0, 255]);
+        }
+    }
+
+    #[test]
     fn animation_resize_and_crop_change_the_object_before_implicit_drawing() {
         let scene = animation_scene(&[
             "effect('裁剪遮罩','左',2,'下',2); assert(obj.w==6 and obj.h==4); effect('尺寸调整','X',50,'无插补',1)",
@@ -1273,6 +1304,22 @@ mod tests {
             let channel = |x: usize, y: usize| blocks[((8 + y) * 32 + 8 + x) * 4];
             assert_eq!(channel(0, 0), channel(7, 7));
             assert!(channel(7, 7) > channel(8, 7));
+            // The vertical mode rotates the object, samples it in strips on a
+            // wider tempbuffer and rotates it back. The left strip moves down.
+            let raster = std::path::Path::new(&root).join("script/[ティム]/块光栅.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(raster).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=8; obj.track1=2; obj.track2=32; obj.track3=0; obj.check0=true;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            let shifted = render("putpixel(2,5,0xff0000,1)", &body);
+            let red = |y: usize| shifted[((8 + y) * 32 + 10) * 4];
+            assert_eq!(red(7), 255);
+            assert!(red(5) < 100);
             for name in [
                 "MBL flare风",
                 "MBL flare风 ver2",

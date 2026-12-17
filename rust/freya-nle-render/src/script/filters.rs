@@ -31,7 +31,8 @@ pub(super) fn apply(
         ScriptFilter::Blur { .. } => {
             bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
         }
-        ScriptFilter::Clip { .. }
+        ScriptFilter::QuarterTurns(1 | 3)
+        | ScriptFilter::Clip { .. }
         | ScriptFilter::Expand { .. }
         | ScriptFilter::DirectionalBlur { .. }
         | ScriptFilter::RgbSplit(_) => bytes,
@@ -44,6 +45,31 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::QuarterTurns(turns @ (1 | 3)) => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            let src = image.data().as_chunks::<4>().0;
+            // Each output row is a source column. Read from the bottom for
+            // clockwise turns, and from the right for counterclockwise turns.
+            let (w, h) = (w as usize, h as usize);
+            for (y, row) in dest
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_exact_mut(w)
+                .enumerate()
+            {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    *pixel = if turns == 1 {
+                        src[(w - 1 - x) * h + y]
+                    } else {
+                        src[x * h + (h - 1 - y)]
+                    };
+                }
+            }
+            image = dest;
+        }
+        ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
+        ScriptFilter::QuarterTurns(_) => (),
         ScriptFilter::Resize { nearest, .. } => {
             let (sw, sh) = (image.width(), image.height());
             if nearest {
@@ -560,6 +586,31 @@ fn blur(image: &mut Pixmap, radii: [u32; 2], fixed: bool, glow: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarter_turns_permute_whole_pixels_and_only_allocate_for_swapped_axes() {
+        let mut image = Pixmap::new(3, 2).unwrap();
+        let pixels = [0, 1, 2, 3, 4, 5].map(|v| [v, 2 * v, 3 * v, 40 * v]);
+        image.data_mut().copy_from_slice(pixels.as_flattened());
+        for (turns, order, size, live) in [
+            (1, [3, 0, 4, 1, 5, 2], (2, 3), 48),
+            (2, [5, 4, 3, 2, 1, 0], (3, 2), 24),
+            (3, [2, 5, 1, 4, 0, 3], (2, 3), 48),
+        ] {
+            let filter = ScriptFilter::QuarterTurns(turns);
+            let mut work = 24;
+            assert!(matches!(
+                apply(image.clone(), filter, live - 1, &mut work),
+                Err(ScriptRasterError::BufferBudget)
+            ));
+            let result = apply(image.clone(), filter, live, &mut work)
+                .unwrap()
+                .unwrap();
+            assert_eq!(work, 0);
+            assert_eq!((result.width(), result.height()), size);
+            assert_eq!(result.data(), order.map(|i| pixels[i]).as_flattened());
+        }
+    }
 
     #[test]
     fn expansion_preserves_corners_alpha_and_buffer_limits() {

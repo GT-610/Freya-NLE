@@ -29,6 +29,15 @@ const RGB_SPLIT: FilterMapping = FilterMapping {
     flags: &[],
 };
 
+const ROTATION: FilterMapping = FilterMapping {
+    effect_id: "aviutl_rotation",
+    aliases: &["直角旋转", "ローテーション", "Rotation"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[],
+};
+
 const EXPAND: FilterMapping = FilterMapping {
     effect_id: "aviutl_expand",
     aliases: &["区域扩展", "領域拡張", "Area expansion"],
@@ -51,7 +60,7 @@ const RESIZE: FilterMapping = FilterMapping {
 };
 
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND]
+    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION]
         .into_iter()
         .find(|mapping| mapping.aliases.contains(&name))
         .or_else(|| filter_mapping(name))
@@ -146,6 +155,8 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    /// Clockwise quarter turns, normalized to 0..=3.
+    QuarterTurns(u8),
     Expand {
         left: u32,
         top: u32,
@@ -210,6 +221,7 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_expand" => Self::Expand {
                 left: 0,
                 top: 0,
@@ -313,6 +325,9 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
+                *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
+            }
             (Self::Expand { left, .. }, "左" | "left") => *left = (value as u32).min(4000),
             (Self::Expand { top, .. }, "上" | "top") => *top = (value as u32).min(4000),
             (Self::Expand { right, .. }, "右" | "right") => *right = (value as u32).min(4000),
@@ -454,6 +469,7 @@ impl ScriptFilter {
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::QuarterTurns(1 | 3) => (height, width),
             Self::Expand {
                 left,
                 top,
