@@ -134,18 +134,24 @@ fn stamp_draw(
         // A plain rectangle supplies one constant colour across the entire
         // face. Fill it once, without an artificial diagonal or an intermediate
         // texture whose antialiased border would stretch across the polygon.
-        if let Some(ScriptResource::Figure {
-            name,
-            color,
-            size,
-            line: 0.0,
-            round: false,
-            aspect,
-            ..
-        }) = &draw.resource
-            && figure_kind(name) == Some(FigureKind::Rectangle)
-            && *size > 0.0
-            && aspect.abs() < 1.0
+        let solid = match &draw.resource {
+            Some(ScriptResource::Background { color, line: 0, .. }) => Some(*color),
+            Some(ScriptResource::Figure {
+                name,
+                color,
+                size,
+                line: 0.0,
+                round: false,
+                aspect,
+            }) if figure_kind(name) == Some(FigureKind::Rectangle)
+                && *size > 0.0
+                && aspect.abs() < 1.0 =>
+            {
+                Some(color.unwrap_or(0xffffff))
+            }
+            _ => None,
+        };
+        if let Some(color) = solid
             && quad.uv.is_none()
         {
             if !convex(&points) {
@@ -157,7 +163,7 @@ fn stamp_draw(
                 blend_mode: blend_mode(draw.blend),
                 ..Paint::default()
             };
-            paint.set_color(figure_color(*color, draw.transform.alpha as f32));
+            paint.set_color(figure_color(Some(color), draw.transform.alpha as f32));
             return stamp(bounds, &|canvas, center| {
                 canvas.fill_path(
                     &path,
@@ -202,6 +208,24 @@ fn stamp_draw(
         })
     };
     match &draw.resource {
+        Some(ScriptResource::Background {
+            width,
+            height,
+            color,
+            line,
+        }) if draw.quad.is_none() => {
+            let bounds = background_bounds(*width, *height)?;
+            let mut paint = Paint {
+                anti_alias: true,
+                blend_mode: blend_mode(draw.blend),
+                ..Paint::default()
+            };
+            paint.set_color(figure_color(Some(*color), draw.transform.alpha as f32));
+            stamp(bounds, &|canvas, center| {
+                paint_background(canvas, bounds, *line, &paint, draw_transform(draw, center));
+                Ok(())
+            })?;
+        }
         Some(ScriptResource::Figure { size, line, .. }) if draw.quad.is_none() => {
             let r = (size.max(0.0) + line.max(0.0) * 0.5) as f32;
             if let Some(bounds) = Rect::from_ltrb(-r, -r, r, r) {
@@ -366,6 +390,25 @@ fn resource_pixmap(
     available: usize,
 ) -> Result<Option<Pixmap>, ScriptRasterError> {
     match resource {
+        ScriptResource::Background {
+            width,
+            height,
+            color,
+            line,
+        } => {
+            let bounds = background_bounds(*width, *height)?;
+            let mut map = new_buffer(*width, *height, available)?;
+            let mut paint = Paint::default();
+            paint.set_color(figure_color(Some(*color), 1.0));
+            paint_background(
+                &mut map,
+                bounds,
+                *line,
+                &paint,
+                Transform::from_translate(-bounds.left(), -bounds.top()),
+            );
+            Ok(Some(map))
+        }
         ScriptResource::Pixels(image) if image.is_empty() => Ok(None),
         ScriptResource::Pixels(image) => {
             if image.rgba.len() > available {
@@ -679,6 +722,45 @@ fn blend_mode(blend: ScriptBlend) -> BlendMode {
     }
 }
 
+fn background_bounds(width: u32, height: u32) -> Result<Rect, ScriptRasterError> {
+    if width.max(height) as f32 > MAX_RASTER_DIMENSION {
+        return Err(ScriptRasterError::InvalidDimensions);
+    }
+    let (w, h) = (width as f32, height as f32);
+    Rect::from_xywh(-w / 2.0, -h / 2.0, w, h).ok_or(ScriptRasterError::InvalidDimensions)
+}
+
+fn paint_background(
+    canvas: &mut Pixmap,
+    bounds: Rect,
+    line: u32,
+    paint: &Paint,
+    transform: Transform,
+) {
+    let d = line as f32;
+    if line > 0
+        && let Some(inner) = Rect::from_ltrb(
+            bounds.left() + d,
+            bounds.top() + d,
+            bounds.right() - d,
+            bounds.bottom() - d,
+        )
+    {
+        let mut path = PathBuilder::new();
+        path.push_rect(bounds);
+        path.push_rect(inner);
+        canvas.fill_path(
+            &path.finish().expect("two rectangles"),
+            paint,
+            FillRule::EvenOdd,
+            transform,
+            None,
+        );
+    } else {
+        canvas.fill_rect(bounds, paint, transform, None);
+    }
+}
+
 /// Built-in figure names as scripts write them: stock Japanese, the Chinese pack, and
 /// the plain Latin spellings some tools emit. The kinds and side counts mirror the
 /// object-file import's `FIGURE_TYPES` table.
@@ -691,7 +773,7 @@ enum FigureKind {
 
 fn figure_kind(name: &str) -> Option<FigureKind> {
     match name {
-        "背景" | "背景图" | "矩形" | "四角形" | "四边形" | "square" | "rectangle" => {
+        "矩形" | "四角形" | "四边形" | "square" | "rectangle" => {
             Some(FigureKind::Rectangle)
         }
         "円" | "圆" | "圆形" | "circle" => Some(FigureKind::Polygon(CIRCLE_SIDES)),
@@ -1326,6 +1408,74 @@ mod tests {
             camera: None,
             pixels: None,
         }
+    }
+
+    #[test]
+    fn background_uses_scene_bounds_for_draws_reads_and_copies() {
+        let text = text_rasterizer();
+        for (name, suffix) in [
+            ("纯色", "draw()"),
+            ("背景", "copybuffer('tmp','obj'); load('tmp'); draw()"),
+            ("background", "assert(getpixel(10,6)==0x369abc); draw()"),
+            ("背景图", "effect('反转','上下翻转',true); draw()"),
+        ] {
+            let mut plan = script_plan(&format!(
+                "obj.screen_w=1; obj.screen_h=2; load('figure','{name}',0x369abc,4); \
+                 local w,h=getpixel(); assert(w==11 and h==7 and obj.w==11 and obj.h==7); {suffix}"
+            ));
+            plan.screen = (11, 7);
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            let frame = rasterize_script_object(&output, (15, 11), &text, 0.0).unwrap();
+            for y in 0..11 {
+                for x in 0..15 {
+                    let inside = (2..13).contains(&x) && (2..9).contains(&y);
+                    assert_eq!(
+                        pixel(&frame, x, y),
+                        if inside { [54, 154, 188, 255] } else { [0; 4] },
+                        "{name} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_uses_default_white_on_a_larger_target_and_solid_quads() {
+        let text = text_rasterizer();
+        let plan = script_plan(
+            r#"
+            setoption('dst','tmp',20,20); load('figure','纯色'); draw()
+            setoption('dst','frm'); load('tmp'); draw()
+            load('figure','背景',0xff0000); drawpoly(-4,-4,0, 4,-4,0, 2,4,0, -2,4,0)
+        "#,
+        );
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (20, 20), &text, 0.0).unwrap();
+        assert_eq!(pixel(&frame, 1, 10), [0; 4]);
+        assert_eq!(pixel(&frame, 2, 10), [255; 4]);
+        assert_eq!(pixel(&frame, 10, 10), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn background_inset_uses_nominal_size_but_does_not_erase_the_destination() {
+        let text = text_rasterizer();
+        let plan = script_plan(
+            r#"
+            assert(not load('figure','纯色',0,0) and obj.w==0 and obj.h==0)
+            load('figure','纯色',0x123456,4,2); draw()
+            load('figure','背景',0xff0000,5,2)
+            assert(getpixel(1,2)==0xff0000); local _,a=getpixel(2,2); assert(a==0); draw()
+        "#,
+        );
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let frame = rasterize_script_object(&output, (16, 16), &text, 0.0).unwrap();
+        assert_eq!(pixel(&frame, 14, 2), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 13, 2), [18, 52, 86, 255]);
+        let resource = output.draws[0].resource.as_ref().unwrap();
+        assert!(matches!(
+            resource_pixmap(resource, &text, 0.0, &ScriptFont::default(), 1023),
+            Err(ScriptRasterError::BufferBudget)
+        ));
     }
 
     #[test]

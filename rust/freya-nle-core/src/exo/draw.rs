@@ -602,6 +602,14 @@ impl Default for ScriptFont {
 /// A resource loaded by `obj.load` and drawn by `obj.draw`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptResource {
+    /// Figure type zero takes the scene dimensions even when the destination
+    /// is a smaller temporary buffer. A nonzero line leaves a transparent inset.
+    Background {
+        width: u32,
+        height: u32,
+        color: i64,
+        line: u32,
+    },
     /// `obj.load("figure", name, color, size, line, round, aspect)`.
     Figure {
         /// Localized built-in figure name as written by the script.
@@ -1058,7 +1066,14 @@ const STUBS: [&str; 7] = [
 /// API functions. Writable fields start at ExEdit's documented defaults.
 fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table>) -> Gc<Table> {
     let state_arg = Value::Table(state);
-    let load = vm.native_with(load, Box::new([state_arg]));
+    let load = vm.native_with(
+        load,
+        Box::new([
+            state_arg,
+            Value::Int(context.screen.0.into()),
+            Value::Int(context.screen.1.into()),
+        ]),
+    );
     let draw = vm.native_with(draw, Box::new([state_arg]));
     let effect = vm.native_with(
         effect,
@@ -1442,6 +1457,39 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             let name = string_arg(vm, function, arguments, 1)
                 .ok_or_else(|| host_error(vm, "obj.load expects a figure name"))?;
             let color = number_arg(vm, function, arguments, 2).map(|value| value as i64);
+            if matches!(name.as_str(), "纯色" | "背景" | "背景图" | "background") {
+                let obj = obj_table(vm, state)?;
+                let size = number_arg(vm, function, arguments, 3)
+                    .unwrap_or(100.0)
+                    .round_ties_even()
+                    .min(16384.0);
+                let line = number_arg(vm, function, arguments, 4)
+                    .unwrap_or(4000.0)
+                    .round_ties_even();
+                if size <= 0.0 || line <= 0.0 {
+                    set_table_field(vm, state, "resource", Value::Nil)?;
+                    set_table_field(vm, obj, "w", Value::Int(0))?;
+                    set_table_field(vm, obj, "h", Value::Int(0))?;
+                    return Ok(vm.nat_return(function, &[Value::Bool(false)]));
+                }
+                // Classic checks line against the nominal size, then replaces
+                // the rectangle dimensions with the actual screen bounds.
+                let line = if 2.0 * line < size { line as i64 } else { 0 };
+                let (w, h) = (vm.nat_upval(function, 1), vm.nat_upval(function, 2));
+                let kind = Value::Str(vm.intern_str("background"));
+                let resource = vm
+                    .new_table()
+                    .with("kind", kind)
+                    .with("color", Value::Int(color.unwrap_or(0xffffff) & 0xffffff))
+                    .with("width", w)
+                    .with("height", h)
+                    .with("line", Value::Int(line))
+                    .build();
+                set_table_field(vm, state, "resource", Value::Table(resource))?;
+                set_table_field(vm, obj, "w", w)?;
+                set_table_field(vm, obj, "h", h)?;
+                return Ok(vm.nat_return(function, &[Value::Bool(true)]));
+            }
             // The figure dialog's default size, and the unit the object-file import
             // already uses: the value is the drawn half-extent.
             let size = number_arg(vm, function, arguments, 3)
@@ -3071,6 +3119,12 @@ fn read_resource(
         return Ok(None);
     };
     Ok(match kind.as_bytes() {
+        b"background" => Some(ScriptResource::Background {
+            width: read_number(vm, resource, "width").unwrap_or_default() as u32,
+            height: read_number(vm, resource, "height").unwrap_or_default() as u32,
+            color: read_number(vm, resource, "color").unwrap_or_default() as i64,
+            line: read_number(vm, resource, "line").unwrap_or_default() as u32,
+        }),
         b"figure" => Some(ScriptResource::Figure {
             name: pool.string(field(vm, resource, "name"))?,
             color: match field(vm, resource, "color") {
