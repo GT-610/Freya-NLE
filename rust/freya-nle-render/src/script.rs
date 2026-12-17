@@ -74,9 +74,7 @@ impl Display for ScriptRasterError {
             Self::UnsupportedFigure(name) => {
                 return write!(formatter, "unsupported script figure: {name}");
             }
-            Self::UnsupportedQuad => {
-                "obj.drawpoly requires zero depth and an affine texture mapping"
-            }
+            Self::UnsupportedQuad => "obj.drawpoly requires a flat convex solid or an affine texture mapping at zero depth",
             Self::UnsupportedText => "a script drew vertical text, which is not rasterized",
             Self::ImageDecode(path) => {
                 return write!(formatter, "could not decode script image: {path}");
@@ -106,27 +104,6 @@ fn stamp_draw(
     buffers: &ScriptBuffers,
     budget: &mut BufferBudget,
 ) -> Result<(), ScriptRasterError> {
-    if let Some(quad) = draw.quad {
-        if quad.points.iter().any(|point| point[2] != 0.0) {
-            return Err(ScriptRasterError::UnsupportedQuad);
-        }
-        // A single affine pattern must agree at all four corners. Reject a
-        // distorted destination or UV rectangle instead of ignoring corner 2.
-        let parallelogram = |a: f64, b: f64, c: f64, d: f64| {
-            let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(1.0);
-            (a + c - b - d).abs() <= scale * 1e-9
-        };
-        for axis in 0..2 {
-            let [a, b, c, d] = quad.points.map(|point| point[axis]);
-            if !parallelogram(a, b, c, d)
-                || quad.uv.is_some_and(|uv| {
-                    !parallelogram(uv[axis], uv[2 + axis], uv[4 + axis], uv[6 + axis])
-                })
-            {
-                return Err(ScriptRasterError::UnsupportedQuad);
-            }
-        }
-    }
     let mut stamp =
         |bounds: Rect, paint: &dyn Fn(&mut Pixmap, Point) -> Result<(), ScriptRasterError>| {
             if composite::needs_scratch(draw.blend) {
@@ -146,18 +123,80 @@ fn stamp_draw(
                 paint(canvas, center)
             }
         };
+    let quad_bounds = if let Some(quad) = draw.quad {
+        if quad.points.iter().any(|point| point[2] != 0.0) {
+            return Err(ScriptRasterError::UnsupportedQuad);
+        }
+        let points = quad
+            .points
+            .map(|p| Point::from_xy(p[0] as f32, p[1] as f32));
+        let bounds = Rect::from_points(&points).ok_or(ScriptRasterError::InvalidDimensions)?;
+        // A plain rectangle supplies one constant colour across the entire
+        // face. Fill it once, without an artificial diagonal or an intermediate
+        // texture whose antialiased border would stretch across the polygon.
+        if let Some(ScriptResource::Figure {
+            name,
+            color,
+            size,
+            line: 0.0,
+            round: false,
+            aspect,
+            ..
+        }) = &draw.resource
+            && figure_kind(name) == Some(FigureKind::Rectangle)
+            && *size > 0.0
+            && aspect.abs() < 1.0
+            && quad.uv.is_none()
+        {
+            if !convex(&points) {
+                return Err(ScriptRasterError::UnsupportedQuad);
+            }
+            let path = quad_path(&points)?;
+            let mut paint = Paint {
+                anti_alias: true,
+                blend_mode: blend_mode(draw.blend),
+                ..Paint::default()
+            };
+            paint.set_color(figure_color(*color, draw.transform.alpha as f32));
+            return stamp(bounds, &|canvas, center| {
+                canvas.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    draw_transform(draw, center),
+                    None,
+                );
+                Ok(())
+            });
+        }
+        // A single affine pattern must agree at all four corners. Reject a
+        // distorted destination or UV rectangle instead of ignoring corner 2.
+        let parallelogram = |a: f64, b: f64, c: f64, d: f64| {
+            let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs()).max(1.0);
+            (a + c - b - d).abs() <= scale * 1e-9
+        };
+        for axis in 0..2 {
+            let [a, b, c, d] = quad.points.map(|point| point[axis]);
+            if !parallelogram(a, b, c, d)
+                || quad.uv.is_some_and(|uv| {
+                    !parallelogram(uv[axis], uv[2 + axis], uv[4 + axis], uv[6 + axis])
+                })
+            {
+                return Err(ScriptRasterError::UnsupportedQuad);
+            }
+        }
+        Some(bounds)
+    } else {
+        None
+    };
     let mut texture = |source: &Pixmap| {
-        let bounds = if let Some(quad) = draw.quad {
-            let points = quad
-                .points
-                .map(|p| Point::from_xy(p[0] as f32, p[1] as f32));
-            Rect::from_points(&points)
+        let bounds = if let Some(bounds) = quad_bounds {
+            bounds
         } else {
             let (w, h) = (source.width() as f32, source.height() as f32);
             let (x, y) = texture_origin(draw, w, h);
-            Rect::from_xywh(x, y, w, h)
-        }
-        .ok_or(ScriptRasterError::InvalidDimensions)?;
+            Rect::from_xywh(x, y, w, h).ok_or(ScriptRasterError::InvalidDimensions)?
+        };
         stamp(bounds, &|canvas, center| {
             stamp_pixmap(canvas, draw, center, source, draw.quad)
         })
@@ -918,6 +957,25 @@ fn texture_origin(draw: &ScriptDraw, source_width: f32, source_height: f32) -> (
     }
 }
 
+fn convex(points: &[Point; 4]) -> bool {
+    let cross = [0, 1, 2, 3].map(|i| {
+        let a = points[(i + 1) % 4] - points[i];
+        let b = points[(i + 2) % 4] - points[(i + 1) % 4];
+        a.x * b.y - a.y * b.x
+    });
+    cross.iter().all(|&c| c > 0.0) || cross.iter().all(|&c| c < 0.0)
+}
+
+fn quad_path(points: &[Point; 4]) -> Result<tiny_skia::Path, ScriptRasterError> {
+    let mut builder = PathBuilder::new();
+    builder.move_to(points[0].x, points[0].y);
+    for point in &points[1..] {
+        builder.line_to(point.x, point.y);
+    }
+    builder.close();
+    builder.finish().ok_or(ScriptRasterError::UnsupportedQuad)
+}
+
 /// Places a source pixmap either whole under the draw transform (no quad) or mapped
 /// onto the quad through the affine its corners define.
 fn stamp_pixmap(
@@ -965,13 +1023,10 @@ fn stamp_pixmap(
             let d = (b3.y * du.x - b1.y * dv.x) / determinant;
             let e = points[0].x - a * s0.x - c * s0.y;
             let f = points[0].y - b * s0.x - d * s0.y;
-            let mut builder = PathBuilder::new();
-            builder.move_to(points[0].x, points[0].y);
-            for point in &points[1..] {
-                builder.line_to(point.x, point.y);
-            }
-            builder.close();
-            (Transform::from_row(a, b, c, d, e, f), builder.finish())
+            (
+                Transform::from_row(a, b, c, d, e, f),
+                Some(quad_path(&points)?),
+            )
         }
     };
     let pattern = Pattern::new(
@@ -2060,6 +2115,52 @@ mod tests {
             pixel(&frame, 100, 100 + 30)[3] > 0,
             "inside the squeezed square"
         );
+    }
+
+    #[test]
+    fn drawpoly_fills_a_flat_solid_trapezoid_once_in_either_winding() {
+        let mut item = draw(
+            Some(figure("四边形", 1.0, Some(0x00ff00))),
+            ScriptTransform {
+                ox: 2.0,
+                alpha: 0.5,
+                ..Default::default()
+            },
+        );
+        let mut face = ScriptQuad {
+            points: [
+                [-8.0, -6.0, 0.0],
+                [8.0, -6.0, 0.0],
+                [3.0, 6.0, 0.0],
+                [-3.0, 6.0, 0.0],
+            ],
+            uv: None,
+        };
+        let text = text_rasterizer();
+        for blend in [ScriptBlend::Normal, ScriptBlend::AlphaAdd] {
+            item.blend = blend;
+            item.quad = Some(face);
+            let frame =
+                rasterize_script_object(&output(vec![item.clone()]), (24, 20), &text, 0.0).unwrap();
+            for y in 4..16 {
+                assert_eq!(pixel(&frame, 14, y), [0, 255, 0, 128]);
+            }
+            assert_eq!(pixel(&frame, 20, 5), [0, 255, 0, 128]);
+            assert_eq!(pixel(&frame, 20, 14)[3], 0);
+            face.points.reverse();
+        }
+        item.resource = Some(figure("circle", 1.0, None));
+        assert!(matches!(
+            rasterize_script_object(&output(vec![item.clone()]), (24, 20), &text, 0.0),
+            Err(ScriptRasterError::UnsupportedQuad)
+        ));
+        item.resource = Some(figure("rectangle", 1.0, None));
+        face.points.swap(0, 1);
+        item.quad = Some(face);
+        assert!(matches!(
+            rasterize_script_object(&output(vec![item]), (24, 20), &text, 0.0),
+            Err(ScriptRasterError::UnsupportedQuad)
+        ));
     }
 
     #[test]
