@@ -17,6 +17,12 @@ pub(super) fn apply(
     if w.max(h) > MAX_RASTER_DIMENSION as u32 {
         return Err(ScriptRasterError::InvalidDimensions);
     }
+    if let ScriptFilter::ImageLoop { count, .. } = filter {
+        let [nx, ny] = count.map(|n| n.clamp(1, 400));
+        // If the grid would overflow, resample just one tile before copying.
+        // Its float workspace is released before we allocate the grid.
+        image = resize_smooth(image, w / nx, h / ny, available, work)?;
+    }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
         ScriptFilter::Mirror { direction, .. }
@@ -28,9 +34,8 @@ pub(super) fn apply(
             return Ok(Some(image));
         }
         ScriptFilter::Resize { nearest: true, .. } => bytes,
-        // Triangle resampling uses a vertical float pass before the horizontal one.
         ScriptFilter::Resize { .. } => {
-            bytes + image.width() as usize * h as usize * size_of::<[f32; 4]>()
+            return resize_smooth(image, w, h, available, work).map(Some);
         }
         ScriptFilter::Blur { radius: 0, .. } => 0,
         // Output pixmap, one float pixel per destination and a reusable scanline.
@@ -38,6 +43,7 @@ pub(super) fn apply(
             bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
         }
         ScriptFilter::QuarterTurns(1 | 3)
+        | ScriptFilter::ImageLoop { .. }
         | ScriptFilter::Mirror { .. }
         | ScriptFilter::Clip { .. }
         | ScriptFilter::Expand { .. }
@@ -77,6 +83,25 @@ pub(super) fn apply(
         }
         ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
         ScriptFilter::QuarterTurns(_) => (),
+        ScriptFilter::ImageLoop { offset: [x, y], .. } => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            let (tw, th) = (image.width() as usize, image.height() as usize);
+            let dx = x.rem_euclid(tw as i32) as usize * 4;
+            let dy = y.rem_euclid(th as i32) as usize;
+            // Split only the first tile of each row at the wrap point. All
+            // other tiles are byte-identical, including their coverage.
+            for (i, row) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                let start = (i + dy) % th * tw * 4;
+                let (left, right) = image.data()[start..start + tw * 4].split_at(dx);
+                let (first, rest) = row.split_at_mut(tw * 4);
+                first[..right.len()].copy_from_slice(right);
+                first[right.len()..].copy_from_slice(left);
+                for tile in rest.chunks_exact_mut(tw * 4) {
+                    tile.copy_from_slice(first);
+                }
+            }
+            image = dest;
+        }
         ScriptFilter::Mirror {
             direction,
             transparency,
@@ -87,30 +112,19 @@ pub(super) fn apply(
             mirror(&image, &mut dest, direction, transparency, fade, screen);
             image = dest;
         }
-        ScriptFilter::Resize { nearest, .. } => {
+        ScriptFilter::Resize { .. } => {
             let (sw, sh) = (image.width(), image.height());
-            if nearest {
-                let mut dest = new_buffer(w, h, bytes)?;
-                let src = image.data().as_chunks::<4>().0;
-                // Classic's no-interpolation path samples from the upper left,
-                // not the centre of the destination pixel.
-                for (y, row) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
-                    let offset = (y as u32 * sh / h) * sw;
-                    for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        *pixel = src[(offset + x as u32 * sw / w) as usize];
-                    }
+            let mut dest = new_buffer(w, h, bytes)?;
+            let src = image.data().as_chunks::<4>().0;
+            // Classic's no-interpolation path samples from the upper left,
+            // not the centre of the destination pixel.
+            for (y, row) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                let offset = (y as u32 * sh / h) * sw;
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *pixel = src[(offset + x as u32 * sw / w) as usize];
                 }
-                image = dest;
-            } else {
-                let src = image::RgbaImage::from_raw(sw, sh, image.take())
-                    .ok_or(ScriptRasterError::InvalidDimensions)?;
-                let dest =
-                    image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
-                let size = tiny_skia::IntSize::from_wh(w, h)
-                    .ok_or(ScriptRasterError::InvalidDimensions)?;
-                image = Pixmap::from_vec(dest.into_raw(), size)
-                    .ok_or(ScriptRasterError::AllocationFailed)?;
             }
+            image = dest;
         }
         ScriptFilter::RgbSplit(split) => {
             let displacement = split.displacement();
@@ -413,6 +427,32 @@ pub(super) fn apply(
     Ok(Some(image))
 }
 
+fn resize_smooth(
+    image: Pixmap,
+    w: u32,
+    h: u32,
+    available: usize,
+    work: &mut usize,
+) -> Result<Pixmap, ScriptRasterError> {
+    let (sw, sh) = (image.width(), image.height());
+    if (w, h) == (sw, sh) {
+        return Ok(image);
+    }
+    // Triangle resampling uses a vertical float pass before the horizontal one.
+    let extra = w as usize * h as usize * 4 + sw as usize * h as usize * size_of::<[f32; 4]>();
+    if image.data().len() + extra > available {
+        return Err(ScriptRasterError::BufferBudget);
+    }
+    *work = work
+        .checked_sub(extra)
+        .ok_or(ScriptRasterError::BufferBudget)?;
+    let src = image::RgbaImage::from_raw(sw, sh, image.take())
+        .ok_or(ScriptRasterError::InvalidDimensions)?;
+    let dest = image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
+    let size = tiny_skia::IntSize::from_wh(w, h).ok_or(ScriptRasterError::InvalidDimensions)?;
+    Pixmap::from_vec(dest.into_raw(), size).ok_or(ScriptRasterError::AllocationFailed)
+}
+
 fn mirror(
     source: &Pixmap,
     dest: &mut Pixmap,
@@ -649,6 +689,61 @@ fn blur(image: &mut Pixmap, radii: [u32; 2], fixed: bool, glow: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_loop_wraps_signed_offsets_and_preserves_premultiplied_pixels() {
+        let mut image = Pixmap::new(3, 2).unwrap();
+        let pixels = [0, 1, 2, 3, 4, 5].map(|v| [v, 2 * v, 3 * v, 40 * v]);
+        image.data_mut().copy_from_slice(pixels.as_flattened());
+        for (offset, order) in [
+            ([0, 0], [0, 1, 2, 3, 4, 5]),
+            ([4, -3], [4, 5, 3, 1, 2, 0]),
+            ([-4, 2], [2, 0, 1, 5, 3, 4]),
+        ] {
+            let filter = ScriptFilter::ImageLoop {
+                count: [2, 3],
+                offset,
+            };
+            let mut work = 144;
+            assert!(matches!(
+                apply(image.clone(), filter, (1, 1), 167, &mut work),
+                Err(ScriptRasterError::BufferBudget)
+            ));
+            let dest = apply(image.clone(), filter, (1, 1), 168, &mut work)
+                .unwrap()
+                .unwrap();
+            assert_eq!((dest.width(), dest.height(), work), (6, 6, 0));
+            for (i, p) in dest.data().as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(*p, pixels[order[(i / 6 % 2) * 3 + i % 3]]);
+            }
+        }
+    }
+
+    #[test]
+    fn image_loop_shrinks_one_tile_before_allocating_the_grid() {
+        let mut image = Pixmap::new(64, 4).unwrap();
+        image.data_mut().as_chunks_mut::<4>().0[..128].fill([60, 90, 120, 150]);
+        let filter = ScriptFilter::ImageLoop {
+            count: [256, 1],
+            offset: [0, 0],
+        };
+        let grid = 8192 * 2 * 4;
+        let tile = 32 * 2 * 4;
+        let mut work = grid + tile + 64 * 2 * 16;
+        assert!(matches!(
+            apply(image.clone(), filter, (1, 1), grid + tile, &mut (work - 1)),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        let dest = apply(image, filter, (1, 1), grid + tile, &mut work)
+            .unwrap()
+            .unwrap();
+        assert_eq!((dest.width(), dest.height(), work), (8192, 2, 0));
+        let a = dest.pixel(0, 0).unwrap();
+        let b = dest.pixel(0, 1).unwrap();
+        assert!(a.alpha() < 150 && a.alpha() > b.alpha() && b.alpha() > 0);
+        assert!(dest.pixels()[..8192].iter().all(|p| *p == a));
+        assert!(dest.pixels()[8192..].iter().all(|p| *p == b));
+    }
 
     #[test]
     fn mirror_crops_or_separates_the_halves_and_fades_only_the_reflection() {

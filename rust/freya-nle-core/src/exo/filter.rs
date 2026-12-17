@@ -157,6 +157,11 @@ impl ScriptColorCorrection {
 pub enum ScriptFilter {
     /// Clockwise quarter turns, normalized to 0..=3.
     QuarterTurns(u8),
+    ImageLoop {
+        count: [u32; 2],
+        /// Source origin at the current frame, in whole pixels before wrapping.
+        offset: [i32; 2],
+    },
     Mirror {
         /// Reflection above, below, left or right, in that order.
         direction: u8,
@@ -231,6 +236,10 @@ impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
+            "image_loop" => Self::ImageLoop {
+                count: [1, 1],
+                offset: [0, 0],
+            },
             "mirror" => Self::Mirror {
                 direction: 1,
                 boundary: 0,
@@ -319,7 +328,13 @@ impl ScriptFilter {
         })
     }
 
-    pub(super) fn set(&mut self, mapping: &FilterMapping, key: &str, value: f64) -> bool {
+    pub(super) fn set(
+        &mut self,
+        mapping: &FilterMapping,
+        key: &str,
+        value: f64,
+        frame: i32,
+    ) -> bool {
         let param = mapping
             .tracks
             .iter()
@@ -343,6 +358,21 @@ impl ScriptFilter {
         match (self, param) {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
+            }
+            (Self::ImageLoop { count, .. }, "countX" | "countY") => {
+                count[usize::from(param == "countY")] = value.clamp(1.0, 400.0) as u32;
+            }
+            (Self::ImageLoop { offset, .. }, "intervalX" | "intervalY" | "speedX" | "speedY") => {
+                // Classic accumulates tenths over frames before truncating, even
+                // for negative speeds. The 32-bit multiply wraps on long clips.
+                let speed = (value.clamp(-1000.0, 1000.0) * 10.0) as i32;
+                offset[usize::from(param.ends_with('Y'))] = speed.wrapping_mul(frame) / 10;
+            }
+            // Independent copies run the downstream stack once per tile, not
+            // once on the combined texture. Do not approximate that as a loop.
+            (Self::ImageLoop { .. }, "物件独立" | "個別オブジェクト" | "independent") =>
+            {
+                return value == 0.0;
             }
             (Self::Mirror { direction, .. }, "type")
                 if value.fract() == 0.0 && (0.0..=3.0).contains(&value) =>
@@ -553,6 +583,25 @@ impl ScriptFilter {
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::ImageLoop { count, .. } => {
+                if width == 0 || height == 0 {
+                    return (0, 0);
+                }
+                // Fit a whole number of copies. The limiting axis determines
+                // the size of one tile; round the other down, never to zero.
+                let [nx, ny] = count.map(|n| n.clamp(1, 400));
+                let max = super::MAX_SCRIPT_DIMENSION as u32;
+                let mut w = width.min(max / nx);
+                let mut h = height.min(max / ny);
+                let by_width = u64::from(w) * u64::from(height);
+                let by_height = u64::from(h) * u64::from(width);
+                if by_width > by_height {
+                    w = (by_height / u64::from(height)).max(1) as u32;
+                } else {
+                    h = (by_width / u64::from(width)).max(1) as u32;
+                }
+                (w * nx, h * ny)
+            }
             Self::Mirror {
                 direction,
                 boundary,

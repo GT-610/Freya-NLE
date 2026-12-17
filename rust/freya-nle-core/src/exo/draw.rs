@@ -1024,7 +1024,10 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let state_arg = Value::Table(state);
     let load = vm.native_with(load, Box::new([state_arg]));
     let draw = vm.native_with(draw, Box::new([state_arg]));
-    let effect = vm.native_with(effect, Box::new([state_arg]));
+    let effect = vm.native_with(
+        effect,
+        Box::new([state_arg, Value::Int(context.frame.into())]),
+    );
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
@@ -2477,6 +2480,9 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
     let mut filter = ScriptFilter::new(mapping.effect_id).ok_or_else(|| unsupported(vm))?;
+    let Value::Int(frame) = vm.nat_upval(function, 1) else {
+        return Err(host_error(vm, "script frame lost"));
+    };
     if arguments.is_multiple_of(2) || arguments > 65 {
         return Err(host_error(
             vm,
@@ -2496,7 +2502,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             },
             value => number_of(value).ok_or_else(|| unsupported(vm))?,
         };
-        if !(value as f32).is_finite() || !filter.set(mapping, &key, value) {
+        if !(value as f32).is_finite() || !filter.set(mapping, &key, value, frame as i32) {
             return Err(unsupported_error(
                 vm,
                 &format!("obj.effect({name:?}, {key:?})"),
@@ -2519,6 +2525,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ScriptFilter::Clip { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
+                | ScriptFilter::ImageLoop { .. }
                 | ScriptFilter::QuarterTurns(_)
                 | ScriptFilter::Mirror { .. }
         ) {
@@ -2575,6 +2582,15 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             set_table_field(vm, obj, "w", Value::Int(0))?;
             set_table_field(vm, obj, "h", Value::Int(0))?;
             return Ok(vm.nat_return(function, &[]));
+        }
+        if let ScriptFilter::ImageLoop { count, .. } = filter {
+            let tile_width = width / count[0];
+            if tile_width != w {
+                // Classic compensates a reduced tile with its 16.16 zoom.
+                let zoom = read_number(vm, obj, "zoom").unwrap_or(1.0);
+                let fixed = (zoom * 65536.0).trunc() * f64::from(w) / f64::from(tile_width);
+                set_table_field(vm, obj, "zoom", Value::Float(fixed.trunc() / 65536.0))?;
+            }
         }
         // Keep the original pixels anchored. Lua can explicitly cancel the
         // half-pixel shift by editing obj.cx/cy after the operation.
@@ -3451,6 +3467,47 @@ mod tests {
         let t = &output.draws[0].transform;
         // Figure size is a radius; the loaded sprite is 20 by 20.
         assert_eq!((t.ox, t.oy), (26.0, 26.0));
+    }
+
+    #[test]
+    fn image_loop_uses_host_frames_and_fits_whole_tiles_with_zoom_compensation() {
+        let output = evaluate_script_draw(
+            "load('figure','square',0,4); obj.frame=900; effect('Image loop'); \
+             assert(obj.w==8 and obj.h==8); \
+             effect('图像拼贴','横向数',2.9,'纵向数',0,'速度X',1.5,'速度Y',-0.5,'物件独立',0); \
+             assert(obj.w==16 and obj.h==8 and obj.zoom==1); \
+             effect('画像ループ','横回数',4,'縦回数',5,'speedX',-1001); \
+             assert(obj.w==64 and obj.h==40 and obj.cx==0 and obj.cy==0)",
+            &ScriptDrawContext {
+                frame: 3,
+                ..context()
+            },
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (count, offset)) in output.buffer_ops[1..].iter().zip([
+            ([1, 1], [0, 0]),
+            ([2, 1], [4, -1]),
+            ([4, 5], [-3000, 0]),
+        ]) {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::ImageLoop { count, offset })
+            );
+        }
+        evaluate("load('figure','circle',0,32); obj.zoom=0.5; effect('图像拼贴','横向数',401); assert(obj.w==8000 and obj.h==20 and obj.zoom==104857/65536)").unwrap();
+        let filter = ScriptFilter::ImageLoop {
+            count: [2, 400],
+            offset: [0, 0],
+        };
+        assert_eq!(filter.dimensions(150, 100), (60, 8000));
+        assert_eq!(filter.dimensions(1, 300), (2, 8000));
+        assert_eq!(filter.dimensions(0, 100), (0, 0));
+        assert!(matches!(
+            evaluate("load('figure','circle'); effect('图像拼贴','物件独立',1)"),
+            Err(ScriptDrawError::Unsupported(_))
+        ));
     }
 
     #[test]

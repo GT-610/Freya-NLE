@@ -1112,6 +1112,33 @@ mod tests {
     }
 
     #[test]
+    fn animation_image_loop_repeats_the_scrolling_object_not_the_scene() {
+        let scene = animation_scene(&[
+            "putpixel(1,1,0x00ff00,1); effect('图像拼贴','横向数',2,'纵向数',3,'速度X',1.5,'速度Y',-0.5); \
+             assert(obj.w==16 and obj.h==18 and getpixel(13,14)==0x00ff00)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.y), (10.0, 0.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (16, 18));
+        for (i, pixel) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let green = i % 8 == 5 && i / 16 % 6 == 2;
+            assert_eq!(
+                *pixel,
+                if green {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+        }
+    }
+
+    #[test]
     fn animation_mirror_anchors_the_original_and_exposes_the_faded_copy() {
         let scene = animation_scene(&[
             "putpixel(1,4,0x00ff00,1); effect('镜像','界限调整',-1,'透明度',50,'淡化',300); assert(obj.h==10 and obj.cy==-2); local r,g,b,a=getpixel(1,5,'rgb'); assert(g==255 and a==128)",
@@ -1291,6 +1318,14 @@ mod tests {
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&painted[center..center + 4], &[255, 0, 0, 255]);
         assert_eq!(render("", ""), original);
+        let tiled = render(
+            "putpixel(3,4,0xff0000,1)",
+            "effect('Image loop','countX',2,'countY',2)",
+        );
+        for (x, y) in [(3, 4), (19, 4), (3, 20), (19, 20)] {
+            let i = (y * 32 + x) * 4;
+            assert_eq!(&tiled[i..i + 4], &[255, 0, 0, 255]);
+        }
         let mirrored = render("putpixel(3,4,0xff0000,1)", "effect('镜像','界限调整',-8)");
         for y in [12, 19] {
             let i = (y * 32 + 11) * 4;
@@ -1325,6 +1360,30 @@ mod tests {
         // high enough threshold to leave the synthetic circle visible.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let plaid = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(plaid).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let entry = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "格子花呢")
+                .unwrap();
+            let body = format!(
+                "obj.track0=2; obj.track1=2; local col0,col1=0x8080ff,0xffffff;\n{}\nassert(obj.w==208 and obj.h==208); obj.zoom=1/13",
+                entry.source(&source).unwrap()
+            );
+            let plaid = render(&body, "");
+            let pixel = |x: usize, y: usize| plaid.as_chunks::<4>().0[(y + 8) * 32 + x + 8];
+            for y in 0..8 {
+                for x in 0..8 {
+                    assert_eq!(pixel(x, y), pixel(x + 8, y));
+                    assert_eq!(pixel(x, y), pixel(x, y + 8));
+                }
+            }
+            assert!(pixel(2, 5)[0] > pixel(6, 1)[0]);
             let tiles = std::path::Path::new(&root).join("script/[Auls]/@Auls动画效果.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(tiles).unwrap(),
