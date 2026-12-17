@@ -3,6 +3,7 @@
 use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
 use freya_nle_core::exo::ScriptFilter;
 
+mod mask;
 mod polar;
 mod raster;
 
@@ -28,6 +29,10 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
+        ScriptFilter::Mask(m) => {
+            mask::apply(&mut image, m, screen, available, work)?;
+            return Ok(Some(image));
+        }
         ScriptFilter::Mirror { direction, .. }
             if !ScriptFilter::mirror_fits(direction, image.width(), image.height()) =>
         {
@@ -103,6 +108,7 @@ pub(super) fn apply(
         }
         ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
         ScriptFilter::QuarterTurns(_) => (),
+        ScriptFilter::Mask(_) => unreachable!("mask owns its variable-size workspace"),
         ScriptFilter::Border { blur, color, .. } => {
             let mut dest = new_buffer(w, h, bytes)?;
             border(&image, &mut dest, blur, color);

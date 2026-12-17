@@ -38,6 +38,18 @@ const ROTATION: FilterMapping = FilterMapping {
     flags: &[],
 };
 
+const MASK: FilterMapping = FilterMapping {
+    effect_id: "aviutl_mask",
+    aliases: &["遮罩", "マスク", "Mask"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[
+        (&["遮罩反转", "マスクの反転"], "invert"),
+        (&["匹配源图像尺寸", "元のサイズに合わせる"], "fit"),
+    ],
+};
+
 const EXPAND: FilterMapping = FilterMapping {
     effect_id: "aviutl_expand",
     aliases: &["区域扩展", "領域拡張", "Area expansion"],
@@ -60,10 +72,48 @@ const RESIZE: FilterMapping = FilterMapping {
 };
 
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION]
+    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION, &MASK]
         .into_iter()
         .find(|mapping| mapping.aliases.contains(&name))
         .or_else(|| filter_mapping(name))
+}
+
+/// An unnamed, built-in figure mask. Unlike a loaded figure, `size` here
+/// specifies the full diameter. Angles are hundredths of a degree, offsets
+/// tenths of a pixel and aspect tenths of a percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptMask {
+    pub kind: u8,
+    pub center: [i32; 2],
+    pub angle: i32,
+    pub size: u32,
+    pub aspect: i32,
+    pub blur: u32,
+    pub invert: bool,
+    pub fit: bool,
+}
+
+impl Default for ScriptMask {
+    fn default() -> Self {
+        Self {
+            kind: 2,
+            center: [0; 2],
+            angle: 0,
+            size: 100,
+            aspect: 0,
+            blur: 0,
+            invert: false,
+            fit: false,
+        }
+    }
+}
+
+impl ScriptMask {
+    /// Classic rejects a collapsed axis before choosing the figure type.
+    pub fn figure_size(self) -> [u32; 2] {
+        let (h, w) = ScriptFilter::aspect_radii(self.size.min(4000), self.aspect);
+        [w, h]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -214,6 +264,7 @@ pub enum ScriptFilter {
     },
     ColorCorrection(ScriptColorCorrection),
     Gradient(ScriptGradient),
+    Mask(ScriptMask),
     Blur {
         radius: u32,
         aspect: i32,
@@ -264,6 +315,7 @@ impl ScriptFilter {
     pub(super) fn new(id: &str, time: f64) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
+            "aviutl_mask" => Self::Mask(ScriptMask::default()),
             "raster" => Self::Raster {
                 width: 100,
                 height: 100,
@@ -411,6 +463,32 @@ impl ScriptFilter {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
+            (Self::Mask(m), name) => match name {
+                "type" if value.fract() == 0.0 && (0.0..=7.0).contains(&value) => {
+                    m.kind = value as u8
+                }
+                "X" | "Y" => {
+                    m.center[usize::from(name == "Y")] =
+                        (value.clamp(-4000.0, 4000.0) * 10.0) as i32
+                }
+                "旋转" | "回転" | "rotation" => {
+                    m.angle = (value.clamp(-3600.0, 3600.0) * 100.0) as i32
+                }
+                "大小" | "サイズ" | "size" => {
+                    m.size = value.round_ties_even().clamp(0.0, 4000.0) as u32
+                }
+                "长宽比" | "横纵比" | "縦横比" | "aspect" => {
+                    m.aspect = (value.clamp(-100.0, 100.0) * 10.0) as i32
+                }
+                "模糊" | "ぼかし" | "blur" => {
+                    m.blur = value.round_ties_even().clamp(0.0, 1000.0) as u32
+                }
+                "invert" => m.invert = value.round_ties_even() != 0.0,
+                "fit" => m.fit = value.round_ties_even() != 0.0,
+                // Playback mode affects only named scene masks, not built-ins.
+                "mode" if (0.0..=3.0).contains(&value) => (),
+                _ => return false,
+            },
             (Self::Raster { width: size, .. }, "width")
             | (Self::Raster { height: size, .. }, "height") => {
                 *size = value.round_ties_even().clamp(0.0, 2000.0) as u32;
@@ -694,6 +772,7 @@ impl ScriptFilter {
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::Mask(m) if !m.invert && m.figure_size().contains(&0) => (0, 0),
             Self::Border { radius, .. } => {
                 if width == 0 || height == 0 {
                     return (width, height);

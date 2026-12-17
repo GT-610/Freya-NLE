@@ -30,7 +30,7 @@ pub use draw::{
 };
 pub(crate) use draw::{ScriptStack, evaluate as evaluate_script_frame};
 pub use encoding::TextEncoding;
-pub use filter::{ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptRgbSplit};
+pub use filter::{ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptMask, ScriptRgbSplit};
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,

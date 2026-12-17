@@ -2550,7 +2550,8 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
-    ) {
+    ) || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
+    {
         // A no-op does not swap buffers or invalidate a live pixel view.
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
         return Ok(vm.nat_return(function, &[]));
@@ -2564,6 +2565,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         if matches!(
             filter,
             ScriptFilter::Clip { .. }
+                | ScriptFilter::Mask(_)
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
@@ -3821,6 +3823,45 @@ mod tests {
                     spiral: 0
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn masks_quantize_tracks_and_only_drop_the_object_for_empty_positive_masks() {
+        use crate::exo::ScriptMask;
+        let output = evaluate(
+            "load('figure','square',0,5); obj.cx=2; effect('Mask'); \
+             effect('遮罩','type',1,'横纵比',-50.09,'大小',8.5,'X',3.19,'Y',-5.99,'旋转',-45.129, '模糊',5.5,'遮罩反转',true); \
+             effect('マスク','サイズ',0,'マスクの反転',1); assert(obj.w==10 and obj.h==10 and obj.cx==2); \
+             effect('マスク','縦横比',100); assert(obj.w==0 and obj.h==0)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        let mask = ScriptMask {
+            kind: 1,
+            center: [31, -59],
+            angle: -4512,
+            size: 8,
+            aspect: -500,
+            blur: 6,
+            invert: true,
+            fit: false,
+        };
+        assert_eq!(mask.figure_size(), [8, 4]);
+        for (op, expected) in output.buffer_ops[1..]
+            .iter()
+            .zip([ScriptMask::default(), mask])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Mask(expected))
+            );
+        }
+        assert!(matches!(
+            evaluate_script_animation("effect('遮罩')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
+        assert!(
+            evaluate("load('figure','square',0,5); effect('遮罩','name','*tempbuffer')").is_err()
         );
     }
 

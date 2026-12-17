@@ -1385,6 +1385,49 @@ mod tests {
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
             let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            for (name, kind) in [("MaskingSlider", 1), ("遮罩滑动-beta", 2)] {
+                let path =
+                    std::path::Path::new(&root).join(format!("script/[Aodaruma]/{name}.anm"));
+                let (script, source) = ScriptFile::parse_with_classic_encoding(
+                    &std::fs::read(path).unwrap(),
+                    ScriptFormat::Classic,
+                    Some(TextEncoding::Gbk),
+                );
+                let body = format!(
+                    "obj.track0=2; obj.track1=6; obj.track2={kind};\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                let frame = render(solid, &body);
+                let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
+                // A zero-size inverted mask preserves the centre. The outer
+                // band restores the cached image, not the previous selection.
+                assert!(red(16, 16) > 150, "{name}");
+                assert!(red(19, 16) > 150, "{name}");
+                assert_eq!(red(10, 10), if kind == 1 { 4 } else { 255 });
+                assert_eq!(red(9, 16), 4);
+            }
+            let objects = std::path::Path::new(&root).join("script/[白水]/@白水物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(objects).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let button = script.entries.iter().find(|e| e.name == "按钮").unwrap();
+            let mut render_button = |light_y| {
+                let body = format!(
+                    "obj.track0=14; obj.track1=75; obj.track2={light_y}; local color,figure,light_b,edge_s,edge_b=0x00aeef,'圆',1,1,10;\n{}",
+                    button.source(&source).unwrap()
+                );
+                render(&body, "")
+            };
+            // Only the upper highlight moves with the squeezed circular mask.
+            let lit = render_button(0);
+            let dim = render_button(65);
+            let top = (12 * 32 + 16) * 4;
+            let bottom = (20 * 32 + 16) * 4;
+            assert!(lit[top] > dim[top]);
+            assert_eq!(lit[bottom..bottom + 4], dim[bottom..bottom + 4]);
+            assert_ne!(lit[bottom..bottom + 4], lit[..4]);
             for name in ["平滑描边", "滑边", "光彩", "内描边"] {
                 let folder = if name == "内描边" {
                     "杂项"
