@@ -2518,14 +2518,16 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     for index in (1..arguments).step_by(2) {
         let key = string_arg(vm, function, arguments, index)
             .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
+        // Generic effect controllers pass an empty name for unused slots.
+        // Classic skips those pairs without even reading their values.
+        if key.is_empty() {
+            continue;
+        }
         let value = match vm.nat_arg(function, arguments, index + 1) {
             Value::Bool(b) => f64::from(b),
-            // Some classic scripts quote checkbox values, including flip flags.
-            Value::Str(s) if matches!(filter, ScriptFilter::Invert { .. }) => match s.as_bytes() {
-                b"0" => 0.0,
-                b"1" => 1.0,
-                _ => return Err(unsupported(vm)),
-            },
+            // Lua's numeric conversions also accept quoted track values,
+            // checkbox flags and packed colours such as "0xffffff".
+            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
             value => number_of(value).ok_or_else(|| unsupported(vm))?,
         };
         if !(value as f32).is_finite() || !filter.set(mapping, &key, value, frame as i32) {
@@ -3712,6 +3714,29 @@ mod tests {
     }
 
     #[test]
+    fn quoted_effect_values_and_blank_slots_match_numeric_calls() {
+        let quoted = "effect('单色化','强度','37.5','保持亮度','0','color','0xff8021'); \
+                      effect('RGB分离','偏移度','3','',nil,'角度','90','',0)";
+        let numeric = "effect('单色化','强度',37.5,'保持亮度',0,'color',0xff8021); \
+                       effect('RGB分离','偏移度',3,'角度',90)";
+        let animation = |body| {
+            evaluate_script_animation(body, &context(), &ScriptDrawBudget::default()).unwrap()
+        };
+        let output = animation(quoted);
+        assert_eq!(output, animation(numeric));
+        assert_eq!(
+            output.effects[0],
+            ScriptEffectCall::LayerFilter(ScriptFilter::Monochrome {
+                strength: 0.375,
+                preserve_luma: false,
+                color: 0xff8021,
+            })
+        );
+        let image = |body| evaluate(&format!("load('figure','circle',0,8); {body}")).unwrap();
+        assert_eq!(image(quoted), image(numeric));
+    }
+
+    #[test]
     fn named_filters_need_a_resource_and_valid_parameters() {
         let output = evaluate("obj.effect()").unwrap();
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
@@ -3722,6 +3747,9 @@ mod tests {
             "effect('Blur','unknown',1)",
             "effect('Blur','size')",
             "effect('Blur','size',0/0)",
+            "effect('Blur','size','1e500')",
+            "effect('单色化','color','0xff0000junk')",
+            "effect('RGB分离','',0,'unknown','3')",
             "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
             "effect('镜像','type',4)",

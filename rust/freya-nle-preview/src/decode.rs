@@ -1359,6 +1359,26 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let colors = std::path::Path::new(&root).join("script/文字效果/@TA交替运动.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(colors).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let entry = script
+                .entries
+                .iter()
+                .find(|e| e.name == "TA交替颜色")
+                .unwrap();
+            for (reverse, rgb) in [(false, [255, 128, 33, 255]), (true, [0, 255, 0, 255])] {
+                let body = format!(
+                    "obj.track0=1; obj.check0={reverse}; local col1,col2='0xff8021','0x00ff00';\n{}",
+                    entry.source(&source).unwrap()
+                );
+                for frame in [render("", &body), render(&body, "")] {
+                    assert_eq!(&frame[center..center + 4], &rgb);
+                }
+            }
             let wheel = std::path::Path::new(&root).join("script/[ティム]/色轮.obj");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(wheel).unwrap(),
@@ -1518,6 +1538,13 @@ mod tests {
         let fixed = render("", "effect('方向模糊','范围',3,'角度',90,'固定大小',1)");
         assert_eq!(fixed[outside], original[outside]);
         let split = render("", "effect('RGB分离','偏移度',3,'角度',90,'type',1)");
+        assert_eq!(
+            render(
+                "",
+                "effect('RGB分离','偏移度','3','角度','90','type',1,'',0)"
+            ),
+            split
+        );
         assert!(split[outside + 2] > original[outside + 2]);
         let above = (7 * 32 + 16) * 4;
         assert_eq!(split[above + 2], original[above + 2]);
@@ -1529,6 +1556,9 @@ mod tests {
             original
         );
         for body in [
+            "effect('单色化','color',0x806040)",
+            "effect('単色化','色',0xff8021,'強さ',37.5)",
+            "effect('Monochrome','color',0x00ff00,'preserveLuma',false)",
             "effect('模糊','范围',4,'长宽比',100)",
             "effect('ぼかし','範囲',5,'縦横比',-100,'サイズ固定',1,'発光強度',60)",
             "effect('模糊','范围',5,'长宽比',23.4);effect('方向模糊','范围',2,'角度',0)",
