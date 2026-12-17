@@ -5,6 +5,7 @@
 //! fabricated values: an unsupported call lets the importer fall back instead.
 
 use super::encoding::TextEncoding;
+use super::globals::RandomStream;
 use luna_core::runtime::Value;
 use luna_core::version::LuaVersion;
 use luna_core::vm::{LuaError, Vm};
@@ -121,6 +122,7 @@ pub fn evaluate_motion(
     let count = context.duration.min(MAX_SAMPLES);
     let last_frame = i64::from(context.duration - 1);
     let intervals = i64::from((count - 1).max(1));
+    let random = RandomStream::default();
     (0..count)
         .map(|index| {
             let frame = ((i64::from(index) * last_frame + intervals / 2) / intervals) as i32;
@@ -135,7 +137,7 @@ pub fn evaluate_motion(
                 .build();
             vm.set_jit_enabled(false);
             vm.set_loader_input_budget(MAX_LUA_BYTES);
-            let result = evaluate_frame(&mut vm, body, context, search, frame);
+            let result = evaluate_frame(&mut vm, body, context, search, frame, random.clone());
             let left = vm.instr_budget_remaining().unwrap_or(0);
             budget.finish_sample(allowance - left.max(0));
             if left <= 0 {
@@ -154,7 +156,8 @@ const MODULE_LOADER: &str = r#"
     _read_motion_module, load, loadstring, print, collectgarbage = nil, nil, nil, nil, nil
     -- The VM disarms its instruction budget when exhausted. Never catch errors.
     pcall, xpcall, newproxy, getfenv, setfenv = nil, nil, nil, nil, nil
-    math.random, math.randomseed = nil, nil
+    math.random, math.randomseed = _exedit_random, _exedit_randomseed
+    _exedit_random, _exedit_randomseed = nil, nil
     local loaded = { _G = _G, math = math, string = string, table = table }
     local preload, loading, requests = {}, {}, 0
     package = { loaded = loaded, preload = preload, path = '', cpath = '' }
@@ -235,10 +238,11 @@ fn evaluate_frame(
     context: &MotionContext<'_>,
     search: [Option<&Path>; 2],
     frame: i32,
+    random: RandomStream,
 ) -> Result<f64, MotionError> {
-    install_module_loader(vm, search, context.module_encoding, false)
+    super::globals::install(vm, frame, context.duration, random)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
-    super::globals::install(vm, frame, context.duration)
+    install_module_loader(vm, search, context.module_encoding, false)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
 
     let getpoint = vm.native_with(
@@ -550,6 +554,24 @@ mod tests {
         assert_eq!(samples[0].value, 0.0);
         assert_eq!(samples[5].value, 255.0);
         assert_eq!(samples[9].value, 102.0);
+    }
+
+    #[test]
+    fn motion_random_stream_advances_across_samples_but_not_imports() {
+        let sample = || {
+            evaluate_motion(
+                "return math.random(0,32766)",
+                &context(),
+                &MotionBudget::default(),
+            )
+            .unwrap()
+        };
+        let values = sample();
+        assert_eq!(values, sample());
+        assert_eq!(
+            values.iter().take(4).map(|s| s.value).collect::<Vec<_>>(),
+            [41.0, 18467.0, 6334.0, 26500.0]
+        );
     }
 
     #[test]

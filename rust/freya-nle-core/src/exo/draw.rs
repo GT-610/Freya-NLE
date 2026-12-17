@@ -834,9 +834,9 @@ fn run_frame(
     layer_size: Option<(u32, u32)>,
     image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    install_module_loader(vm, search, context.module_encoding, true)
+    super::globals::install(vm, context.frame, context.totalframe, Default::default())
         .map_err(|error| runtime_error(vm, &error))?;
-    super::globals::install(vm, context.frame, context.totalframe)
+    install_module_loader(vm, search, context.module_encoding, true)
         .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm, layer_size.is_some());
@@ -3206,6 +3206,44 @@ mod tests {
     }
 
     #[test]
+    fn math_random_uses_a_local_classic_lua_stream_independent_of_obj_rand() {
+        let body = r#"
+            assert(not _exedit_random and not _exedit_randomseed)
+            assert(math.random(0,32766)==41)
+            local r = obj.rand(0,100,-1)
+            assert(math.random(100)==57 and math.random(-2,2)==-2)
+            assert(select('#',math.randomseed('0'))==0)
+            assert(math.abs(math.random()-38/32767)<1e-14)
+            assert(math.random(0,32766)==7719)
+            assert(obj.rand(0,100,-1)==r)
+            math.randomseed(30091)
+            assert(math.random()==0 and math.random(-4,-4)==-4)
+            math.randomseed(1.5)
+            assert(math.random(0,32766)==45 and math.random(2.5)==2)
+            math.randomseed(-1)
+            package.preload.pick = function() return math.random(0,32766) end
+            assert(require('pick')==35 and math.random(0,32766)==29739)
+        "#;
+        evaluate(body).unwrap();
+        evaluate(body).unwrap();
+        for call in [
+            "random(0)",
+            "random(5,4)",
+            "random(1,2,3)",
+            "random(false)",
+            "randomseed()",
+        ] {
+            assert!(
+                matches!(
+                    evaluate(&format!("math.{call}")),
+                    Err(ScriptDrawError::Runtime(_))
+                ),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
     fn global_bit_operations_use_signed_words_and_mask_shift_counts() {
         let output = evaluate(
             r#"
@@ -4648,7 +4686,7 @@ mod tests {
     #[test]
     fn optional_module_probes_cannot_trap_errors_or_enable_dynamic_compilation() {
         evaluate(
-            "assert(not xpcall and not math.random and type(load) == 'function'); \
+            "assert(not xpcall and type(load) == 'function'); \
              assert(not loadstring and not loadfile and not dofile and not package.loadlib); \
              assert(not io.popen and not os and not debug and not _read_motion_module and not _allow_module_probes)",
         )

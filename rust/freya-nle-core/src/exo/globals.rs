@@ -1,10 +1,74 @@
-//! Classic ExEdit helpers registered on `_G`, not the editable `obj` table.
+//! Classic ExEdit globals and the bundled Lua runtime's math helpers.
 
 use super::motion::charge_source;
 use luna_core::runtime::Value;
-use luna_core::vm::{LuaError, Vm};
+use luna_core::vm::{LuaError, LuaUserdata, Vm};
+use std::cell::Cell;
+use std::rc::Rc;
 
-pub(super) fn install(vm: &mut Vm, frame: i32, duration: i32) -> Result<(), LuaError> {
+/// The Windows CRT starts at 1 and stores its stream in thread-local state.
+/// Use a private stream per frame (or per ordered motion sampling pass) so
+/// seeks, pixel retries and concurrent renders cannot affect each other.
+#[derive(Clone)]
+pub(super) struct RandomStream(Rc<Cell<u32>>);
+
+impl LuaUserdata for RandomStream {}
+
+impl Default for RandomStream {
+    fn default() -> Self {
+        Self(Rc::new(Cell::new(1)))
+    }
+}
+
+fn random<const SEED: bool>(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let Value::Userdata(data) = vm.nat_upval(function, 0) else {
+        unreachable!("random stream")
+    };
+    let state = &data.downcast::<RandomStream>().expect("random stream").0;
+    if SEED {
+        state.set(integer(vm, function, arguments, 0)? as u32);
+        return Ok(0);
+    }
+    let next = state.get().wrapping_mul(214_013).wrapping_add(2_531_011);
+    state.set(next);
+    // Lua 5.1 applies % RAND_MAX before scaling, mapping 32767 back to 0.
+    let unit = f64::from(((next >> 16) & 0x7fff) % 32767) * (1.0 / 32767.0);
+    let result = match arguments {
+        0 => unit,
+        1 | 2 => {
+            let first = integer(vm, function, arguments, 0)?;
+            let (lo, hi) = if arguments == 1 {
+                (1, first)
+            } else {
+                (first, integer(vm, function, arguments, 1)?)
+            };
+            if lo > hi {
+                return Err(LuaError(Value::Str(vm.intern_str("interval is empty"))));
+            }
+            let width = hi.wrapping_sub(lo).wrapping_add(1);
+            f64::from(lo) + (unit * f64::from(width)).floor()
+        }
+        _ => {
+            return Err(LuaError(Value::Str(
+                vm.intern_str("wrong number of arguments"),
+            )));
+        }
+    };
+    Ok(vm.nat_return(function, &[Value::Float(result)]))
+}
+
+pub(super) fn install(
+    vm: &mut Vm,
+    frame: i32,
+    duration: i32,
+    stream: RandomStream,
+) -> Result<(), LuaError> {
+    // MODULE_LOADER moves these into math before any script can run.
+    let state = vm.create_userdata(stream);
+    let seed = vm.native_with(random::<true>, Box::new([state]));
+    let pick = vm.native_with(random::<false>, Box::new([state]));
+    vm.set_global("_exedit_random", pick)?;
+    vm.set_global("_exedit_randomseed", seed)?;
     let clock = [Value::Int(frame.into()), Value::Int(duration.into())];
     for (name, callback) in [("RGB", color::<false> as _), ("HSV", color::<true> as _)] {
         let helper = vm.native_with(callback, Box::new(clock));

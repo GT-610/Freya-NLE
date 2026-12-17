@@ -448,6 +448,18 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 evaluate_script_draw
             };
             let result = evaluate(body, &context, &budget);
+            if reference_cn && context.script_name == "随机字组" {
+                use freya_nle_core::exo::ScriptResource;
+                // The preset re-seeds for every character, then skips i draws.
+                for (frame, expected) in [(0, "MhDOSN"), (3, "dKqeYS"), (0, "MhDOSN")] {
+                    context.frame = frame;
+                    let output = evaluate(body, &context, &budget).unwrap();
+                    let Some(ScriptResource::Text { text, .. }) = &output.draws[0].resource else {
+                        panic!("expected shuffled text at frame {frame}");
+                    };
+                    assert_eq!(text.as_ref(), expected);
+                }
+            }
             if trace {
                 let status = match &result {
                     Ok(out) => {
@@ -579,8 +591,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 453
-                && animation_draw_free >= 233
+            evaluated >= 455
+                && animation_draw_free >= 234
                 && animation_mutations >= 48
                 && filtered_animations >= 31,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
