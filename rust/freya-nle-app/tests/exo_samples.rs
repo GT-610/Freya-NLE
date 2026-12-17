@@ -459,6 +459,34 @@ fn probe_script_entries(size: (u32, u32)) {
                 }
             };
             let result = evaluate(&context);
+            if reference_cn && context.script_name == "噪波蒙版@噪波遮罩ver2" {
+                use freya_nle_core::exo::{
+                    ScriptBlend, ScriptBufferTransfer, ScriptDrawTarget, ScriptFilter,
+                };
+                let output = result.as_ref().unwrap();
+                let filters = output
+                    .buffer_ops
+                    .iter()
+                    .filter_map(|op| match op.transfer {
+                        ScriptBufferTransfer::FilterObject(f) => Some(f),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(matches!(
+                    filters.as_slice(),
+                    [
+                        ScriptFilter::Noise(_),
+                        ScriptFilter::ColorCorrection(_),
+                        ScriptFilter::ColorCorrection(_),
+                        ScriptFilter::Blur { .. }
+                    ]
+                ));
+                assert!(output.implicit_draw);
+                assert_eq!(output.draws.len(), 2);
+                assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
+                assert_eq!(output.draws[0].blend, ScriptBlend::AlphaSub);
+                assert_eq!(output.draws[1].target, ScriptDrawTarget::Frame);
+            }
             if reference_cn && context.script_name == "透过叶子的阳光@自定义物件" {
                 use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter, ScriptGlow};
                 use freya_nle_render::{TextRasterizer, rasterize_script_object};
@@ -678,8 +706,8 @@ fn probe_script_entries(size: (u32, u32)) {
         // the draw cap and the diagonal cut gains a valid angle. Two formerly
         // draw-free presets also emit draws, rather than skipping their loops.
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (487, 246, 49, 39),
-            (320, 180) => (484, 244, 50, 40),
+            (0, 0) => (488, 246, 49, 39),
+            (320, 180) => (485, 244, 50, 40),
             _ => unreachable!(),
         };
         assert!(

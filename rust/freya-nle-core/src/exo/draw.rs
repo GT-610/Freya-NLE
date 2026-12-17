@@ -2668,6 +2668,13 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
+    // CN 1.17b's noise mask calls this unregistered name. Classic returns
+    // before reading any pairs on a lookup miss; it does not run 扩散光.
+    // Keep diagnosing other names, which may be real, unimplemented filters.
+    if name == "放射光" {
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
     let (Value::Int(frame), Value::Float(time)) =
@@ -3806,6 +3813,21 @@ mod tests {
         let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
         assert_eq!((t.ox, t.oy), (1108.0, 2020.0));
+    }
+
+    #[test]
+    fn unregistered_cn_light_leaves_the_object_and_effect_stack_untouched() {
+        let setup = "load('figure','square',0xffffff,8); obj.ox=3; effect('反转','色相反转',1);";
+        let finish = "effect('模糊','范围',2); draw()";
+        let output = evaluate(&format!(
+            "{setup} effect('放射光','强度',200); effect('放射光','ignored',nil); {finish}"
+        ))
+        .unwrap();
+        assert_eq!(output, evaluate(&format!("{setup} {finish}")).unwrap());
+        assert!(matches!(
+            evaluate("for i=1,129 do effect('放射光') end"),
+            Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit")
+        ));
     }
 
     #[test]
