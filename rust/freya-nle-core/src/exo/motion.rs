@@ -407,37 +407,52 @@ fn numeric(value: Value) -> Option<f64> {
 }
 
 /// `obj.interpolation(t, p0, p1, p2, p3)` with one to three components per point.
-fn interpolation(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+pub(super) fn interpolation(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    // The overload is selected by thresholds. Scripts can pass extra values
+    // (for example, from an unparenthesized multiple return).
     let width = match arguments {
-        5 => 1,
-        9 => 2,
-        13 => 3,
-        _ => {
-            return Err(host_error(
-                vm,
-                "obj.interpolation expects four matching points",
-            ));
+        13.. => 3,
+        9.. => 2,
+        _ => 1,
+    };
+    let mut read = |index| {
+        let n = super::globals::number(vm, function, arguments, index)?;
+        if n.is_finite() {
+            Ok(n)
+        } else {
+            Err(host_error(vm, "non-finite interpolation argument"))
         }
     };
-    let read = |index| numeric(vm.nat_arg(function, arguments, index));
-    let Some(t) = read(0).filter(|t| (0.0..=1.0).contains(t)) else {
-        return Err(host_error(vm, "invalid interpolation position"));
-    };
-    let mut output = [Value::Nil; 3];
-    for component in 0..width {
-        let [Some(p0), Some(p1), Some(p2), Some(p3)] =
-            [0, 1, 2, 3].map(|point| read(1 + point * width + component))
-        else {
-            return Err(host_error(vm, "invalid interpolation point"));
-        };
-        output[component as usize] = Value::Float(
-            0.5 * (2.0 * p1
-                + (-p0 + p2) * t
-                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
-                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t),
-        );
+    let t = read(0)?;
+    let mut points = [[0.0; 3]; 4];
+    for (i, component) in points.iter_mut().flat_map(|p| &mut p[..width]).enumerate() {
+        *component = read(1 + i as u32)?;
     }
-    Ok(vm.nat_return(function, &output[..width as usize]))
+    let result = interpolate(t, points);
+    if !result.iter().all(|n| n.is_finite()) {
+        return Err(host_error(vm, "non-finite interpolation result"));
+    }
+    Ok(vm.nat_return(function, &result.map(Value::Float)[..width]))
+}
+
+/// ExEdit uses a cubic Bézier with handles weighted by adjacent 3D chord
+/// lengths. Keep t unclamped: direction scripts look one frame past t=1.
+fn interpolate(t: f64, points: [[f64; 3]; 4]) -> [f64; 3] {
+    let delta = [0, 1, 2].map(|i| [0, 1, 2].map(|j| points[i + 1][j] - points[i][j]));
+    let lengths = delta.map(|[x, y, z]| (x * x + y * y + z * z).sqrt());
+    if lengths[1] == 0.0 {
+        return points[1];
+    }
+    let s = 1.0 - t;
+    [0, 1, 2].map(|axis| {
+        let handle = |i: usize| {
+            (lengths[i] * delta[i + 1][axis] + lengths[i + 1] * delta[i][axis])
+                / (2.0 * (lengths[i] + lengths[i + 1]))
+        };
+        let a = points[1][axis];
+        let b = points[2][axis];
+        s * s * (s * a + 3.0 * t * (a + handle(0))) + t * t * (t * b + 3.0 * s * (b - handle(1)))
+    })
 }
 
 fn host_error(vm: &mut Vm, message: &str) -> LuaError {
@@ -500,6 +515,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(samples[0].value, 0.5);
+    }
+
+    #[test]
+    fn scalar_motion_handles_depend_on_the_neighbouring_chords() {
+        let samples = evaluate_motion(
+            "return obj.interpolation(obj.getpoint('index'), -1,0,3,9)",
+            &context(),
+            &MotionBudget::default(),
+        )
+        .unwrap();
+        // The two inner handles are 0.75 and 1, not Catmull-Rom tangents.
+        assert_eq!(samples[5].value, 1.03125);
     }
 
     #[test]

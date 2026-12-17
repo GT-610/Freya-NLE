@@ -1022,6 +1022,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
+    let interpolation = vm.native(super::motion::interpolation);
     let getinfo = vm.native_with(getinfo, Box::new([state_arg, Value::Bool(context.saving)]));
     let rand = vm.native_with(
         rand,
@@ -1185,6 +1186,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("drawpoly", drawpoly)
         .with("copybuffer", copybuffer)
         .with("setanchor", setanchor)
+        .with("interpolation", interpolation)
         .with("getinfo", getinfo)
         .with("getvalue", getvalue)
         .with("getoption", getoption)
@@ -3175,6 +3177,30 @@ mod tests {
 
     fn evaluate(body: &str) -> Result<ScriptDrawOutput, ScriptDrawError> {
         evaluate_script_draw(body, &context(), &ScriptDrawBudget::default())
+    }
+
+    #[test]
+    fn interpolation_uses_all_point_components_and_allows_direction_lookahead() {
+        let body = r#"
+            local f = obj.interpolation
+            assert(f('0.25',-1,0,1,2)==0.296875 and f(1.5,-1,0,1,2)==2.25)
+            assert(f(0.25,0,7,7,15)==7 and f(0.5,0,0,8,8)==4)
+            assert(select('#',f(1,0,1,2,3,4))==1)
+            local x,y = f(0.5,0,-3,0,0,4,0,4,0)
+            assert(math.abs(x-65/28)<1e-12 and math.abs(y-9/28)<1e-12)
+            x,y,z = f(0.5,0,-3,0, 0,0,0, 4,0,0, 4,0,4)
+            assert(math.abs(x-109/56)<1e-12 and math.abs(y-9/28)<1e-12 and z==-0.375)
+            obj.draw(x,y,z)
+        "#;
+        let output =
+            evaluate_script_animation(body, &context(), &ScriptDrawBudget::default()).unwrap();
+        assert_eq!(output.draws[0].transform.oz, -0.375);
+        for args in ["1,2,3,4", "0,0,nil,1,2", "0/0,0,1,2,3", "1,0,1,2,1/0"] {
+            assert!(matches!(
+                evaluate(&format!("obj.interpolation({args})")),
+                Err(ScriptDrawError::Runtime(_))
+            ));
+        }
     }
 
     #[test]

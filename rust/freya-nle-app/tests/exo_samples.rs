@@ -344,6 +344,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let mut animation_draw_free = 0usize;
     let mut filtered_animations = 0usize;
     let trace = std::env::var_os("AVIUTL_TRACE_ENTRIES").is_some();
+    let reference_cn = std::env::var("AVIUTL_REFERENCE_CN").as_deref() == Ok("1");
+    let mut expected_paths = vec!["随机轨道", "随机轨道_方向"];
     let neutral = freya_nle_core::api::EvaluatedTransform::default();
     let mut expected_mutations = BTreeMap::from([
         ("圆轨运动@动画效果1", 0),
@@ -463,6 +465,20 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             match result {
                 Ok(mut output) => {
                     evaluated += 1;
+                    if reference_cn && expected_paths.contains(&context.script_name.as_str()) {
+                        assert_eq!(output.draws.len(), 3);
+                        // The directional preset samples another frame ahead
+                        // for its angle, including beyond the current segment.
+                        context.frame = 17;
+                        let later = evaluate(body, &context, &budget).unwrap();
+                        assert_eq!(later.draws.len(), 3);
+                        assert_ne!(output.draws[0].transform.ox, later.draws[0].transform.ox);
+                        assert_eq!(
+                            later.draws,
+                            evaluate(body, &context, &budget).unwrap().draws
+                        );
+                        expected_paths.retain(|name| *name != context.script_name);
+                    }
                     if !output.draws.is_empty() {
                         continue;
                     }
@@ -553,13 +569,17 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
         animation_draw_free > 0 && animation_mutations * 100 >= animation_draw_free * 15,
         "only {animation_mutations} of {animation_draw_free} draw-free animations mutate"
     );
-    if std::env::var("AVIUTL_REFERENCE_CN").as_deref() == Ok("1") {
+    if reference_cn {
+        assert!(
+            expected_paths.is_empty(),
+            "missing paths: {expected_paths:?}"
+        );
         assert!(
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 448
+            evaluated >= 453
                 && animation_draw_free >= 233
                 && animation_mutations >= 48
                 && filtered_animations >= 31,

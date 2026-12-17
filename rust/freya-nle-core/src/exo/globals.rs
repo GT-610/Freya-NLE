@@ -21,9 +21,13 @@ pub(super) fn install(vm: &mut Vm, frame: i32, duration: i32) -> Result<(), LuaE
     vm.set_global("debug_print", debug_print)
 }
 
-/// The bundled Lua 5.1 `luaL_checkinteger` uses a signed 32-bit x87 FISTP,
-/// not a truncating C cast. Numeric strings go through Lua's number parser.
-fn integer(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Result<i32, LuaError> {
+/// Both luaL_checknumber and luaL_checkinteger accept numeric strings.
+pub(super) fn number(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    index: u32,
+) -> Result<f64, LuaError> {
     let number = match vm.nat_arg(function, arguments, index) {
         Value::Int(n) => Some(n as f64),
         Value::Float(n) => Some(n),
@@ -33,11 +37,16 @@ fn integer(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Result<i32
         }
         _ => None,
     };
-    let Some(n) = number else {
+    number.ok_or_else(|| {
         let message = format!("expected a number at argument {}", index + 1);
-        return Err(LuaError(Value::Str(vm.intern_str(&message))));
-    };
-    let n = n.round_ties_even();
+        LuaError(Value::Str(vm.intern_str(&message)))
+    })
+}
+
+/// The bundled Lua 5.1 `luaL_checkinteger` uses a signed 32-bit x87 FISTP,
+/// not a truncating C cast.
+fn integer(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Result<i32, LuaError> {
+    let n = number(vm, function, arguments, index)?.round_ties_even();
     Ok(
         if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
             n as i32
