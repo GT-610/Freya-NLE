@@ -171,7 +171,7 @@ pub enum VisualEffect {
     },
     ExEditDiagonalClip {
         center: [f32; 2],
-        normal: [f32; 2],
+        angle: f32,
         width: f32,
         blur: f32,
     },
@@ -352,6 +352,7 @@ impl VisualEffect {
         matches!(
             self,
             Self::Sharpen { .. }
+                | Self::ExEditDiagonalClip { .. }
                 | Self::ExEditInvert { flip_x: true, .. }
                 | Self::ExEditInvert { flip_y: true, .. }
                 | Self::Emboss { .. }
@@ -651,15 +652,18 @@ impl VisualEffect {
             }
             Self::ExEditDiagonalClip {
                 center,
-                normal,
+                angle,
                 width,
                 blur,
             } => {
+                let (normal, span) = diagonal_kernel(angle, blur);
                 values[0] = 42.0;
-                values[1..3].copy_from_slice(&center);
-                values[3] = width;
-                values[4..6].copy_from_slice(&normal);
-                values[6] = blur;
+                values[1..3].copy_from_slice(&center.map(|v| v.clamp(-2000.0, 2000.0)));
+                values[3] = width.clamp(-2000.0, 2000.0);
+                values[4..6].copy_from_slice(&normal.map(|v| v as f32));
+                // A 2001-pixel span needs more than a float's 24 significant bits.
+                values[6] = (span >> 16) as f32;
+                values[8] = (span & 0xffff) as f32;
             }
             Self::DiagonalClipping {
                 center,
@@ -990,6 +994,17 @@ pub(crate) fn blur_passes([x, y]: [u32; 2]) -> impl Iterator<Item = (u32, bool)>
 /// The classic glow transform is (1 + glow/1000)^(Y12/16).
 pub(crate) fn blur_exponent(glow: u32) -> f32 {
     (256.0 * (f64::from(glow.min(60)) * 0.001).ln_1p()) as f32
+}
+
+/// Classic truncates the normal to 16.16 *before* measuring the feather.
+/// Even a zero blur track spans one pixel. The angle has already been
+/// truncated to tenths by the script host; recover that integer from f32.
+pub(crate) fn diagonal_kernel(angle: f32, blur: f32) -> ([i32; 2], i32) {
+    let tenths = (f64::from(angle) * 10.0).round();
+    let (s, c) = (tenths * (std::f64::consts::PI / 1800.0)).sin_cos();
+    let [x, y] = [s, -c].map(|v| (v * 65536.0) as i32);
+    let span = f64::from(x).hypot(f64::from(y)) * f64::from(blur.clamp(0.0, 2000.0) as i32 + 1);
+    ([x, y], (span as i32).max(1))
 }
 
 /// Classic direction blur uses 16.16 displacements. Oversample short lines

@@ -459,6 +459,39 @@ fn probe_script_entries(size: (u32, u32)) {
                 }
             };
             let result = evaluate(&context);
+            if reference_cn
+                && matches!(
+                    context.script_name.as_str(),
+                    "对角线裁剪"
+                        | "主体@裁剪擦除"
+                        | "线性擦除@新式效果1"
+                        | "单侧模糊@动画效果1"
+                        | "中心百叶窗@动画效果2"
+                        | "随机百叶窗EX@动画效果2"
+                        | "ADC_斜向裁剪@缓动"
+                )
+            {
+                use freya_nle_core::exo::{ScriptEffectCall, ScriptFilter};
+                let output = result.as_ref().unwrap();
+                let clips = output.effects.iter().any(|call| {
+                    matches!(
+                        call,
+                        ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip { .. })
+                    )
+                });
+                assert_eq!(clips, size != (0, 0), "{}", context.script_name);
+                if size != (0, 0) && context.script_name == "对角线裁剪" {
+                    assert_eq!(
+                        output.effects,
+                        [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {
+                            center: [0.0; 2],
+                            angle: 29.3,
+                            width: 0.0,
+                            blur: 1.0
+                        })]
+                    );
+                }
+            }
             if reference_cn && context.script_name == "轮廓提取" {
                 use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter};
                 // The first size expression is 0/0. Its integer track clamps
@@ -720,12 +753,12 @@ fn probe_script_entries(size: (u32, u32)) {
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
-        // At 320x180 three pixel loops start reading, sphere fragments hit
-        // the draw cap and the diagonal cut gains a valid angle. Two formerly
-        // draw-free presets also emit draws, rather than skipping their loops.
+        // Seven diagonal presets above skip empty images (six used to
+        // emit phantom filters and one rejected atan(0/0)). At 320x180
+        // three pixel loops start reading and sphere fragments hit the draw cap.
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (489, 246, 49, 39),
-            (320, 180) => (486, 244, 50, 40),
+            (0, 0) => (491, 247, 49, 33),
+            (320, 180) => (487, 244, 50, 40),
             _ => unreachable!(),
         };
         assert!(
@@ -1067,7 +1100,7 @@ fn classic_blinds_emit_four_ordered_negative_width_cuts() {
 #[test]
 #[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
 fn classic_convex_polygon_cuts_each_edge_at_the_object_section_vertices() {
-    use freya_nle_core::exo::{ScriptBufferTransfer, ScriptDrawError, ScriptFilter, TextEncoding};
+    use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter, TextEncoding};
     use freya_nle_render::{TextRasterizer, rasterize_script_object};
     use serde_json::json;
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
@@ -1094,12 +1127,36 @@ fn classic_convex_polygon_cuts_each_edge_at_the_object_section_vertices() {
     )
     .clips;
     let mut plan = freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
-    // Coincident endpoints give a zero-length edge. Don't invent a vertex or
-    // silently replace the resulting non-finite centre with a valid number.
+    // Coincident endpoints produce a NaN X intercept on each edge. The
+    // integer conversion hits the track minimum, not the image centre.
     let frame = plan.evaluate(0);
-    assert!(
-        matches!(frame.layers[0].script.as_ref().unwrap().evaluate(&Default::default()), Err(ScriptDrawError::Unsupported(name)) if name.contains("斜向裁剪"))
+    let output = frame.layers[0]
+        .script
+        .as_ref()
+        .unwrap()
+        .evaluate(&Default::default())
+        .unwrap();
+    let cuts = output
+        .buffer_ops
+        .iter()
+        .filter_map(|op| match op.transfer {
+            ScriptBufferTransfer::FilterObject(filter) => Some(filter),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cuts,
+        [ScriptFilter::DiagonalClip {
+            center: [-2000.0, 0.0],
+            angle: 180.0,
+            width: 0.0,
+            blur: 1.0,
+        }; 2]
     );
+    let text = TextRasterizer::new();
+    let rendered = rasterize_script_object(&output, (128, 96), &text, 0.0).unwrap();
+    let alpha = |x: i32, y: i32| rendered.rgba[(((y + 48) * 128 + x + 64) * 4 + 3) as usize];
+    assert_eq!([-1, 0, 1].map(|y| alpha(0, y)), [0, 63, 255]);
     let clip = &mut project.clips[0];
     clip.extra.insert("midpoints".into(), json!([15]));
     let transform = clip
@@ -1131,13 +1188,18 @@ fn classic_convex_polygon_cuts_each_edge_at_the_object_section_vertices() {
             .count(),
         3
     );
-    let rendered =
-        rasterize_script_object(&output, (128, 96), &TextRasterizer::new(), 0.0).unwrap();
+    let rendered = rasterize_script_object(&output, (128, 96), &text, 0.0).unwrap();
+    let alpha = |x: i32, y: i32| rendered.rgba[(((y + 48) * 128 + x + 64) * 4 + 3) as usize];
+    assert_eq!([alpha(0, 0), alpha(1, 0), alpha(0, 1)], [63, 127, 127]);
+    assert_eq!([4, 5, 6].map(|y| alpha(10, y)), [253, 126, 1]);
     for (i, p) in rendered.rgba.as_chunks::<4>().0.iter().enumerate() {
         let x = (i % 128) as i32 - 64;
         let y = (i / 128) as i32 - 48;
-        let inside = x >= 0 && y >= 0 && (2 * x + 1) + 2 * (2 * y + 1) < 40;
-        assert_eq!(p[3], if inside { 255 } else { 0 }, "{x},{y}");
+        if x < 0 || y < 0 || x + 2 * y >= 23 {
+            assert_eq!(p[3], 0, "{x},{y}");
+        } else if x > 0 && y > 0 && x + 2 * y <= 17 {
+            assert_eq!(p[3], 255, "{x},{y}");
+        }
     }
 }
 

@@ -723,17 +723,28 @@ fn apply_visual_effects(
                 color = vec4<f32>(light + chroma, alpha);
             }
             case 42u: {
-                // ExEdit uses a centred feather and negative width cuts a slot.
-                let d = dot((uv - 0.5) * target_size - first.yz, second.xy);
-                var edge = d;
-                if first.w != 0.0 {
-                    edge = sign(first.w) * (abs(first.w) * 0.5 - abs(d));
+                // Object pixels, integer centre and a 16.16 normal. Signed
+                // bands feather from the edge, not symmetrically across it.
+                let p = vec2<i32>(uv * target_size) - vec2<i32>(target_size * 0.5) - vec2<i32>(first.yz);
+                let d = p.x * i32(second.x) + p.y * i32(second.y);
+                let span = (i32(second.z) << 16u) + i32(third.x);
+                let half_width = i32(first.w) << 15u;
+                var edge = d + span / 2;
+                if half_width > 0 {
+                    edge = half_width - abs(d);
+                } else if half_width < 0 {
+                    edge = abs(d) + half_width;
                 }
-                var coverage = step(0.0, edge);
-                if second.z > 0.0 {
-                    coverage = clamp(0.5 + edge / second.z, 0.0, 1.0);
+                if edge <= 0 {
+                    color.a = 0.0;
+                } else if edge < span {
+                    let phase = edge * 16 / ((span + 255) >> 8u);
+                    let cosine = cos(f32(phase) * (3.141592653589793 / 4096.0));
+                    // The classic table truncates just below the midpoint.
+                    let keep = select(i32(2048.0 * (1.0 - cosine)), 2047, phase == 2048);
+                    let alpha = i32(round(color.a * 4096.0)) * keep >> 12u;
+                    color.a = f32((alpha * 255 + 2048) >> 12u) / 255.0;
                 }
-                color.a *= coverage;
             }
             case 16u: {
                 var pixel = uv * target_size;

@@ -1827,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn diagonal_clip_respects_exedit_axes_signed_bands_and_centered_feather() {
+    fn diagonal_clip_uses_integer_origins_and_one_sided_band_feathers() {
         let text = text_rasterizer();
         let render = |call: &str| {
             let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
@@ -1842,19 +1842,26 @@ mod tests {
         let frame = render("effect('斜向裁剪','中心Y',1,'模糊',2)");
         assert_eq!(
             [0, 1, 2, 3].map(|y| pixel(&frame, 2, y)[3]),
-            [128, 128, 96, 32]
+            [128, 128, 119, 64]
         );
-        assert_eq!(pixel(&frame, 2, 3), [255, 0, 0, 32]);
+        assert_eq!(pixel(&frame, 2, 3), [255, 0, 0, 64]);
         for (width, expected) in [
-            (0, [0, 0, 0, 128, 128, 128]),
-            (2, [0, 0, 128, 128, 0, 0]),
-            (-2, [128, 128, 0, 0, 128, 128]),
+            (0, [0, 0, 0, 64, 128, 128]),
+            (2, [0, 0, 0, 64, 0, 0]),
+            (-2, [128, 64, 0, 0, 0, 64]),
         ] {
             let frame = render(&format!(
                 "effect('斜めクリッピング','角度',90,'幅',{width})"
             ));
             assert_eq!([0, 1, 2, 3, 4, 5].map(|x| pixel(&frame, x, 1)[3]), expected);
         }
+        let frame = render("effect('斜向裁剪','角度',90,'宽',2,'模糊',0)");
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|x| pixel(&frame, x, 1)[3]),
+            [0, 0, 0, 128, 0, 0]
+        );
+        let frame = render("effect('斜向裁剪','中心X',0/0,'角度',-90)");
+        assert!(frame.rgba.iter().all(|&v| v == 0));
     }
 
     #[test]

@@ -927,11 +927,9 @@ fn layer_visual_effects(
                     evaluated_effect_number(effect, "centerX", 0.0),
                     evaluated_effect_number(effect, "centerY", 0.0),
                 ],
-                normal: freya_nle_core::exo::ScriptFilter::clip_normal(evaluated_effect_number(
-                    effect, "angle", 0.0,
-                )),
+                angle: evaluated_effect_number(effect, "angle", 0.0),
                 width: evaluated_effect_number(effect, "width", 0.0),
-                blur: evaluated_effect_number(effect, "blur", 0.0),
+                blur: evaluated_effect_number(effect, "blur", 1.0),
             }),
             "diagonal_clipping" => Some(VisualEffect::DiagonalClipping {
                 center: [
@@ -2128,7 +2126,7 @@ mod tests {
             plan.scene.layers[0].effects,
             [VisualEffect::ExEditDiagonalClip {
                 center: [37.0, -20.0],
-                normal: [-1.0, 0.0],
+                angle: 270.0,
                 width: -5.0,
                 blur: 6.0,
             }]

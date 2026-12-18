@@ -1,6 +1,7 @@
 //! Named filters applied to the current script image. Lua uses display units,
 //! not the fixed-point integers found in serialized trackbars.
 
+use super::globals::lua_integer;
 use super::mapping::{FilterMapping, filter_mapping};
 
 // Script-only operations have no editable catalogue entry. Do not advertise
@@ -628,7 +629,7 @@ impl ScriptFilter {
                 center: [0.0; 2],
                 angle: 0.0,
                 width: 0.0,
-                blur: 0.0,
+                blur: 1.0,
             },
             _ => return None,
         })
@@ -661,6 +662,14 @@ impl ScriptFilter {
                     .map(|(_, name)| *name)
             })
             .unwrap_or(key);
+        // Only accept non-finite parameters on tracks whose classic integer
+        // conversions are modelled below, never on flags or unrelated filters.
+        if !(value as f32).is_finite()
+            && !matches!(self, Self::DiagonalClip { .. })
+            && !matches!((&*self, param), (Self::Mosaic { .. }, "size"))
+        {
+            return false;
+        }
         match (self, param) {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
@@ -905,9 +914,7 @@ impl ScriptFilter {
             (Self::Clip { top, .. }, "top") => *top = value as u32,
             (Self::Clip { right, .. }, "right") => *right = value as u32,
             (Self::Clip { bottom, .. }, "bottom") => *bottom = value as u32,
-            (Self::Mosaic { size, .. }, "size") => {
-                *size = value.round_ties_even().clamp(1.0, 2000.0) as u32
-            }
+            (Self::Mosaic { size, .. }, "size") => *size = lua_integer(value).clamp(1, 2000) as u32,
             (Self::Mosaic { tile, .. }, "瓷砖风格" | "タイル風" | "tile") => {
                 *tile = value.round_ties_even() != 0.0
             }
@@ -916,11 +923,27 @@ impl ScriptFilter {
             (Self::Invert { luma, .. }, "luma") => *luma = value != 0.0,
             (Self::Invert { chroma, .. }, "chroma") => *chroma = value != 0.0,
             (Self::Invert { alpha, .. }, "alpha") => *alpha = value != 0.0,
-            (Self::DiagonalClip { center, .. }, "centerX") => center[0] = value as f32,
-            (Self::DiagonalClip { center, .. }, "centerY") => center[1] = value as f32,
-            (Self::DiagonalClip { angle, .. }, "angle") => *angle = (value % 360.0) as f32,
-            (Self::DiagonalClip { width, .. }, "width") => *width = value as f32,
-            (Self::DiagonalClip { blur, .. }, "blur") => *blur = value.max(0.0) as f32,
+            (Self::DiagonalClip { center, .. }, "centerX" | "centerY") => {
+                center[usize::from(param == "centerY")] =
+                    lua_integer(value).clamp(-2000, 2000) as f32
+            }
+            (Self::DiagonalClip { angle, .. }, "angle") => {
+                // Scaled tracks use a truncating 64-bit FISTP and retain its
+                // low 32 bits (zero for the indefinite result), not lua_tointeger.
+                let scaled = value * 10.0;
+                let tenths = if (i64::MIN as f64..-(i64::MIN as f64)).contains(&scaled) {
+                    scaled as i64 as i32
+                } else {
+                    0
+                };
+                *angle = tenths.clamp(-36000, 36000) as f32 / 10.0;
+            }
+            (Self::DiagonalClip { width, .. }, "width") => {
+                *width = lua_integer(value).clamp(-2000, 2000) as f32
+            }
+            (Self::DiagonalClip { blur, .. }, "blur") => {
+                *blur = lua_integer(value).clamp(0, 2000) as f32
+            }
             _ => return false,
         }
         true

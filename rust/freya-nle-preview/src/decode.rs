@@ -1280,9 +1280,21 @@ mod tests {
             unreachable!()
         };
         assert_eq!((frame.width, frame.height), (4, 6));
-        for (i, p) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
-            assert_eq!(p[3] != 0, (2 * (i % 4) + 1) * 6 > (2 * (i / 4) + 1) * 4);
-        }
+        // atan(6/4) truncates to 56.3 degrees. The default feather is two
+        // pixels across, centred on the integer origin (2,3).
+        assert_eq!(
+            frame
+                .rgba
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .copied()
+                .collect::<Vec<_>>(),
+            [
+                128, 251, 255, 255, 30, 181, 255, 255, 0, 74, 225, 255, 0, 4, 127, 251, 0, 0, 30,
+                181, 0, 0, 0, 74
+            ]
+        );
     }
 
     #[test]
@@ -1499,17 +1511,18 @@ mod tests {
                 ScriptFormat::Classic,
                 Some(TextEncoding::Gbk),
             );
-            let clipped = render(
-                solid,
-                &format!(
-                    "obj.track0=0; obj.track1=0; obj.track2=0; obj.track3=0; local twoang,reva=0,0;\n{}",
-                    script.entries[0].source(&source).unwrap()
-                ),
+            let diagonal = format!(
+                "obj.track0=0; obj.track1=0; obj.track2=0; obj.track3=0; local twoang,reva=0,0;\n{}",
+                script.entries[0].source(&source).unwrap()
             );
+            let clipped = render(solid, &diagonal);
+            assert_eq!(clipped, render(&format!("{solid}; {diagonal}"), ""));
             let red = |x: usize, y: usize| clipped[(y * 32 + x) * 4];
+            // The adjacent diagonals are only 1/sqrt(2) pixels from the cut,
+            // inside the default feather. The preview background is red=4.
             assert_eq!(
-                [red(19, 12), red(12, 19), red(12, 12 + 1), red(19, 19 - 1)],
-                [255, 4, 4, 255]
+                [red(19, 12), red(12, 19), red(12, 13), red(19, 18)],
+                [255, 4, 17, 242]
             );
             let edges = std::path::Path::new(&root).join("script/[ティム]/提取彩色边缘.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
@@ -2026,6 +2039,10 @@ mod tests {
             "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',12)",
             "effect('渐变','no_color',1,'color2',0x00ff00,'宽',0,'角度',-90); effect('反转','左右翻转',1)",
             "effect('斜向裁剪','角度',45,'模糊',3,'宽',-4)",
+            "effect('斜向裁剪','角度',-36.89,'中心X',2.5,'宽',6,'模糊',0)",
+            "effect('斜向裁剪','角度',90,'中心Y',0/0)",
+            "effect('斜向裁剪','角度',333.43,'模糊',2000,'中心Y',723)",
+            "effect('斜向裁剪','角度',180); effect('斜向裁剪','角度',90)",
         ] {
             let cpu = render(body, "");
             let gpu = render("", body);

@@ -2616,24 +2616,14 @@ fn effect_parameters(
         }
         let value = match vm.nat_arg(function, arguments, index + 1) {
             Value::Bool(b) => f64::from(b),
-            // A zero loop index in contour scripts can yield NaN or infinity.
-            // The classic integer conversion falls below the size minimum.
-            Value::Float(v)
-                if !v.is_finite()
-                    && script_filter_mapping(name).is_some_and(|m| {
-                        m.effect_id == "mosaic"
-                            && m.tracks.iter().any(|t| t.keys.contains(&key.as_str()))
-                    }) =>
-            {
-                1.0
-            }
+            Value::Float(v) => v,
             // Lua's numeric conversions also accept quoted track values,
             // checkbox flags and packed colours such as "0xffffff".
             Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
             value => number_of(value)
                 .ok_or_else(|| unsupported_error(vm, &format!("obj.effect({name:?})")))?,
         };
-        if !(value as f32).is_finite() || !set(&key, value) {
+        if !set(&key, value) {
             return Err(unsupported_error(
                 vm,
                 &format!("obj.effect({name:?}, {key:?})"),
@@ -2657,6 +2647,17 @@ fn project_object(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> Result<(), L
         set_table_field(vm, obj, key, Value::Float(1.0))?;
     }
     set_table_field(vm, state, "projected", Value::Bool(true))
+}
+
+// Unknown dimensions (including text and cache buffers) aren't an empty object.
+fn empty_object(vm: &mut Vm, state: Gc<Table>) -> bool {
+    match field(vm, state, "resource") {
+        Value::Table(r) if read_string(vm, r, "kind").as_deref() == Some("buffer") => false,
+        Value::Table(r) => ["width", "height"]
+            .iter()
+            .any(|k| read_number(vm, r, k) == Some(0.0)),
+        _ => !matches!(field(vm, state, "has_input"), Value::Bool(true)),
+    }
 }
 
 /// `obj.effect([name, param, value, …])`.
@@ -2688,6 +2689,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
+    // Classic returns before inspecting any tracks on an empty image. In
+    // particular, a diagonal computed from 0/0 never gets applied to a layer.
+    if mapping.effect_id == "diagonal_clipping" && empty_object(vm, state) {
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
     let (Value::Int(frame), Value::Float(time)) =
         (vm.nat_upval(function, 1), vm.nat_upval(function, 2))
     else {
@@ -2695,19 +2702,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     };
     if mapping.effect_id == "vibration" {
         let mut vibration = vibration::Vibration::default();
-        effect_parameters(vm, function, arguments, &name, |k, v| vibration.set(k, v))?;
+        effect_parameters(vm, function, arguments, &name, |k, v| {
+            (v as f32).is_finite() && vibration.set(k, v)
+        })?;
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
         let obj = obj_table(vm, state)?;
-        // Unknown dimensions are not an empty image. Do not trigger a
-        // pixel retry just to change the offsets of the next draw.
-        let empty = match field(vm, state, "resource") {
-            Value::Table(r) if read_string(vm, r, "kind").as_deref() == Some("buffer") => false,
-            Value::Table(r) => ["width", "height"]
-                .iter()
-                .any(|k| read_number(vm, r, k) == Some(0.0)),
-            _ => !matches!(field(vm, state, "has_input"), Value::Bool(true)),
-        };
-        if !empty {
+        if !empty_object(vm, state) {
             for (key, delta) in ["ox", "oy", "oz"]
                 .into_iter()
                 .zip(vibration.offsets(frame as i32))
@@ -4036,6 +4036,37 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_clip_converts_integer_and_scaled_tracks_before_clamping() {
+        let script = "effect('斜向裁剪'); \
+            effect('斜めクリッピング','中心X',2.5,'中心Y',-3.5,'角度',-36.89,'幅',-1.5,'ぼかし',0.5); \
+            effect('Diagonal clipping','centerX',0/0,'centerY',1/0,'angle',0/0,'width',1/0,'blur',-1/0); \
+            effect('斜向裁剪','中心X',2001,'中心Y',-2001,'角度',3601,'宽',2001,'模糊',2001)";
+        let output = evaluate_script_animation(script, &context(), &Default::default()).unwrap();
+        assert_eq!(
+            output.effects,
+            [
+                ([0.0, 0.0], 0.0, 0.0, 1.0),
+                ([2.0, -4.0], -36.8, -2.0, 0.0),
+                ([-2000.0; 2], 0.0, -2000.0, 0.0),
+                ([2000.0, -2000.0], 3600.0, 2000.0, 2000.0),
+            ]
+            .map(
+                |(center, angle, width, blur)| ScriptEffectCall::LayerFilter(
+                    ScriptFilter::DiagonalClip {
+                        center,
+                        angle,
+                        width,
+                        blur
+                    }
+                )
+            )
+        );
+        for bad in ["effect('斜向裁剪','unknown',0/0)", "effect('振动','X',0/0)"] {
+            assert!(evaluate_script_animation(bad, &context(), &Default::default()).is_err());
+        }
+    }
+
+    #[test]
     fn only_reads_of_unknown_animation_bounds_request_the_decoded_object() {
         let ctx = context();
         let plan = |body| evaluate_script_animation(body, &ctx, &Default::default());
@@ -4061,12 +4092,20 @@ mod tests {
         )
         .unwrap();
         evaluate("assert(obj.w==0 and obj.h==0)").unwrap();
+        let empty =
+            evaluate_script_animation_with_size(diagonal, &ctx, &Default::default(), (0, 0))
+                .unwrap();
+        assert!(empty.effects.is_empty() && empty.buffer_ops.is_empty());
         let known =
             evaluate_script_animation_with_size(diagonal, &ctx, &Default::default(), (8, 6))
                 .unwrap();
-        assert!(
-            matches!(known.effects.as_slice(), [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {angle,..})] if (*angle - 36.8699).abs()<0.0001)
-        );
+        assert!(matches!(
+            known.effects.as_slice(),
+            [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {
+                angle: 36.8,
+                ..
+            })]
+        ));
     }
 
     #[test]

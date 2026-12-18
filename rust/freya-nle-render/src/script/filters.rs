@@ -430,29 +430,29 @@ pub(super) fn apply(
             width,
             blur,
         } => {
-            let [nx, ny] = ScriptFilter::clip_normal(angle);
-            let x0 = 0.5 - w as f32 * 0.5 - center[0];
-            let y0 = 0.5 - h as f32 * 0.5 - center[1];
-            for (y, row) in image
-                .data_mut()
-                .chunks_exact_mut(4 * w as usize)
-                .enumerate()
-            {
-                let dy = (y0 + y as f32) * ny;
-                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let d = (x0 + x as f32) * nx + dy;
-                    let edge = if width == 0.0 {
-                        d
-                    } else {
-                        width.signum() * (width.abs() * 0.5 - d.abs())
+            let ([nx, ny], span) = crate::effects::diagonal_kernel(angle, blur);
+            let divisor = (span + 255) >> 8;
+            let [cx, cy] = center.map(|v| v.clamp(-2000.0, 2000.0) as i32);
+            let x0 = (w / 2) as i32 + cx;
+            let y0 = (h / 2) as i32 + cy;
+            let half = (width.clamp(-2000.0, 2000.0) as i32) << 15;
+            let pixels = image.data_mut().as_chunks_mut::<4>().0;
+            for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
+                let dy = (y as i32 - y0) * ny;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let d = (x as i32 - x0) * nx + dy;
+                    // Only the half-plane centres its feather on the line.
+                    // Both band modes fade inward from the retained side.
+                    let edge = match half {
+                        0 => d + span / 2,
+                        1.. => half - d.abs(),
+                        _ => d.abs() + half,
                     };
-                    let coverage = if blur > 0.0 {
-                        (0.5 + edge / blur).clamp(0.0, 1.0)
-                    } else {
-                        f32::from(edge >= 0.0)
-                    };
-                    for channel in pixel {
-                        *channel = (f32::from(*channel) * coverage).round() as u8;
+                    if edge <= 0 {
+                        *pixel = [0; 4];
+                    } else if edge < span {
+                        let phase = (edge * 16 / divisor) as usize;
+                        reduce_alpha(pixel, (alpha12(pixel) * FEATHER[phase]) >> 12);
                     }
                 }
             }
@@ -618,6 +618,13 @@ fn reduce_alpha(p: &mut [u8; 4], coverage: u32) {
     }
 }
 
+static FEATHER: std::sync::LazyLock<[u32; 4097]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|phase| {
+        let angle = phase as f64 * std::f64::consts::PI / 4096.0;
+        (2048.0 * (1.0 - angle.cos())) as u32
+    })
+});
+
 fn feather_rectangle(pixels: &mut [[u8; 4]], w: usize, rx: usize, ry: usize) {
     // ExEdit tabulates a half cosine in 12-bit steps. Combine the horizontal
     // and vertical losses as a distance, not a product of two opacities.
@@ -626,8 +633,7 @@ fn feather_rectangle(pixels: &mut [[u8; 4]], w: usize, rx: usize, ry: usize) {
             return 0;
         }
         let phase = 4096 - (r + 1 + d) * 4096 / (2 * r + 1);
-        let angle = phase as f64 * std::f64::consts::PI / 4096.0;
-        (2048.0 * (1.0 - angle.cos())) as u32
+        FEATHER[phase]
     };
     let horizontal: Vec<_> = (0..rx).map(|x| loss(rx, x)).collect();
     let h = pixels.len() / w;
