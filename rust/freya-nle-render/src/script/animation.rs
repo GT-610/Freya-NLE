@@ -7,7 +7,8 @@ use super::{
 use crate::TextRasterizer;
 use freya_nle_core::api::{AnimationRasterPlan, EvaluatedTransform};
 use freya_nle_core::exo::{
-    ScriptBufferTransfer, ScriptDrawBudget, ScriptDrawOutput, ScriptPixels, ScriptResource,
+    ScriptAnimationBatch, ScriptBufferTransfer, ScriptDrawBudget, ScriptDrawOutput, ScriptPixels,
+    ScriptResource,
 };
 use freya_nle_media::VideoFrame;
 use std::sync::Arc;
@@ -82,6 +83,20 @@ fn run_animation(
         rgba,
     });
     let budget = with_media(ScriptDrawBudget::for_raster());
+    let mut batch = ScriptAnimationBatch::default();
+    for seed in &plan.state_prefix {
+        if let Err(error) = seed
+            .script
+            .evaluate_animation_entry(&mut batch, &budget, seed.size)
+            && matches!(
+                &error,
+                freya_nle_core::exo::ScriptDrawError::Budget
+                    | freya_nle_core::exo::ScriptDrawError::InvalidInput
+            )
+        {
+            return Err(error.to_string());
+        }
+    }
     let mut remaining = MAX_BUFFER_BYTES;
     let mut delta = EvaluatedTransform::default();
     for step in &plan.scripts {
@@ -89,7 +104,14 @@ fn run_animation(
             .checked_sub(image.rgba.len())
             .ok_or("animation pixel budget exceeded")?;
         let script = &step.script;
-        let mut output = evaluate_with_frame(script, &budget, Some(image), text, backdrop)?;
+        let mut output = evaluate_with_frame(
+            script,
+            &budget,
+            Some(image),
+            text,
+            backdrop,
+            Some(&mut batch),
+        )?;
         let screen = (script.screen.0 as u32, script.screen.1 as u32);
         let implicit = output.implicit_draw.then(|| output.draws.pop()).flatten();
         if implicit.is_some() && !step.replay {

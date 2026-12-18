@@ -709,6 +709,7 @@ pub fn evaluate_script_layer(
         None,
         text,
         &mut ScriptFrameBuffer::default(),
+        None,
     )
 }
 
@@ -718,13 +719,22 @@ fn evaluate_with_frame(
     image: Option<Arc<ScriptPixels>>,
     text: &TextRasterizer,
     frame: &mut ScriptFrameBuffer<'_>,
+    mut batch: Option<&mut freya_nle_core::exo::ScriptAnimationBatch>,
 ) -> Result<ScriptDrawOutput, String> {
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     let mut object = None;
     let mut frames = Vec::new();
     let mut remaining = MAX_BUFFER_BYTES;
     loop {
-        let error = match plan.evaluate_raster(budget, image.clone(), object.clone(), &frames) {
+        let evaluation = if let Some(batch) = batch.as_deref_mut() {
+            let image = image
+                .clone()
+                .ok_or_else(|| "animation batch replay has no current image".to_owned())?;
+            plan.evaluate_animation_batch(batch, budget, image, object.clone(), &frames)
+        } else {
+            plan.evaluate_raster(budget, image.clone(), object.clone(), &frames)
+        };
+        let error = match evaluation {
             Err(ScriptDrawError::NeedsAudio) => {
                 let read = frame
                     .audio
@@ -856,7 +866,7 @@ pub fn rasterize_script_layer(
     frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<VideoFrame, String> {
     let budget = with_media(ScriptDrawBudget::for_raster());
-    let output = evaluate_with_frame(plan, &budget, None, text, frame)?;
+    let output = evaluate_with_frame(plan, &budget, None, text, frame, None)?;
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     let previous = frame.overlay.clone();
     let result = rasterize_with_frame(&output, screen, text, 0.0, frame);

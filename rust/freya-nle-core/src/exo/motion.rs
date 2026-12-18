@@ -158,8 +158,11 @@ const MODULE_LOADER: &str = r#"
     pcall, xpcall, newproxy, getfenv, setfenv = nil, nil, nil, nil, nil
     math.random, math.randomseed = _exedit_random, _exedit_randomseed
     _exedit_random, _exedit_randomseed = nil, nil
-    local loaded = { _G = _G, math = math, string = string, table = table }
-    local preload, loading, requests = {}, {}, 0
+    local previous = type(package) == 'table' and package or {}
+    local loaded = type(previous.loaded) == 'table' and previous.loaded or {}
+    local preload = type(previous.preload) == 'table' and previous.preload or {}
+    loaded._G, loaded.math, loaded.string, loaded.table = _G, math, string, table
+    local loading, requests = {}, 0
     package = { loaded = loaded, preload = preload, path = '', cpath = '' }
     loaded.package = package
     local function resolve(name)
@@ -206,6 +209,7 @@ const MODULE_LOADER: &str = r#"
         end }
         loaded.io = io
     end
+    return function() requests = 0 end
 "#;
 
 pub(super) fn install_module_loader(
@@ -213,7 +217,7 @@ pub(super) fn install_module_loader(
     search: [Option<&Path>; 2],
     encoding: Option<TextEncoding>,
     allow_probes: bool,
-) -> Result<(), LuaError> {
+) -> Result<Value, LuaError> {
     let search = search.map(|directory| {
         directory
             .and_then(Path::to_str)
@@ -228,8 +232,8 @@ pub(super) fn install_module_loader(
     if allow_probes {
         vm.set_global("_allow_module_probes", true)?;
     }
-    vm.eval_chunk(MODULE_LOADER, "ExEdit module setup")?;
-    Ok(())
+    let values = vm.eval_chunk(MODULE_LOADER, "ExEdit module setup")?;
+    Ok(values[0])
 }
 
 fn evaluate_frame(

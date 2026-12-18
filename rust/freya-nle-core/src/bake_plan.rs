@@ -297,7 +297,16 @@ pub struct RenderLayerPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationRasterPlan {
     pub scripts: Vec<AnimationStep>,
+    /// Earlier animation entries whose globals are inputs to the first
+    /// rasterized step. Their visual output is already represented by the plan.
+    pub state_prefix: Vec<AnimationStateStep>,
     group: [f64; 16],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationStateStep {
+    pub script: ScriptRenderPlan,
+    pub size: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +376,17 @@ pub struct ScriptRenderPlan {
 }
 
 impl ScriptRenderPlan {
+    /// Rebuild a previously evaluated entry's Lua globals before animation
+    /// raster replay. Its visual output is already represented in the plan.
+    pub fn evaluate_animation_entry(
+        &self,
+        batch: &mut crate::exo::ScriptAnimationBatch,
+        budget: &crate::exo::ScriptDrawBudget,
+        size: Option<(u32, u32)>,
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        batch.evaluate(&self.body, &self.context(), budget, size)
+    }
+
     /// Worker replay: the initial animation, a later object read, and the
     /// composited screen at each frame read are distinct pixel sources.
     pub fn evaluate_raster(
@@ -389,6 +409,22 @@ impl ScriptRenderPlan {
             frames,
         };
         crate::exo::evaluate_with_rasters(&self.body, &context, budget, input, rasters)
+    }
+
+    /// Replay an animation entry inside the ordered Lua state used by its
+    /// animation prefix. `image` is the current object at this point in that
+    /// prefix; later pixel reads may also use the retry and frame snapshots.
+    pub fn evaluate_animation_batch(
+        &self,
+        batch: &mut crate::exo::ScriptAnimationBatch,
+        budget: &crate::exo::ScriptDrawBudget,
+        image: Arc<crate::exo::ScriptPixels>,
+        retry: Option<Arc<crate::exo::ScriptPixels>>,
+        frames: &[Arc<crate::exo::ScriptPixels>],
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        let mut context = self.context();
+        context.pixels = None;
+        batch.evaluate_with_image(&self.body, &context, budget, image, retry, frames)
     }
 
     /// A decoded animation starts with a live object, independently of the
@@ -2822,12 +2858,16 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
-    mut object_size: Option<(u32, u32)>,
+    object_size: Option<(u32, u32)>,
     make_script: impl Fn(&EvaluatedEffect) -> ScriptRenderPlan,
     budget: &crate::exo::ScriptDrawBudget,
 ) -> Option<Box<AnimationRasterPlan>> {
+    let mut batch = crate::exo::ScriptAnimationBatch::default();
     let mut scripts = Vec::new();
     let mut prefix = 0;
+    let mut evaluated = Vec::new();
+    let mut state_prefix = None;
+    let mut object_size = object_size;
     let original = std::mem::take(effects);
     effects.reserve(original.len());
     for effect in original {
@@ -2845,18 +2885,18 @@ fn apply_animation_scripts(
             continue;
         }
         let script = make_script(effect);
-        let output = match crate::exo::evaluate_script_frame(
-            &script.body,
-            &script.context(),
-            budget,
-            crate::exo::ScriptInput::Animation(object_size),
-        ) {
+        let input_size = object_size;
+        let context = script.context();
+        let output = match batch.evaluate(&script.body, &context, budget, object_size) {
             Ok(output) => output,
             Err(
                 crate::exo::ScriptDrawError::NeedsPixels { .. }
                 | crate::exo::ScriptDrawError::NeedsAudio
                 | crate::exo::ScriptDrawError::NeedsMedia,
             ) => {
+                if state_prefix.is_none() {
+                    state_prefix = Some(evaluated.clone());
+                }
                 // The decoded script may replace or resize the object.
                 object_size = None;
                 scripts.push(AnimationStep {
@@ -2866,9 +2906,28 @@ fn apply_animation_scripts(
                 prefix = scripts.len();
                 continue;
             }
-            Err(_) => continue,
+            Err(error) => {
+                if !matches!(
+                    error,
+                    crate::exo::ScriptDrawError::Budget | crate::exo::ScriptDrawError::InvalidInput
+                ) {
+                    evaluated.push(AnimationStateStep {
+                        script,
+                        size: input_size,
+                    });
+                }
+                continue;
+            }
         };
+        let prior = evaluated.clone();
+        evaluated.push(AnimationStateStep {
+            script: script.clone(),
+            size: input_size,
+        });
         if !output.draws.is_empty() || !output.buffer_ops.is_empty() {
+            if state_prefix.is_none() {
+                state_prefix = Some(prior);
+            }
             object_size = None;
             let passes = animation_draw_passes(effect.effect_index, &output);
             let replay = passes.is_some();
@@ -2894,6 +2953,9 @@ fn apply_animation_scripts(
             }
         }
         if effects.len() != before {
+            if state_prefix.is_none() {
+                state_prefix = Some(prior);
+            }
             scripts.push(AnimationStep {
                 script,
                 replay: true,
@@ -2904,6 +2966,7 @@ fn apply_animation_scripts(
     (prefix != 0).then(|| {
         Box::new(AnimationRasterPlan {
             scripts,
+            state_prefix: state_prefix.unwrap_or_default(),
             group: identity_matrix(),
         })
     })

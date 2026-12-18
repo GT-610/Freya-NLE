@@ -1282,6 +1282,44 @@ fn classic_flare_preserves_three_draws_and_two_distinct_blur_passes() {
 
 #[test]
 #[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_mobject_entries_share_coordinates_in_a_stack() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        freya_nle_core::exo::TextEncoding::from_legacy_code_page(936),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+         [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
+         [0.1]\n_name=动画效果\nname=点@Mobject\n\
+         [0.2]\n_name=动画效果\nname=接受@Mobject\ntrack0=2\ntrack1=300\n\
+         [0.3]\n_name=标准属性\nX=50\nY=20\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    assert_eq!(outcome.report.scripts, 2, "{:?}", outcome.report);
+    project.clips = outcome.clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    // The installed receiver reads the point entry's global coordinate. At
+    // zero distance it adds the full track0 strength (2) to Lua zoom (1).
+    assert_eq!(planner.evaluate(5).layers[0].transform.scale_percent, 300.0);
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
 fn classic_blinds_emit_four_ordered_negative_width_cuts() {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
