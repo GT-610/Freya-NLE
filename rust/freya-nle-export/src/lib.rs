@@ -1147,7 +1147,7 @@ mod tests {
                 green(row)
             );
         }
-        let mut decoder = freya_nle_media::VideoDecoder::open(&path).unwrap();
+        let mut decoder = freya_nle_media::VideoDecoder::open_local(&path).unwrap();
         let mut audio = freya_nle_media::AudioDecoder::open(&path, 48_000).unwrap();
         let encoded = audio.decode_range(0.0, 8000).unwrap();
         for frame in 0..4 {

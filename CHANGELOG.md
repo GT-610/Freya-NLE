@@ -31,6 +31,11 @@ All notable changes to Freya NLE are documented in this file.
     as signed mono PCM, a frequency spectrum or 1,024 Fourier bins. Files use
     the object's time and the source sample rate. Video exports share the
     same timeline mix block between script drawing and audio encoding.
+  - `load("movie", path[, time, alpha])` draws frames from local video files,
+    selecting the nearest source frame at object time or explicit seconds.
+    It reports frame dimensions and duration, and can keep a source alpha
+    channel. Distinct decoded frames are bounded per layer and cached across
+    pixel retries.
   - Animation effects can change the transform, filter the input, draw or
     edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
@@ -39,8 +44,8 @@ All notable changes to Freya NLE are documented in this file.
   - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded
     image before drawing or copying it. These CPU approximations run once per
     call; small filtered sprites allow up to 4,096 draws per frame. Other named
-    filters, non-affine or nonzero-depth quads, timed trackbar queries,
-    movie loading and native DLL calls are unsupported.
+    filters, non-affine or nonzero-depth quads, timed trackbar queries and
+    native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and

@@ -801,7 +801,9 @@ fn probe_script_entries(size: (u32, u32)) {
         // A preset that needs object pixels (including the sand preset) is
         // deferred to the worker, not an unsupported API or a completed draw.
         assert!(
-            unsupported_count <= 5 && !unsupported.contains_key("obj.getaudio"),
+            unsupported_count <= 4
+                && !unsupported.contains_key("obj.getaudio")
+                && !unsupported.contains_key("obj.load(\"movie\")"),
             "{unsupported:?}"
         );
         let (completed, draw_free, mutations, filtered) = match size {

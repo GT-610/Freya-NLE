@@ -1262,6 +1262,68 @@ mod tests {
         std::fs::write(path, wav).unwrap();
     }
 
+    fn write_y4m(path: PathBuf) {
+        let mut video = b"YUV4MPEG2 W4 H4 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for luma in [16_u8, 128, 235] {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend(std::iter::repeat_n(luma, 16));
+            video.extend(std::iter::repeat_n(128, 8));
+        }
+        std::fs::write(path, video).unwrap();
+    }
+
+    #[test]
+    fn script_movie_frames_follow_object_time_in_objects_and_animation_steps() {
+        use crate::PreviewPlanner;
+        use freya_nle_core::api::TimelineState;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        write_y4m(dir.path().join("levels.y4m"));
+        let doc = TimelineState::from_json(&serde_json::to_vec(&json!({
+            "version":3,"settings":{"width":32,"height":24,"fps":10,"sampleRate":48000},
+            "scenes":[{"id":1,"fps":10,"duration":5,"width":32,"height":24}],
+            "clips":[
+                {"id":1,"sceneId":1,"type":"aviutl_script","start":1,"duration":4,"layer":0,"effects":[
+                    {"id":"aviutl_script","params":{"scriptModuleDir":dir.path(),"scriptBody":
+                        "local d=obj.load('movie','levels.y4m'); assert(math.abs(d-.3)<0.00001 and obj.w==4 and obj.h==4); local r,g,b,a=getpixel(0,0,'rgb'); assert(a==255); load('figure','background',r*65536+g*256+b)"}}]},
+                {"id":2,"sceneId":1,"type":"rect","start":1,"duration":4,"layer":1,"effects":[
+                    {"id":"rect","params":{"sizeW":2,"sizeH":2}},
+                    {"id":"aviutl_anm_script","params":{"scriptModuleDir":dir.path(),"scriptBody":
+                        "local d=obj.load('movie','levels.y4m'); assert(math.abs(d-.3)<0.00001 and obj.w==4 and obj.h==4); local r=getpixel(0,0,'rgb'); obj.ox=r"}}]}
+            ]
+        })).unwrap()).unwrap().snapshot();
+        let (wake, ready) = std::sync::mpsc::channel();
+        let mut worker = MediaPreview::new(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let mut levels = Vec::new();
+        for frame in [1, 2, 3] {
+            let mut planner =
+                PreviewPlanner::with_media_directory(&doc, Some(dir.path().to_path_buf()));
+            let planned = planner.build(&doc, 1, frame).unwrap();
+            assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+            worker.request(planned.scene);
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let batch = worker.poll().unwrap();
+            assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+            let DecodedContent::Frame(image) = &batch.scene.layers[0].content else {
+                unreachable!()
+            };
+            let pixel = &image.rgba[..4];
+            assert!(pixel[0] == pixel[1] && pixel[1] == pixel[2] && pixel[3] == 255);
+            let level = image.rgba[0];
+            levels.push(level);
+            let other = &batch.scene.layers[1];
+            assert_eq!(other.transform.x, f32::from(level));
+        }
+        assert!(
+            levels[0] < 10 && levels[1] > 90 && levels[2] > 240,
+            "source levels: {levels:?}"
+        );
+    }
+
     #[test]
     fn script_audio_files_follow_object_time_and_keep_the_source_sample_rate() {
         use freya_nle_core::api::TimelineState;

@@ -177,7 +177,7 @@ fn local_media_input(path: &Path) -> Result<ffmpeg::format::context::Input, Medi
     options.set("protocol_whitelist", "file");
     options.set(
         "format_whitelist",
-        "wav,aiff,flac,ogg,mp3,aac,ac3,wv,ape,asf,avi,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpeg,mpegts,flv",
+        "wav,aiff,flac,ogg,mp3,aac,ac3,wv,ape,asf,avi,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpeg,mpegts,flv,yuv4mpegpipe",
     );
     Ok(ffmpeg::format::input_with_dictionary(path, options)?)
 }
@@ -514,12 +514,24 @@ pub struct VideoDecoder {
     last_frame: Option<VideoFrame>,
     cache: VecDeque<(i64, VideoFrame)>,
     cache_bytes: usize,
+    duration_seconds: Option<f64>,
 }
 
 impl VideoDecoder {
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         ffmpeg::init()?;
-        let input = ffmpeg::format::input(path)?;
+        Self::from_input(path.to_path_buf(), ffmpeg::format::input(path)?)
+    }
+
+    /// Open a script-selected local video without allowing network or playlist inputs.
+    pub fn open_local(path: &Path) -> Result<Self, MediaError> {
+        Self::from_input(path.canonicalize()?, local_media_input(path)?)
+    }
+
+    fn from_input(
+        path: PathBuf,
+        input: ffmpeg::format::context::Input,
+    ) -> Result<Self, MediaError> {
         let stream = input
             .streams()
             .best(Type::Video)
@@ -533,6 +545,15 @@ impl VideoDecoder {
         } else {
             stream_start as f64 * time_base
         };
+        let stream_seconds = if stream.duration() > 0 {
+            stream.duration() as f64 * time_base
+        } else if input.duration() > 0 {
+            input.duration() as f64 / 1_000_000.0
+        } else {
+            0.0
+        };
+        let duration_seconds =
+            (stream_seconds.is_finite() && stream_seconds > 0.0).then_some(stream_seconds);
         let frame_rate = stream.avg_frame_rate();
         let source_fps = if frame_rate.denominator() == 0 {
             0.0
@@ -551,7 +572,7 @@ impl VideoDecoder {
             Flags::BILINEAR,
         )?;
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             input,
             stream_index,
             time_base,
@@ -564,12 +585,40 @@ impl VideoDecoder {
             last_frame: None,
             cache: VecDeque::new(),
             cache_bytes: 0,
+            duration_seconds,
         })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.decoder.width(), self.decoder.height())
+    }
+
+    /// Presentation duration of the selected video stream, if the container
+    /// reports it. Frame selection uses the rounded source frame index.
+    pub fn duration_seconds(&self) -> Option<f64> {
+        self.duration_seconds
     }
 
     /// Returns the average source frame rate reported by the video stream.
     pub fn source_fps(&self) -> f64 {
         self.source_fps
+    }
+
+    pub fn decode_nearest(&mut self, seconds: f64) -> Result<VideoFrame, MediaError> {
+        if !self.source_fps.is_finite() || self.source_fps <= 0.0 {
+            return self.decode_at(seconds.max(0.0));
+        }
+        let mut index = (seconds.max(0.0) * self.source_fps + 0.5).floor();
+        if let Some(duration) = self.duration_seconds {
+            // Container durations can be a few ULPs above the last frame's
+            // end; do not invent an extra trailing frame from that rounding.
+            let last = (duration * self.source_fps - 1e-6).floor();
+            index = index.min(last.max(0.0));
+        }
+        // The threshold lies halfway between the previous frame and the
+        // selected one, so decode_at returns the first frame at or above it.
+        let threshold = ((index - 0.5).max(0.0) / self.source_fps).max(0.0);
+        self.decode_at(threshold)
     }
 
     pub fn decode_at(&mut self, timestamp_seconds: f64) -> Result<VideoFrame, MediaError> {
@@ -777,6 +826,39 @@ mod tests {
     }
 
     #[test]
+    fn local_video_selects_the_nearest_frame_and_keeps_its_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.y4m");
+        let mut video = b"YUV4MPEG2 W4 H4 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for luma in [16_u8, 128, 235] {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend(std::iter::repeat_n(luma, 16));
+            video.extend(std::iter::repeat_n(128, 8));
+        }
+        std::fs::write(&path, video).unwrap();
+        let mut decoder = VideoDecoder::open_local(&path).unwrap();
+        assert_eq!(decoder.dimensions(), (4, 4));
+        assert_eq!(decoder.source_fps(), 10.0);
+        assert!((decoder.duration_seconds().unwrap() - 0.3).abs() < 1e-6);
+        let mut seen = Vec::new();
+        // 0.05 is the midpoint: half up picks frame 1, just below picks 0.
+        for time in [0.049, 0.05, 0.149, 0.15, 0.9, 0.0] {
+            let frame = decoder
+                .decode_nearest(time)
+                .unwrap_or_else(|error| panic!("at {time}: {error:?}"));
+            assert_eq!((frame.width, frame.height), (4, 4));
+            assert!(frame.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            seen.push((time, frame.rgba[0]));
+        }
+        assert!(seen[0].1 < seen[1].1 && seen[3].1 > seen[0].1);
+        assert_eq!(seen[1].1, seen[2].1);
+        assert_eq!(seen[3].1, seen[4].1);
+        assert_eq!(seen[5].1, seen[0].1);
+        assert!(VideoDecoder::open_local(dir.path().join("levels.y4m").as_path()).is_ok());
+        assert!(VideoDecoder::open_local(Path::new("http://127.0.0.1/no.y4m")).is_err());
+    }
+
+    #[test]
     #[ignore = "requires an ffmpeg binary on PATH"]
     fn decodes_a_real_generated_video_when_ffmpeg_cli_is_available() {
         if Command::new("ffmpeg").arg("-version").output().is_err() {
@@ -820,6 +902,9 @@ mod tests {
         assert_eq!(decoder.decode_at(0.0).expect("frame is cached"), first);
         let later = decoder.decode_at(0.15).expect("later frame decodes");
         assert!(later.timestamp_seconds >= 0.1);
+        let mut local = VideoDecoder::open_local(&path).expect("script media policy allows mkv");
+        let nearest = local.decode_nearest(0.15).expect("nearest frame decodes");
+        assert_eq!(nearest.timestamp_seconds, later.timestamp_seconds);
         let rewound = decoder.decode_at(0.0).expect("backward request seeks");
         assert_eq!((rewound.width, rewound.height), (16, 8));
         assert_eq!(
