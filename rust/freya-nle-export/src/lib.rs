@@ -7,6 +7,7 @@ use freya_nle_core::api::{
     plan_export_progress, plan_image_sequence_export, plan_video_export,
 };
 pub use freya_nle_core::api::{ExportImageFormat, ExportProgressPlan};
+use freya_nle_core::exo::ScriptAudio;
 use freya_nle_media::{
     StillImageFormat, VideoEncoder, VideoEncoderConfig, VideoFrame,
     available_audio_encoders as media_audio_encoders,
@@ -167,6 +168,12 @@ struct ExportFrame {
 }
 
 enum WorkerCommand {
+    /// Mix before drawing so the visual scripts and encoder consume the same block.
+    Mix {
+        frame: i32,
+        sources: Vec<TimelineAudioSource>,
+        reply: Sender<Arc<ScriptAudio>>,
+    },
     Frame(ExportFrame),
     Cancel,
 }
@@ -279,8 +286,26 @@ impl ExportManager {
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        active.pending_audio = Some(resolve_audio_sources(audio_plans, project_path));
-        self.media_preview.request_fresh(scene);
+        let sources = resolve_audio_sources(audio_plans, project_path);
+        if matches!(active.job, ExportJob::Video { .. }) && scene.script_audio.is_some() {
+            let (reply, receiver) = mpsc::channel();
+            if active
+                .commands
+                .send(WorkerCommand::Mix {
+                    frame: active.next_frame,
+                    sources,
+                    reply,
+                })
+                .is_err()
+            {
+                self.fail_current_frame("Export audio worker stopped unexpectedly".into());
+                return;
+            }
+            self.media_preview.request_export(scene, receiver);
+        } else {
+            active.pending_audio = Some(sources);
+            self.media_preview.request_fresh(scene);
+        }
     }
 
     pub fn fail_current_frame(&mut self, message: String) {
@@ -681,6 +706,20 @@ fn encode_video_frames(
     // against the planner's length every few frames.
     let fps = audio_frame_rate(job_fps, config);
     let mut mixer = TimelineAudioMixer::default();
+    let mut mix = |frame: i32, sources: &[TimelineAudioSource]| {
+        let count = export_frame_samples(frame, config)? as usize;
+        mixer
+            .mix_frame_with_sample_count_and_plugin_block_size(
+                frame,
+                fps,
+                config.sample_rate,
+                count,
+                max_plugin_block_size,
+                sources,
+            )
+            .map_err(|error| format!("Encoder error: audio timing failed: {error:?}"))
+    };
+    let mut mixed = None;
     let mut next_frame = plan.start_frame;
     let timer = Instant::now();
     // Clip audio that could not be decoded or resampled. The frame still encodes
@@ -690,6 +729,22 @@ fn encode_video_frames(
     loop {
         match commands.recv() {
             Ok(WorkerCommand::Cancel) | Err(_) => return Err("Export cancelled".to_owned()),
+            Ok(WorkerCommand::Mix {
+                frame,
+                sources,
+                reply,
+            }) => {
+                if frame != next_frame || mixed.is_some() {
+                    return Err("Frame render error: unexpected audio request".into());
+                }
+                let block = mix(frame, &sources)?;
+                let audio = ScriptAudio::from_stereo(block.sample_rate, &block.samples)
+                    .ok_or("Encoder error: script audio block is too large")?;
+                // A script need not actually request the mix. The block is
+                // still due to the encoder, even if the receiver went away.
+                let _ = reply.send(Arc::new(audio));
+                mixed = Some(block);
+            }
             Ok(WorkerCommand::Frame(frame)) => {
                 if frame.timeline_frame != next_frame || frame.timeline_frame >= plan.end_frame {
                     return Err("Frame render error: unexpected export frame".to_owned());
@@ -699,20 +754,11 @@ fn encode_video_frames(
                     format!("Encoder error: failed to queue video frame: {error}")
                 })?;
                 let done = frame.timeline_frame - plan.start_frame + 1;
-                let samples_for_frame = export_frame_samples(frame.timeline_frame, config)?;
-                if samples_for_frame > 0 {
-                    let audio = mixer
-                        .mix_frame_with_sample_count_and_plugin_block_size(
-                            frame.timeline_frame,
-                            fps,
-                            config.sample_rate,
-                            samples_for_frame as usize,
-                            max_plugin_block_size,
-                            &frame.audio_sources,
-                        )
-                        .map_err(|error| {
-                            format!("Encoder error: audio timing failed: {error:?}")
-                        })?;
+                let audio = match mixed.take() {
+                    Some(block) => block,
+                    None => mix(frame.timeline_frame, &frame.audio_sources)?,
+                };
+                if !audio.samples.is_empty() {
                     for warning in &audio.errors {
                         // One bad clip repeats every frame; report each distinct
                         // problem once instead of thousands of times.
@@ -788,7 +834,7 @@ fn run_image_sequence_export(
     let timer = Instant::now();
     loop {
         match commands.recv() {
-            Ok(WorkerCommand::Cancel) | Err(_) => {
+            Ok(WorkerCommand::Cancel | WorkerCommand::Mix { .. }) | Err(_) => {
                 cleanup_image_sequence(&written, output_directory, created_directory);
                 return Err("Export cancelled".to_owned());
             }
@@ -1008,7 +1054,7 @@ mod tests {
                 "scenes": [{"id":1,"width":64,"height":64,"fps":24,"duration":4}],
                 "clips": [{"id":1,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":0,
                     "effects":[
-                        {"id":"aviutl_script","params":{"scriptBody":"assert(getinfo('saving')); obj.load('figure','\u5186',0xffffff,48)"}},
+                        {"id":"aviutl_script","params":{"scriptBody":"assert(getinfo('saving')); local n,r,p=getaudio(nil,'audiobuffer','pcm'); assert(n==2000 and r==48000 and p[2]==(obj.frame==1 and 0 or 16384)); obj.load('figure','\u5186',0xffffff,48)"}},
                         {"id":"aviutl_anm_script","params":{"scriptBody":"assert(getinfo('saving') and getpixel(32,32)==0xffffff); for y=24,39 do for x=8,23 do putpixel(x,y,0,0) end end"}},
                         {"id":"aviutl_anm_script","params":{"scriptBody":"assert(obj.getinfo('saving')); local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false); effect('Diagonal clipping','centerY',8,'blur',4); effect('Invert','flipY',obj.frame>=2)"}},
                         {"id":"aviutl_anm_script","params":{"scriptBody":"if obj.frame==1 then effect('Mirror','boundary',-64) end"}}
@@ -1016,7 +1062,9 @@ mod tests {
                     {"id":2,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":1,
                      "effects":[{"id":"aviutl_script","params":{"scriptBody":"assert(getinfo('saving')); load('framebuffer',24,24,16,16); if obj.frame~=1 then effect('Invert','luma',1,'chroma',1) end; draw(20,20)"}}]},
                     {"id":3,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":2,
-                     "effects":[{"id":"aviutl_script","params":{"scriptBody":"load('figure','square',0x0000ff,8); obj.ox=4000; if obj.frame~=1 then pixeloption('put','frm'); for y=0,11 do for x=0,11 do copypixel(x,y,4,4) end end end"}}]}]
+                     "effects":[{"id":"aviutl_script","params":{"scriptBody":"load('figure','square',0x0000ff,8); obj.ox=4000; local _,_,b=obj.getaudio(nil,'audiobuffer','spectrum',32); if b[30]>5000 then pixeloption('put','frm'); for y=0,11 do for x=0,11 do copypixel(x,y,4,4) end end end"}}]},
+                    {"id":4,"sceneId":1,"type":"audio","start":0,"duration":4,"layer":3,
+                     "effects":[{"id":"audio","params":{"source":"tone.wav"}}]}]
             }"#,
         ).unwrap().snapshot();
         let mut planner = PreviewPlanner::new(&document, None);
@@ -1028,6 +1076,22 @@ mod tests {
         let mut manager = ExportManager::new(device, queue, Arc::new(|| {}));
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("animation.mp4");
+        // Relative media resolves at export submission, not in the planner.
+        // Only frame 1 is silent, so its blue spectrum indicator must vanish.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(32036_u32.to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(48000_u32.to_le_bytes());
+        wav.extend(192000_u32.to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend(32000_u32.to_le_bytes());
+        for frame in 0..4 {
+            let tone = if frame == 1 { 0_i16 } else { 16384 };
+            for sample in [0, tone, 0, -tone].repeat(500) {
+                wav.extend(sample.to_le_bytes().repeat(2));
+            }
+        }
+        fs::write(temp.path().join("tone.wav"), wav).unwrap();
         let project = ExportProject {
             width: 64,
             height: 64,
@@ -1053,7 +1117,7 @@ mod tests {
             if let Some(request) = manager.next_frame_request() {
                 let plan = planner.build(&document, 1, request.frame).unwrap();
                 assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
-                manager.submit_scene(plan.scene, Vec::new(), None);
+                manager.submit_scene(plan.scene, plan.audio, Some(&path));
             }
             if let Some(result) = manager.poll().into_iter().find_map(|event| match event {
                 ExportEvent::Finished(result) => Some(result),
@@ -1084,6 +1148,19 @@ mod tests {
             );
         }
         let mut decoder = freya_nle_media::VideoDecoder::open(&path).unwrap();
+        let mut audio = freya_nle_media::AudioDecoder::open(&path, 48_000).unwrap();
+        let encoded = audio.decode_range(0.0, 8000).unwrap();
+        for frame in 0..4 {
+            let start = (frame * 2000 + 750) * 2;
+            let peak = encoded.samples[start..start + 1000]
+                .iter()
+                .fold(0.0_f32, |p, x| p.max(x.abs()));
+            assert_eq!(
+                peak > 0.1,
+                frame != 1,
+                "frame {frame}: encoded audio peak {peak}"
+            );
+        }
         // The empty middle frame must neither restore the source nor retain
         // the preceding red frame in the export compositor.
         let empty = decoder.decode_at(1.0 / 24.0).unwrap();

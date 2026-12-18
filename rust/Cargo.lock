@@ -1866,11 +1866,13 @@ dependencies = [
 name = "freya-nle-preview"
 version = "0.8.3"
 dependencies = [
+ "freya-nle-audio",
  "freya-nle-core",
  "freya-nle-media",
  "freya-nle-render",
  "pollster",
  "serde_json",
+ "tempfile",
  "wgpu",
 ]
 

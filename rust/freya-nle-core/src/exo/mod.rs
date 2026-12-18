@@ -26,9 +26,9 @@ pub(crate) use draw::{
     evaluate_with_rasters,
 };
 pub use draw::{
-    MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_DIMENSION, Pixel as ScriptPixel, ScriptBaseValues,
-    ScriptBlend, ScriptBufferOp, ScriptBufferRequest, ScriptBufferTransfer, ScriptCamera,
-    ScriptCurve, ScriptDraw, ScriptDrawBudget, ScriptDrawContext, ScriptDrawError,
+    MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_DIMENSION, Pixel as ScriptPixel, ScriptAudio,
+    ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest, ScriptBufferTransfer,
+    ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget, ScriptDrawContext, ScriptDrawError,
     ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall, ScriptEffectValue, ScriptFont,
     ScriptOptions, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform, Yc as ScriptYc,
     evaluate_script_animation, evaluate_script_animation_with_size, evaluate_script_draw,

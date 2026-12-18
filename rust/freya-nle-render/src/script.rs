@@ -16,7 +16,7 @@
 use freya_nle_core::api::ScriptRenderPlan;
 use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
-    ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
+    ScriptAudio, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
     ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptPixels, ScriptQuad,
     ScriptResource, ScriptTransform,
 };
@@ -97,6 +97,7 @@ impl Error for ScriptRasterError {}
 #[derive(Default)]
 pub struct ScriptFrameBuffer<'a> {
     capture: Option<&'a mut dyn FnMut() -> Result<ScriptPixels, String>>,
+    audio: Option<&'a mut dyn FnMut() -> Result<Arc<ScriptAudio>, String>>,
     pixels: Option<ScriptPixels>,
     overlay: Option<Arc<VideoFrame>>,
 }
@@ -107,6 +108,15 @@ impl<'a> ScriptFrameBuffer<'a> {
             capture: Some(capture),
             ..Default::default()
         }
+    }
+
+    /// Only a real `getaudio` request should cause a timeline decode.
+    pub fn with_audio(
+        mut self,
+        audio: &'a mut dyn FnMut() -> Result<Arc<ScriptAudio>, String>,
+    ) -> Self {
+        self.audio = Some(audio);
+        self
     }
 
     pub fn captured(&self) -> bool {
@@ -655,6 +665,16 @@ fn evaluate_with_frame(
     let mut remaining = MAX_BUFFER_BYTES;
     loop {
         let error = match plan.evaluate_raster(budget, image.clone(), object.clone(), &frames) {
+            Err(ScriptDrawError::NeedsAudio) => {
+                let read = frame
+                    .audio
+                    .as_mut()
+                    .ok_or_else(|| ScriptDrawError::NeedsAudio.to_string())?;
+                if !budget.supply_audio(read()?) {
+                    return Err("script requested timeline audio twice".into());
+                }
+                continue;
+            }
             Err(error @ ScriptDrawError::NeedsPixels { .. }) => error,
             result => return result.map_err(|e| e.to_string()),
         };
@@ -1673,6 +1693,45 @@ mod tests {
             camera: None,
             pixels: None,
         }
+    }
+
+    #[test]
+    fn audio_is_lazy_and_survives_object_and_screen_retries() {
+        let text = text_rasterizer();
+        let mut calls = 0;
+        let mut audio = || {
+            calls += 1;
+            Ok(Arc::new(
+                ScriptAudio::from_stereo(48_000, &[0.25, 0.25]).unwrap(),
+            ))
+        };
+        let mut capture = || {
+            Ok(ScriptPixels {
+                width: 16,
+                height: 16,
+                rgba: [0, 255, 0, 255].repeat(256),
+            })
+        };
+        let mut frame = ScriptFrameBuffer::new(&mut capture).with_audio(&mut audio);
+        let unused = script_plan(
+            "if false then getaudio(nil,'audiobuffer','pcm') end; load('figure','background',0)",
+        );
+        rasterize_script_layer(&unused, &text, &mut frame).unwrap();
+        let plan = script_plan(
+            r#"
+            local n,rate,pcm=getaudio(nil,'audiobuffer','pcm')
+            assert(n==1 and pcm[1]==8192)
+            load('figure','background',0x123456)
+            assert(getpixel(4,4)==0x123456)
+            pixeloption('get','frm'); assert(getpixel(4,4)==0x00ff00)
+            local count,_,bins=obj.getaudio(nil,'audiobuffer','fourier')
+            assert(count==1024 and bins[1]==24576)
+            load('figure','background',bins[1]+pcm[1])
+        "#,
+        );
+        let rendered = rasterize_script_layer(&plan, &text, &mut frame).unwrap();
+        assert_eq!(pixel(&rendered, 8, 8), [0, 128, 0, 255]);
+        assert_eq!(calls, 1);
     }
 
     #[test]

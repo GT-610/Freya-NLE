@@ -1,5 +1,5 @@
 use crate::decode::{
-    DecodeKind, PreviewContent, PreviewScene, PreviewSource, frame_buffer_scene,
+    DecodeKind, PreviewContent, PreviewScene, PreviewSource, ScriptAudioPlan, frame_buffer_scene,
     upper_object_mask_scene,
 };
 use freya_nle_core::api::{
@@ -141,7 +141,7 @@ impl PreviewPlanner {
         let mut stack = vec![scene_id];
         let mut warnings = Vec::new();
         let root_key = scene_instance_key(0, scene_id, scene_id);
-        let scene = self.build_scene(
+        let mut scene = self.build_scene(
             document,
             scene_id,
             frame,
@@ -150,6 +150,33 @@ impl PreviewPlanner {
             &mut warnings,
         )?;
         let audio = self.build_audio_segments(document, scene_id, frame, root_key, &mut warnings);
+        // One root mix for the whole tree. A module can call getaudio without
+        // that name appearing anywhere in the object's own script body.
+        if scene.has_scripts() {
+            let fps = document.scenes.iter().find(|s| s.id == scene_id)?.fps;
+            let sources = audio
+                .iter()
+                .filter_map(|plan| {
+                    let path = resolve_project_path(
+                        self.project_directory.as_deref(),
+                        plan.source_path.as_deref()?,
+                    );
+                    Some(freya_nle_audio::TimelineAudioSource {
+                        path,
+                        plan: plan.clone(),
+                    })
+                })
+                .collect();
+            scene.script_audio = Some(
+                ScriptAudioPlan {
+                    frame,
+                    fps,
+                    sample_rate: document.settings.sample_rate.max(1) as u32,
+                    sources,
+                }
+                .into(),
+            );
+        }
         Some(PlannedPreview {
             scene,
             audio,
@@ -605,6 +632,7 @@ impl PreviewPlanner {
         }
         Some(PreviewScene {
             instance_key,
+            script_audio: None,
             width,
             height,
             camera,

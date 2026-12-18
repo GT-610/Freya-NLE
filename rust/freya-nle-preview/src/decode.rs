@@ -1,8 +1,9 @@
+use freya_nle_audio::{TimelineAudioMixer, TimelineAudioSource};
 use freya_nle_core::api::{
     AnimationRasterPlan, CameraRenderPlan, MediaPlaybackPlan, ProceduralObjectRenderPlan,
     ScriptRenderPlan, ShapeRenderPlan, TextRenderPlan,
 };
-use freya_nle_core::exo::{MAX_SCRIPT_DIMENSION, ScriptPixels};
+use freya_nle_core::exo::{MAX_SCRIPT_DIMENSION, ScriptAudio, ScriptPixels};
 use freya_nle_media::{VideoDecoder, VideoFrame, decode_image};
 use freya_nle_render::{
     BlendMode, LayerCrop, LayerTransform, ScriptFrameBuffer, TextRasterizer, VisualEffect,
@@ -57,11 +58,64 @@ pub enum PreviewContent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewScene {
     pub instance_key: u64,
+    /// Root timeline input, shared by nested layers, masks and frame buffers.
+    pub script_audio: Option<Arc<ScriptAudioPlan>>,
     pub width: u32,
     pub height: u32,
     pub camera: Option<CameraRenderPlan>,
     pub opaque_background: bool,
     pub layers: Vec<PreviewSource>,
+}
+
+impl PreviewScene {
+    pub(crate) fn has_scripts(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.animation.is_some()
+                || layer.mask.as_ref().is_some_and(|mask| mask.has_scripts())
+                || match &layer.content {
+                    PreviewContent::Script { .. } => true,
+                    PreviewContent::Scene { scene } => scene.has_scripts(),
+                    _ => false,
+                }
+        })
+    }
+}
+
+/// Kept in scene equality so editing a sound clip refreshes a stationary image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAudioPlan {
+    pub(crate) frame: i32,
+    pub(crate) fps: f64,
+    pub(crate) sample_rate: u32,
+    pub(crate) sources: Vec<TimelineAudioSource>,
+}
+
+impl ScriptAudioPlan {
+    fn mix(&self, mixer: &mut TimelineAudioMixer) -> Result<Arc<ScriptAudio>, String> {
+        let rate = self.sample_rate;
+        let boundary = |f: f64| (f * f64::from(rate) / self.fps).floor();
+        let frame = f64::from(self.frame);
+        let samples = boundary(frame + 1.0) - boundary(frame);
+        if !(1..=192_000).contains(&rate)
+            || !(0.0..=ScriptAudio::MAX_SAMPLES as f64).contains(&samples)
+        {
+            return Err("invalid script audio timing".into());
+        }
+        let block = mixer
+            .mix_frame_with_sample_count_and_plugin_block_size(
+                self.frame,
+                self.fps,
+                rate,
+                samples as usize,
+                1024,
+                &self.sources,
+            )
+            .map_err(|error| format!("script audio timing: {error:?}"))?;
+        // As in playback, a missing stream silences that track, not the mix.
+        ScriptAudio::from_stereo(rate, &block.samples)
+            .map(Arc::new)
+            .ok_or_else(|| "invalid script mix block".into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +421,7 @@ fn hash_procedural_plan(plan: &ProceduralObjectRenderPlan, hasher: &mut DefaultH
 struct DecodeRequest {
     generation: u64,
     scene: PreviewScene,
+    export_audio: Option<std::sync::mpsc::Receiver<Arc<ScriptAudio>>>,
 }
 
 struct DecodeQueue {
@@ -516,6 +571,7 @@ pub fn frame_buffer_scene(
 ) -> PreviewScene {
     PreviewScene {
         instance_key,
+        script_audio: None,
         width,
         height,
         camera,
@@ -552,6 +608,7 @@ pub fn upper_object_mask_scene(
     source.mask = None;
     Some(PreviewScene {
         instance_key,
+        script_audio: None,
         width,
         height,
         camera,
@@ -618,11 +675,30 @@ impl MediaPreview {
     }
 
     pub fn request_fresh(&mut self, scene: PreviewScene) {
+        self.submit(scene, None);
+    }
+
+    /// Use the encoder's own mix, including its exact audio clock and plugin
+    /// history. Only the decode worker waits for it, and only on first use.
+    pub fn request_export(
+        &mut self,
+        scene: PreviewScene,
+        audio: std::sync::mpsc::Receiver<Arc<ScriptAudio>>,
+    ) {
+        self.submit(scene, Some(audio));
+    }
+
+    fn submit(
+        &mut self,
+        scene: PreviewScene,
+        export_audio: Option<std::sync::mpsc::Receiver<Arc<ScriptAudio>>>,
+    ) {
         self.requested = Some(scene.clone());
         self.generation = self.generation.wrapping_add(1);
         self.request_queue.submit(DecodeRequest {
             generation: self.generation,
             scene,
+            export_audio,
         });
     }
 
@@ -680,6 +756,7 @@ fn run_worker(
     let mut videos = HashMap::<PathBuf, VideoDecoder>::new();
     let mut images = ImageCache::default();
     let mut native_canvases = HashMap::<(u32, u32), Arc<VideoFrame>>::new();
+    let mut mixer = TimelineAudioMixer::default();
     let text = TextRasterizer::new();
     while let Some(work) = queue.take() {
         let (request, image_budget) = match work {
@@ -687,6 +764,7 @@ fn run_worker(
                 videos.clear();
                 images.clear();
                 native_canvases.clear();
+                mixer = TimelineAudioMixer::default();
                 continue;
             }
             DecodeWork::Frame(request, budget) => (request, budget),
@@ -696,6 +774,22 @@ fn run_worker(
         videos.retain(|path, _| active_videos.contains(path));
         images.set_budget(image_budget);
         let mut errors = Vec::new();
+        let plan = request.scene.script_audio.clone();
+        let audio = std::cell::OnceCell::new();
+        let mut read_audio = || {
+            audio
+                .get_or_init(|| {
+                    if let Some(receiver) = &request.export_audio {
+                        return receiver
+                            .recv()
+                            .map_err(|_| "export audio unavailable".to_owned());
+                    }
+                    plan.as_ref()
+                        .ok_or("no timeline audio plan")?
+                        .mix(&mut mixer)
+                })
+                .clone()
+        };
         let scene = decode_with_capture(
             request.scene,
             &mut videos,
@@ -703,7 +797,10 @@ fn run_worker(
             &mut native_canvases,
             &text,
             &mut errors,
-            capture,
+            &mut FrameReaders {
+                capture,
+                audio: &mut read_audio,
+            },
         );
         let batch = PreviewBatch {
             generation: request.generation,
@@ -795,6 +892,11 @@ impl ImageCache {
     }
 }
 
+struct FrameReaders<'a> {
+    capture: &'a mut CaptureFrame<'a>,
+    audio: &'a mut dyn FnMut() -> Result<Arc<ScriptAudio>, String>,
+}
+
 fn decode_with_capture(
     scene: PreviewScene,
     videos: &mut HashMap<PathBuf, VideoDecoder>,
@@ -802,7 +904,7 @@ fn decode_with_capture(
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
     errors: &mut Vec<String>,
-    capture: &mut CaptureFrame<'_>,
+    readers: &mut FrameReaders<'_>,
 ) -> DecodedScene {
     let mut prefix = DecodedScene {
         instance_key: scene.instance_key,
@@ -836,7 +938,7 @@ fn decode_with_capture(
                     native_canvases,
                     text,
                     errors,
-                    capture,
+                    readers,
                 )))
             }
             content => {
@@ -846,7 +948,7 @@ fn decode_with_capture(
                         .iter()
                         .any(|l| l.timeline_layer < timeline_layer)
                     {
-                        return capture(&prefix, timeline_layer);
+                        return (readers.capture)(&prefix, timeline_layer);
                     }
                     // An empty frame is opaque black, not the preview's UI clear colour.
                     let (width, height) = (prefix.width, prefix.height);
@@ -860,7 +962,7 @@ fn decode_with_capture(
                         rgba: [0, 0, 0, 255].repeat((width * height) as usize),
                     })
                 };
-                let mut backdrop = ScriptFrameBuffer::new(&mut read);
+                let mut backdrop = ScriptFrameBuffer::new(&mut read).with_audio(readers.audio);
                 let result = match &content {
                     PreviewContent::Script { plan } => {
                         rasterize_script_layer(plan, text, &mut backdrop).map(Arc::new)
@@ -967,7 +1069,7 @@ fn decode_with_capture(
                     native_canvases,
                     text,
                     errors,
-                    capture,
+                    readers,
                 ))
             }),
             effects,
@@ -1095,13 +1197,17 @@ mod tests {
             native_canvases,
             text,
             errors,
-            &mut no_capture,
+            &mut FrameReaders {
+                capture: &mut no_capture,
+                audio: &mut || Err("unexpected audio request".into()),
+            },
         )
     }
 
     fn empty_scene() -> PreviewScene {
         PreviewScene {
             instance_key: 1,
+            script_audio: None,
             width: 1,
             height: 1,
             camera: None,
@@ -1145,6 +1251,71 @@ mod tests {
         )
         .layers
         .remove(0)
+    }
+
+    #[test]
+    fn script_audio_uses_timeline_position_volume_and_mute_across_the_scene_tree() {
+        use freya_nle_core::api::TimelineState;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        // Two stereo frames at 30 fps. Frame 0 is silent and frame 1 is a
+        // quarter-rate sine. The script starts at 1, not at the sound's start.
+        let bytes = 3200_u32 * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        wav.extend(48000_u32.to_le_bytes());
+        wav.extend(192000_u32.to_le_bytes());
+        wav.extend(b"\x04\0\x10\0data");
+        wav.extend(bytes.to_le_bytes());
+        wav.resize(wav.len() + 1600 * 4, 0);
+        for sample in [0_i16, 16384, 0, -16384].repeat(400) {
+            wav.extend(sample.to_le_bytes().repeat(2));
+        }
+        std::fs::write(dir.path().join("tone.wav"), wav).unwrap();
+        let (wake, ready) = std::sync::mpsc::channel();
+        let mut worker = MediaPreview::new(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        for mute in [false, true, false] {
+            let doc = TimelineState::from_json(&serde_json::to_vec(&json!({
+                "version":3,"settings":{"width":32,"height":24,"fps":30,"sampleRate":48000},
+                "scenes":[{"id":1,"fps":30,"duration":4,"width":32,"height":24},{"id":2,"fps":60,"duration":4,"width":32,"height":24}],
+                "clips":[
+                    {"id":1,"sceneId":1,"type":"audio","duration":3,"layer":0,"effects":[{"id":"audio","params":{"source":"tone.wav","volume":0.5,"mute":mute}}]},
+                    {"id":2,"sceneId":1,"type":"aviutl_script","start":1,"duration":2,"layer":1,"effects":[
+                        {"id":"aviutl_script","params":{"scriptBody":"local n,r,t=getaudio(nil,'audiobuffer','pcm'); assert(n==1600 and r==48000 and obj.frame==0); load('figure','background',t[2])"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"local b={}; assert(obj.getaudio(b,'audiobuffer','fourier')==1024); obj.ox=b[513]/1024"}}]},
+                    {"id":3,"sceneId":1,"type":"scene","start":1,"duration":2,"layer":2,"effects":[{"id":"scene","params":{"targetSceneId":2}}]},
+                    {"id":4,"sceneId":2,"type":"rect","duration":4,"layer":0,"effects":[{"id":"rect","params":{"sizeW":4,"sizeH":4}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"local n,rate,p=getaudio(nil,'audiobuffer','pcm'); assert(n==1600 and rate==48000); obj.oy=p[2]/1024"}}]}
+                ]
+            })).unwrap()).unwrap().snapshot();
+            let mut planner =
+                crate::PreviewPlanner::with_media_directory(&doc, Some(dir.path().to_path_buf()));
+            let planned = planner.build(&doc, 1, 1).unwrap();
+            assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+            assert_eq!(
+                planned.scene.script_audio.as_ref().unwrap().sources[0].path,
+                dir.path().join("tone.wav")
+            );
+            worker.request(planned.scene);
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let batch = worker.poll().unwrap();
+            assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+            let layers = &batch.scene.layers;
+            let DecodedContent::Frame(image) = &layers[0].content else {
+                unreachable!()
+            };
+            assert_eq!(&image.rgba[..4], &[0, if mute { 0 } else { 32 }, 0, 255]);
+            assert_eq!(layers[0].transform.x, if mute { 0. } else { 12. });
+            let DecodedContent::Scene(child) = &layers[1].content else {
+                unreachable!()
+            };
+            assert_eq!(child.layers[0].transform.y, if mute { 0. } else { 8. });
+        }
     }
 
     #[test]
@@ -1544,11 +1715,14 @@ mod tests {
             &mut HashMap::new(),
             &TextRasterizer::new(),
             &mut errors,
-            &mut |prefix, before| {
-                assert_eq!(before, 1);
-                assert_eq!(prefix.layers.len(), 1);
-                calls += 1;
-                Err("readback failed".into())
+            &mut FrameReaders {
+                audio: &mut || Err("unexpected audio request".into()),
+                capture: &mut |prefix, before| {
+                    assert_eq!(before, 1);
+                    assert_eq!(prefix.layers.len(), 1);
+                    calls += 1;
+                    Err("readback failed".into())
+                },
             },
         );
         assert_eq!(calls, 1);
@@ -2335,6 +2509,7 @@ mod tests {
     fn a_script_layer_decodes_to_its_draws_and_reports_its_script_by_name() {
         let scene = PreviewScene {
             instance_key: 1,
+            script_audio: None,
             width: 100,
             height: 100,
             camera: None,
@@ -2512,6 +2687,7 @@ mod tests {
     fn a_failing_script_reports_the_clip_and_keeps_the_frame_empty() {
         let scene = PreviewScene {
             instance_key: 1,
+            script_audio: None,
             width: 64,
             height: 64,
             camera: None,
@@ -2617,11 +2793,13 @@ mod tests {
         queue.submit(DecodeRequest {
             generation: 1,
             scene: empty_scene(),
+            export_audio: None,
         });
         queue.clear();
         queue.submit(DecodeRequest {
             generation: 2,
             scene: empty_scene(),
+            export_audio: None,
         });
         assert!(matches!(queue.take(), Some(DecodeWork::Reset)));
         assert!(matches!(
@@ -2633,6 +2811,7 @@ mod tests {
         queue.submit(DecodeRequest {
             generation: 3,
             scene: empty_scene(),
+            export_audio: None,
         });
         assert!(matches!(queue.take(), Some(DecodeWork::Frame(_, 1234))));
         queue.stop();
@@ -2781,6 +2960,7 @@ mod tests {
         let mut preview = MediaPreview::new(Arc::new(|| {}));
         let scene = PreviewScene {
             instance_key: 1,
+            script_audio: None,
             width: 64,
             height: 64,
             camera: None,
@@ -2801,8 +2981,10 @@ mod tests {
         let queue = DecodeQueue::new();
         queue.submit(DecodeRequest {
             generation: 1,
+            export_audio: None,
             scene: PreviewScene {
                 instance_key: 1,
+                script_audio: None,
                 width: 1,
                 height: 1,
                 camera: None,
@@ -2812,8 +2994,10 @@ mod tests {
         });
         queue.submit(DecodeRequest {
             generation: 2,
+            export_audio: None,
             scene: PreviewScene {
                 instance_key: 2,
+                script_audio: None,
                 width: 1,
                 height: 1,
                 camera: None,
@@ -2835,6 +3019,7 @@ mod tests {
         let mut preview = MediaPreview::new(Arc::new(|| {}));
         let scene = PreviewScene {
             instance_key: 1,
+            script_audio: None,
             width: 1,
             height: 1,
             camera: None,
@@ -2858,6 +3043,7 @@ mod tests {
         let mut preview = MediaPreview::new(Arc::new(|| {}));
         let scene = PreviewScene {
             instance_key: 1,
+            script_audio: None,
             width: 1,
             height: 1,
             camera: None,
@@ -2945,6 +3131,7 @@ mod tests {
     fn nested_preview_decodes_leaf_layers_into_the_scene_tree() {
         let root = PreviewScene {
             instance_key: 11,
+            script_audio: None,
             width: 1280,
             height: 720,
             camera: None,
@@ -2955,6 +3142,7 @@ mod tests {
                 content: PreviewContent::Scene {
                     scene: Box::new(PreviewScene {
                         instance_key: 22,
+                        script_audio: None,
                         width: 640,
                         height: 360,
                         camera: None,

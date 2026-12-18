@@ -27,6 +27,9 @@ All notable changes to Freya NLE are documented in this file.
     composite of earlier layers and preceding draws. Single-pixel reads and
     writes select the object or frame independently. Frame writes stay in
     screen coordinates, including in scaled previews and video exports.
+  - `getaudio` reads the current timeline mix (`audiobuffer`) as signed mono
+    PCM, a frequency spectrum or 1,024 Fourier bins. Video exports use the
+    same mix block for script drawing and audio encoding.
   - Animation effects can change the transform, filter the input, draw or
     edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
@@ -36,7 +39,7 @@ All notable changes to Freya NLE are documented in this file.
     image before drawing or copying it. These CPU approximations run once per
     call; small filtered sprites allow up to 4,096 draws per frame. Other named
     filters, non-affine or nonzero-depth quads, timed trackbar queries,
-    movie loading, audio reads and native DLL calls are unsupported.
+    movie loading, separate audio files and native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and

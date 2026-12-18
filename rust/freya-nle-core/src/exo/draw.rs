@@ -44,9 +44,11 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod audio;
 mod frame;
 mod pixel;
 mod vibration;
+pub use audio::ScriptAudio;
 pub use pixel::{Pixel, Yc};
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
@@ -89,14 +91,12 @@ const UNSUPPORTED_MARKER: &str = "unsupported:";
 pub struct ScriptDrawBudget {
     instructions: Cell<i64>,
     image_decoder: Option<ImageDecoder>,
+    audio: std::cell::OnceCell<Arc<ScriptAudio>>,
 }
 
 impl Default for ScriptDrawBudget {
     fn default() -> Self {
-        Self {
-            instructions: Cell::new(DEFAULT_INSTRUCTION_BUDGET),
-            image_decoder: None,
-        }
+        Self::new(DEFAULT_INSTRUCTION_BUDGET)
     }
 }
 
@@ -111,7 +111,13 @@ impl ScriptDrawBudget {
         Self {
             instructions: Cell::new(instructions),
             image_decoder: None,
+            audio: Default::default(),
         }
+    }
+
+    /// Supply the mix once for this frame, including any object and screen retries.
+    pub fn supply_audio(&self, audio: Arc<ScriptAudio>) -> bool {
+        self.audio.set(audio).is_ok()
     }
 
     /// Let the preview supply its media decoder. Plan-only evaluation can
@@ -148,6 +154,8 @@ pub enum ScriptDrawError {
         /// these ordered operations instead of rasterizing a single resource.
         buffer: Option<Box<ScriptBufferRequest>>,
     },
+    /// The script asked for timeline audio before the host supplied a mix block.
+    NeedsAudio,
     /// The script raised a Lua error; the message is the error text.
     Runtime(String),
 }
@@ -166,6 +174,7 @@ impl std::fmt::Display for ScriptDrawError {
             Self::NeedsPixels { .. } => {
                 formatter.write_str("the script needs the object's pixel data")
             }
+            Self::NeedsAudio => formatter.write_str("the script needs the timeline audio"),
             Self::Runtime(message) => formatter.write_str(message),
         }
     }
@@ -928,15 +937,7 @@ pub(crate) fn evaluate_with_rasters(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(
-        &mut vm,
-        body,
-        context,
-        search,
-        budget.image_decoder,
-        input,
-        rasters,
-    );
+    let output = run_frame(&mut vm, body, context, search, budget, input, rasters);
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
     if left <= 0 {
@@ -952,7 +953,7 @@ fn run_frame(
     body: &str,
     context: &ScriptDrawContext<'_>,
     search: [Option<&Path>; 2],
-    decoder: Option<ImageDecoder>,
+    host: &ScriptDrawBudget,
     input: Input,
     rasters: RasterInputs<'_>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
@@ -971,7 +972,11 @@ fn run_frame(
         budget,
     ));
     set_table_field(vm, state, "frame_pixels", pixels).map_err(|e| runtime_error(vm, &e))?;
-    if let Some(decoder) = decoder {
+    if let Some(audio) = host.audio.get() {
+        let value = vm.create_userdata(audio::Mix(Arc::clone(audio)));
+        set_table_field(vm, state, "audio", value).map_err(|e| runtime_error(vm, &e))?;
+    }
+    if let Some(decoder) = host.image_decoder {
         let value = vm.create_userdata(decoder);
         set_table_field(vm, state, "decoder", value).map_err(|e| runtime_error(vm, &e))?;
     }
@@ -1059,6 +1064,7 @@ fn run_frame(
         "getpixeldata",
         "putpixeldata",
         "pixeloption",
+        "getaudio",
         "rand",
     ]
     .into_iter()
@@ -1088,6 +1094,11 @@ fn run_frame(
     };
     charge_source(vm, body.len()).map_err(|error| runtime_error(vm, &error))?;
     if let Err(error) = vm.eval_chunk(source.as_deref().unwrap_or(body), "ExEdit custom object") {
+        if vm.error_text(&error) == audio::REQUEST
+            && matches!(field(vm, state, "needs_audio"), Value::Bool(true))
+        {
+            return Err(ScriptDrawError::NeedsAudio);
+        }
         if vm.error_text(&error) == FRAME_REQUEST_MARKER {
             let mut prefix = collect_output(vm, state, obj, false)?;
             prefix.buffer_ops.push(ScriptBufferOp {
@@ -1181,9 +1192,8 @@ fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
         .build()
 }
 
-const STUBS: [&str; 7] = [
+const STUBS: [&str; 6] = [
     "mes",
-    "getaudio",
     "getfont",
     "multiobject",
     "setregion",
@@ -1240,6 +1250,7 @@ fn build_obj_table(
             Value::Int(context.frame.into()),
         ]),
     );
+    let getaudio = vm.native_with(audio::getaudio, Box::new([state_arg]));
 
     // Collect every non-constant entry before the builder borrows the VM.
     let param = context.param.map(|param| Value::Str(vm.intern_str(param)));
@@ -1377,7 +1388,8 @@ fn build_obj_table(
         .with("getinfo", getinfo)
         .with("getvalue", getvalue)
         .with("getoption", getoption)
-        .with("rand", rand);
+        .with("rand", rand)
+        .with("getaudio", getaudio);
     if let Some(param) = param {
         builder = builder.with("param", param);
     }
@@ -5850,12 +5862,75 @@ mod tests {
     }
 
     #[test]
+    fn getaudio_requests_a_mix_and_returns_samples_in_lua_order() {
+        let body = r#"
+            assert(getaudio == obj.getaudio)
+            local t = {[4]=77}
+            local n,rate,other = getaudio(t,'audiobuffer','pcm',3)
+            assert(n==3 and rate==44100 and other==nil)
+            assert(t[0]==nil and t[1]==-1 and t[2]==32767 and t[3]==-32768 and t[4]==77)
+            local count,hz,buf = obj.getaudio(nil,'audiobuffer','pcm')
+            assert(count==4 and hz==rate and #buf==4 and buf[4]==8192)
+            buf[1] = 42
+            assert(select(3, getaudio(nil,'audiobuffer','pcm',1))[1]==-1)
+            assert(select('#',getaudio(nil,'audiobuffer','pcm',0))==0)
+        "#;
+        assert_eq!(evaluate(body), Err(ScriptDrawError::NeedsAudio));
+        assert!(matches!(
+            evaluate("error('needs-audio')"),
+            Err(ScriptDrawError::Runtime(_))
+        ));
+        let samples = [-3.0 / 32768.0, 0.0, 2.0, 2.0, -2.0, -2.0, 0.5, 0.0];
+        let audio = Arc::new(ScriptAudio::from_stereo(44_100, &samples).unwrap());
+        let budget = ScriptDrawBudget::default();
+        assert!(budget.supply_audio(audio.clone()));
+        assert!(!budget.supply_audio(audio));
+        evaluate_script_draw(body, &context(), &budget).unwrap();
+    }
+
+    #[test]
+    fn getaudio_repeats_short_blocks_and_scales_a_quarter_rate_tone() {
+        let audio =
+            ScriptAudio::from_stereo(48_000, &[0., 0., 0.5, 0.5, 0., 0., -0.5, -0.5]).unwrap();
+        let budget = ScriptDrawBudget::default();
+        budget.supply_audio(Arc::new(audio));
+        evaluate_script_draw(
+            r#"
+            local n, rate, bins = getaudio(nil,'audiobuffer','fourier',1)
+            assert(n==1024 and #bins==n and rate==48000)
+            for i=1,n do assert(bins[i]==(i==513 and 24576 or 0)) end
+            local s = {}
+            assert(obj.getaudio(s,'audiobuffer','spectrum',32)==32)
+            assert(s[29]==1225 and s[30]==9804 and s[31]==1225 and s[32]==0)
+            local size, hz, bands = getaudio(nil,'audiobuffer','spectrum',5000)
+            assert(size==1024 and #bands==size and hz==rate)
+            assert(bands[919]==math.floor((9*12256+16*9192+14*6128+12*3064)/81))
+        "#,
+            &context(),
+            &budget,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn getaudio_native_work_is_charged_even_for_small_tables() {
+        let budget = ScriptDrawBudget::new(30_000);
+        let audio = ScriptAudio::from_stereo(48_000, &[0.; 8]).unwrap();
+        budget.supply_audio(Arc::new(audio));
+        let body = "for i=1,100 do getaudio({},'audiobuffer','spectrum',1) end";
+        assert_eq!(
+            evaluate_script_draw(body, &context(), &budget),
+            Err(ScriptDrawError::Budget)
+        );
+    }
+
+    #[test]
     fn unsupported_apis_fail_the_evaluation_instead_of_inventing_values() {
         for body in [
             "obj.load(\"text.layout\",\"x\")",
             "obj.mes(\"hello\")",
             "mes('hello')",
-            "getaudio()",
+            "getfont()",
         ] {
             let error = evaluate(body).unwrap_err();
             assert!(
