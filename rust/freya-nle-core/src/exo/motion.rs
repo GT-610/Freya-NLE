@@ -158,10 +158,8 @@ const MODULE_LOADER: &str = r#"
     pcall, xpcall, newproxy, getfenv, setfenv = nil, nil, nil, nil, nil
     math.random, math.randomseed = _exedit_random, _exedit_randomseed
     _exedit_random, _exedit_randomseed = nil, nil
-    local previous = type(package) == 'table' and package or {}
-    local loaded = type(previous.loaded) == 'table' and previous.loaded or {}
-    local preload = type(previous.preload) == 'table' and previous.preload or {}
-    loaded._G, loaded.math, loaded.string, loaded.table = _G, math, string, table
+    local loaded = { _G = _G, math = math, string = string, table = table }
+    local preload = {}
     local loading, requests = {}, 0
     package = { loaded = loaded, preload = preload, path = '', cpath = '' }
     loaded.package = package
@@ -209,15 +207,20 @@ const MODULE_LOADER: &str = r#"
         end }
         loaded.io = io
     end
-    return function() requests = 0 end
+    -- A module may cache require or pcall. Switch their shared upvalues,
+    -- not just the globals, and discard the previous entry's failed loads.
+    local probe, pkg = pcall, package
+    return function(reader)
+        read_module, loading, requests = reader, {}, 0
+        require, pcall, package = required, probe, pkg
+    end
 "#;
 
-pub(super) fn install_module_loader(
+pub(super) fn module_reader(
     vm: &mut Vm,
     search: [Option<&Path>; 2],
     encoding: Option<TextEncoding>,
-    allow_probes: bool,
-) -> Result<Value, LuaError> {
+) -> Value {
     let search = search.map(|directory| {
         directory
             .and_then(Path::to_str)
@@ -227,7 +230,15 @@ pub(super) fn install_module_loader(
     let code_page = encoding
         .and_then(TextEncoding::legacy_code_page)
         .map_or(Value::Nil, Value::Int);
-    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
+    vm.native_with(read_module, Box::new([local, root, code_page]))
+}
+
+/// Bootstrap a fresh VM once. Only the host receives the entry-switch closure.
+pub(super) fn install_module_loader(
+    vm: &mut Vm,
+    loader: Value,
+    allow_probes: bool,
+) -> Result<Value, LuaError> {
     vm.set_global("_read_motion_module", loader)?;
     if allow_probes {
         vm.set_global("_allow_module_probes", true)?;
@@ -246,7 +257,8 @@ fn evaluate_frame(
 ) -> Result<f64, MotionError> {
     super::globals::install(vm, frame, context.duration, random)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
-    install_module_loader(vm, search, context.module_encoding, false)
+    let reader = module_reader(vm, search, context.module_encoding);
+    install_module_loader(vm, reader, false)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
 
     let getpoint = vm.native_with(

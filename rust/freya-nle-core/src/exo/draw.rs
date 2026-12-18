@@ -6,8 +6,8 @@
 //! and emits draws with `obj.draw`. This module runs such a script once, for one frame,
 //! and returns the draw list it produced instead of drawing anything itself.
 //!
-//! An animation planning stack can share Lua globals and modules between successful
-//! entries. Standalone evaluations and raster retries use a fresh VM. Every call gets
+//! An animation stack shares Lua globals and modules within an object frame.
+//! Standalone evaluations use a fresh VM. Every call gets
 //! fresh object state and an instruction allowance drawn from the batch budget.
 //! `require` is restricted to the script's own directory and the package's script root
 //! (two roots in ExEdit's own `package.path` template).
@@ -34,7 +34,7 @@
 //! with positive squeezing horizontally, and `obj.frame`/`obj.time` are object-relative.
 
 use super::encoding::TextEncoding;
-use super::motion::{charge_source, install_module_loader};
+use super::motion::{charge_source, install_module_loader, module_reader};
 use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
@@ -917,21 +917,14 @@ impl ScriptAnimationBatch {
         budget: &ScriptDrawBudget,
         size: Option<(u32, u32)>,
     ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-        let result = evaluate_inner(
+        evaluate_inner(
             body,
             context,
             budget,
             Input::Animation(size),
             RasterInputs::default(),
             Some(self),
-        );
-        if matches!(
-            result,
-            Err(ScriptDrawError::InvalidInput | ScriptDrawError::Budget)
-        ) {
-            self.cached = None;
-        }
-        result
+        )
     }
 
     pub fn evaluate_with_image(
@@ -943,7 +936,7 @@ impl ScriptAnimationBatch {
         retry: Option<Arc<ScriptPixels>>,
         frames: &[Arc<ScriptPixels>],
     ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-        let result = evaluate_inner(
+        evaluate_inner(
             body,
             context,
             budget,
@@ -953,14 +946,7 @@ impl ScriptAnimationBatch {
                 frames,
             },
             Some(self),
-        );
-        if matches!(
-            result,
-            Err(ScriptDrawError::InvalidInput | ScriptDrawError::Budget)
-        ) {
-            self.cached = None;
-        }
-        result
+        )
     }
 }
 
@@ -1003,8 +989,10 @@ fn evaluate_inner(
     budget: &ScriptDrawBudget,
     input: Input,
     rasters: RasterInputs<'_>,
-    batch: Option<&mut ScriptAnimationBatch>,
+    mut batch: Option<&mut ScriptAnimationBatch>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    // Take ownership before validation: every early return discards the VM.
+    let cached = batch.as_deref_mut().and_then(|b| b.cached.take());
     if matches!(&input, Input::Decoded(p) if !p.is_empty() && !p.valid())
         || rasters
             .object
@@ -1044,79 +1032,40 @@ fn evaluate_inner(
         frame: context.frame,
         duration: context.totalframe,
     };
-    let (output, left) = if let Some(batch) = batch {
-        if batch
-            .cached
-            .as_ref()
-            .is_some_and(|cached| cached.scope != scope)
-        {
-            batch.cached = None;
-        }
-        if let Some(cached) = &mut batch.cached {
-            let vm = &mut cached.vm;
+    let (mut vm, dispatch) = match cached.filter(|cached| cached.scope == scope) {
+        Some(cached) => {
+            let mut vm = cached.vm;
             vm.set_instr_budget(Some(allowance));
-            let output = setup_entry(vm, context).and_then(|_| {
-                run_frame(
-                    vm,
-                    body,
-                    context,
-                    budget,
-                    input,
-                    rasters,
-                    Some(cached.dispatch),
-                )
-            });
-            (output, vm.instr_budget_remaining().unwrap_or(0))
-        } else {
-            let mut vm = new_frame_vm(allowance);
-            match configure_frame_vm(&mut vm, &scope) {
-                Ok(()) => {}
-                Err(error) => {
-                    budget.charge(allowance - vm.instr_budget_remaining().unwrap_or(0).max(0));
-                    return Err(error);
-                }
-            }
-            if let Err(error) = setup_entry(&mut vm, context) {
-                budget.charge(allowance - vm.instr_budget_remaining().unwrap_or(0).max(0));
-                return Err(error);
-            }
-            let dispatch = vm.new_table().build();
-            vm.pin_host(Value::Table(dispatch));
-            let output = run_frame(
-                &mut vm,
-                body,
-                context,
-                budget,
-                input,
-                rasters,
-                Some(dispatch),
-            );
-            let left = vm.instr_budget_remaining().unwrap_or(0);
-            if !matches!(
-                output,
-                Err(ScriptDrawError::Budget | ScriptDrawError::InvalidInput)
-            ) && left > 0
-            {
-                batch.cached = Some(AnimationVm {
-                    scope,
-                    vm,
-                    dispatch,
-                });
-            }
-            (output, left)
+            vm.set_memory_cap(Some(MEMORY_CAP));
+            (vm, Some(cached.dispatch))
         }
-    } else {
-        let mut vm = new_frame_vm(allowance);
-        let output = configure_frame_vm(&mut vm, &scope)
-            .and_then(|_| setup_entry(&mut vm, context))
-            .and_then(|_| run_frame(&mut vm, body, context, budget, input, rasters, None));
-        (output, vm.instr_budget_remaining().unwrap_or(0))
+        None => (new_frame_vm(allowance), None),
     };
+    let (output, active) = match setup_entry(&mut vm, context, dispatch, batch.is_some()) {
+        Ok(dispatch) => (
+            run_frame(&mut vm, body, context, budget, input, rasters, dispatch),
+            dispatch,
+        ),
+        Err(error) => (Err(runtime_error(&mut vm, &error)), None),
+    };
+    let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
-    if left <= 0 {
+    if left <= 0 || vm.memory_used() > MEMORY_CAP {
         // A spent budget is the dominant fact: even a script that "finished" right at
         // the edge cannot be trusted to do so on the next frame.
         return Err(ScriptDrawError::Budget);
+    }
+    if let (Some(batch), Some(dispatch)) = (batch, active)
+        && !matches!(
+            output,
+            Err(ScriptDrawError::InvalidInput | ScriptDrawError::Budget)
+        )
+    {
+        batch.cached = Some(AnimationVm {
+            scope,
+            vm,
+            dispatch,
+        });
     }
     output
 }
@@ -1135,36 +1084,35 @@ fn new_frame_vm(allowance: i64) -> Vm {
     vm
 }
 
-fn configure_frame_vm(vm: &mut Vm, scope: &AnimationScope) -> Result<(), ScriptDrawError> {
-    super::globals::install(vm, scope.frame, scope.duration, Default::default())
-        .map_err(|error| runtime_error(vm, &error))
-        .map(|_| ())
-}
-
-fn install_entry_module_loader(
+fn setup_entry(
     vm: &mut Vm,
     context: &ScriptDrawContext<'_>,
-) -> Result<Value, LuaError> {
+    dispatch: Option<Gc<Table>>,
+    shared: bool,
+) -> Result<Option<Gc<Table>>, LuaError> {
     // Module files are canonicalized before the containment check in the native
     // loader. Keep the roots canonical too: on macOS, for example, `temp_dir()`
     // commonly yields `/tmp` while canonical paths resolve below `/private/tmp`.
     let directories = [context.module_dir, context.module_root]
         .map(|directory| directory.and_then(|path| path.canonicalize().ok()));
     let [local, root] = directories.each_ref().map(Option::as_deref);
-    install_module_loader(
+    let reader = module_reader(
         vm,
         [local, root.filter(|&root| Some(root) != local)],
         context.module_encoding,
-        true,
-    )
-}
-
-fn setup_entry(vm: &mut Vm, context: &ScriptDrawContext<'_>) -> Result<(), ScriptDrawError> {
-    let reset =
-        install_entry_module_loader(vm, context).map_err(|error| runtime_error(vm, &error))?;
-    vm.call_value(reset, &[])
-        .map(|_| ())
-        .map_err(|error| runtime_error(vm, &error))
+    );
+    if let Some(dispatch) = dispatch {
+        let reset = field(vm, dispatch, "reset_modules");
+        vm.call_value(reset, &[reader])?;
+        return Ok(Some(dispatch));
+    }
+    super::globals::install(vm, context.frame, context.totalframe, Default::default())?;
+    let reset = install_module_loader(vm, reader, true)?;
+    Ok(shared.then(|| {
+        let dispatch = vm.new_table().with("reset_modules", reset).build();
+        vm.pin_host(Value::Table(dispatch));
+        dispatch
+    }))
 }
 
 fn run_frame(
@@ -6656,6 +6604,103 @@ mod tests {
             &ScriptDrawBudget::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn animation_batch_keeps_one_random_stream_and_resets_on_scope_changes() {
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        let mut ctx = context();
+        let first = "assert(not saved and math.random(0,32766)==41); saved=package";
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+        batch
+            .evaluate(
+                "assert(math.random(0,32766)==18467 and package==saved); math.randomseed(0)",
+                &ctx,
+                &budget,
+                None,
+            )
+            .unwrap();
+        batch
+            .evaluate("assert(math.random(0,32766)==38)", &ctx, &budget, None)
+            .unwrap();
+        ctx.frame += 1;
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+        ctx.object_id += 1;
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+        ctx.totalframe += 1;
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+    }
+
+    #[test]
+    fn animation_batch_discards_invalid_or_exhausted_state_but_clears_failed_imports() {
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        let ctx = context();
+        let failed = "package.preload.helper=function() error('broken') end; require('helper')";
+        assert!(matches!(
+            batch.evaluate(failed, &ctx, &budget, None),
+            Err(ScriptDrawError::Runtime(_))
+        ));
+        batch.evaluate("package.preload.helper=function() return 5 end; saved=require('helper'); assert(saved==5)", &ctx, &budget, None).unwrap();
+        let invalid = ScriptDrawContext {
+            fps: 0.,
+            ..context()
+        };
+        assert_eq!(
+            batch.evaluate("", &invalid, &budget, None),
+            Err(ScriptDrawError::InvalidInput)
+        );
+        let fresh = "assert(not saved and not package.loaded.helper); saved=1";
+        batch.evaluate(fresh, &ctx, &budget, None).unwrap();
+        assert_eq!(
+            batch.evaluate(
+                "while true do end",
+                &ctx,
+                &ScriptDrawBudget::new(1024),
+                None
+            ),
+            Err(ScriptDrawError::Budget)
+        );
+        batch.evaluate(fresh, &ctx, &budget, None).unwrap();
+    }
+
+    #[test]
+    fn animation_batch_uses_current_module_roots_even_for_cached_require() {
+        let dir = std::env::temp_dir().join(format!("freya-draw-roots-{}", std::process::id()));
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(dir.join("probe.lua"), b"return 1").unwrap();
+        std::fs::write(other.join("probe.lua"), b"return 2").unwrap();
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        let mut ctx = context();
+        ctx.module_dir = Some(&dir);
+        batch.evaluate(
+            "saved=require; assert(saved('probe')==1); package.preload.shared=function() return 9 end; \
+             for i=1,7 do assert(not pcall(require,'absent')) end",
+            &ctx, &budget, None,
+        ).unwrap();
+        ctx.module_dir = Some(&other);
+        batch
+            .evaluate(
+                "assert(require('probe')==1); package.loaded.probe=nil; \
+             assert(saved('probe')==2 and require('shared')==9); \
+             for i=1,6 do assert(not pcall(saved,'absent')) end",
+                &ctx,
+                &budget,
+                None,
+            )
+            .unwrap();
+        ctx.module_dir = None;
+        batch
+            .evaluate(
+                "package.loaded.probe=nil; assert(not pcall(saved,'probe'))",
+                &ctx,
+                &budget,
+                None,
+            )
+            .unwrap();
     }
 
     #[test]
