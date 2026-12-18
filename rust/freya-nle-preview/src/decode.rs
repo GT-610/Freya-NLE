@@ -461,6 +461,8 @@ pub struct DecodedLayer {
     pub cache_key: u64,
     /// True only when this layer actually sampled earlier timeline layers.
     pub reads_frame: bool,
+    /// Direct frame writes bypass the object's effects, transform and camera.
+    pub screen_space: bool,
     pub timeline_layer: i32,
     pub transform: LayerTransform,
     pub blend_mode: BlendMode,
@@ -468,6 +470,30 @@ pub struct DecodedLayer {
     pub mask: Option<Box<DecodedScene>>,
     pub effects: Vec<VisualEffect>,
     pub content: DecodedContent,
+}
+
+impl DecodedLayer {
+    fn screen_pixels(
+        key: u64,
+        timeline_layer: i32,
+        frame: Arc<VideoFrame>,
+        reads_frame: bool,
+    ) -> Self {
+        let mut stamp = DefaultHasher::new();
+        (key, "frm", frame.width, frame.height, &frame.rgba).hash(&mut stamp);
+        Self {
+            cache_key: stamp.finish(),
+            reads_frame,
+            screen_space: true,
+            timeline_layer,
+            transform: LayerTransform::default(),
+            blend_mode: BlendMode::Normal,
+            crop: LayerCrop::default(),
+            mask: None,
+            effects: Vec::new(),
+            content: DecodedContent::Frame(frame),
+        }
+    }
 }
 
 pub struct DecodedScene {
@@ -849,6 +875,7 @@ fn decode_with_capture(
                     }
                 };
                 reads_frame = backdrop.captured();
+                let mut empty = false;
                 if let Some((plan, passes)) = &animation {
                     let size = match &content {
                         PreviewContent::Shape { plan, .. } => {
@@ -863,7 +890,10 @@ fn decode_with_capture(
                         text,
                         &mut backdrop,
                     ) {
-                        Ok(None) => continue,
+                        Ok(None) => {
+                            reads_frame = backdrop.captured();
+                            empty = true;
+                        }
                         Ok(Some((next, delta))) if *passes <= effects.len() => {
                             reads_frame = backdrop.captured();
                             frame = Arc::new(next);
@@ -891,6 +921,23 @@ fn decode_with_capture(
                         }
                     }
                 }
+                if let Some(overlay) = backdrop.into_overlay() {
+                    prefix.layers.push(DecodedLayer::screen_pixels(
+                        cache_key,
+                        timeline_layer,
+                        overlay,
+                        reads_frame,
+                    ));
+                    // The object must follow its own writes, even when no
+                    // readback was needed (e.g. direct replacement).
+                    if frame.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) && effects.is_empty()
+                    {
+                        empty = true;
+                    }
+                }
+                if empty {
+                    continue;
+                }
                 if animation.is_some() || matches!(content, PreviewContent::Script { .. }) {
                     // A module or image can change without changing the plan or
                     // presentation time. Stamp fresh decodes, not every repaint.
@@ -907,6 +954,7 @@ fn decode_with_capture(
         prefix.layers.push(DecodedLayer {
             cache_key,
             reads_frame,
+            screen_space: false,
             timeline_layer,
             transform,
             blend_mode,
@@ -1437,6 +1485,44 @@ mod tests {
     }
 
     #[test]
+    fn frame_writes_survive_an_empty_object_but_roll_back_on_animation_failure() {
+        let write = "pixeloption('put','frm'); copypixel(2,3,3,3)";
+        for (tail, success) in [
+            (
+                "pixeloption('get','frm'); assert(getpixel(2,3)==0xff0000); effect('Mirror','boundary',-64)",
+                true,
+            ),
+            (
+                "pixeloption('get','frm'); getpixel(1,1); error('stop after write')",
+                false,
+            ),
+        ] {
+            let mut errors = Vec::new();
+            let decoded = decode_scene(
+                animation_scene(&[write, tail]),
+                &mut HashMap::new(),
+                &mut ImageCache::default(),
+                &mut HashMap::new(),
+                &TextRasterizer::new(),
+                &mut errors,
+            );
+            assert_eq!(errors.is_empty(), success, "{errors:?}");
+            assert_eq!(decoded.layers.len(), 1);
+            let layer = &decoded.layers[0];
+            assert_eq!(layer.screen_space, success);
+            if success {
+                let DecodedContent::Frame(frame) = &layer.content else {
+                    unreachable!()
+                };
+                assert_eq!(frame.rgba.as_chunks::<4>().0[3 * 32 + 2], [255, 0, 0, 255]);
+            } else {
+                assert!(errors[0].contains("stop after write"), "{errors:?}");
+                assert_eq!(layer.transform.x, 10.);
+            }
+        }
+    }
+
+    #[test]
     fn frame_reads_are_lazy_and_failed_animation_reads_keep_the_source() {
         let mut scene = animation_scene(&["copybuffer('obj','frm'); assert(getpixel(0,0)==0)"]);
         let mut errors = Vec::new();
@@ -1492,7 +1578,12 @@ mod tests {
                     {"id":"aviutl_script","params":{"scriptBody":"copybuffer('tmp','frm'); load('tmp',24,8,8,8); assert(getpixel(3,3)==(obj.frame==0 and 0xff0000 or 0x00ff00)); effect('Invert','luma',1,'chroma',1)"}}]},
                 {"id":3,"sceneId":1,"type":"rect","duration":30,"layer":2,"effects":[
                     {"id":"rect","params":{"sizeW":4,"sizeH":4,"color":"#000000"}},
-                    {"id":"aviutl_anm_script","params":{"scriptBody":"load('framebuffer',12,8,8,8); assert(obj.w==8 and obj.h==8); obj.ox=-10"}}]}
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"load('framebuffer',12,8,8,8); assert(obj.w==8 and obj.h==8); obj.ox=-10"}}]},
+                {"id":4,"sceneId":1,"type":"rect","duration":30,"layer":3,"effects":[
+                    {"id":"rect","params":{"sizeW":4,"sizeH":4,"color":"#0000ff"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"pixeloption('put','frm'); for y=10,13 do for x=20,23 do copypixel(x,y,1,1) end end; obj.ox=100; obj.alpha=0"}}]},
+                {"id":5,"sceneId":1,"type":"aviutl_script","duration":30,"layer":4,"effects":[
+                    {"id":"aviutl_script","params":{"scriptBody":"pixeloption('get','frm'); assert(getpixel(22,12)==0x0000ff); load('framebuffer',20,10,4,4); draw(14,0)"}}]}
             ]
         })).unwrap()).unwrap().snapshot();
         let mut planner = crate::PreviewPlanner::new(&document, None);
@@ -1520,8 +1611,9 @@ mod tests {
                     .iter()
                     .map(|l| l.reads_frame)
                     .collect::<Vec<_>>(),
-                [false, true, true]
+                [false, true, true, false, false, true]
             );
+            assert!(batch.scene.layers[3].screen_space);
             surface.compose(&batch.scene, batch.generation);
             let pixels = surface.read_rgba().unwrap();
             let pixel = |x: f32| {
@@ -1536,6 +1628,8 @@ mod tests {
             assert_eq!(pixel(26.), source);
             assert_eq!(pixel(16.), changed);
             assert_eq!(pixel(6.), changed);
+            assert_eq!(pixel(22.), [0, 0, 255, 255]);
+            assert_eq!(pixel(30.), [0, 0, 255, 255]);
         }
     }
 

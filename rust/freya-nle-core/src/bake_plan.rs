@@ -367,6 +367,30 @@ pub struct ScriptRenderPlan {
 }
 
 impl ScriptRenderPlan {
+    /// Worker replay: the initial animation, a later object read, and the
+    /// composited screen at each frame read are distinct pixel sources.
+    pub fn evaluate_raster(
+        &self,
+        budget: &crate::exo::ScriptDrawBudget,
+        image: Option<Arc<crate::exo::ScriptPixels>>,
+        retry: Option<Arc<crate::exo::ScriptPixels>>,
+        frames: &[Arc<crate::exo::ScriptPixels>],
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        let mut context = self.context();
+        if retry.is_some() || image.is_some() {
+            context.pixels = None;
+        }
+        let input = image.map_or(
+            crate::exo::ScriptInput::Custom,
+            crate::exo::ScriptInput::Decoded,
+        );
+        let rasters = crate::exo::RasterInputs {
+            object: retry,
+            frames,
+        };
+        crate::exo::evaluate_with_rasters(&self.body, &context, budget, input, rasters)
+    }
+
     /// A decoded animation starts with a live object, independently of the
     /// optional retry raster for a subsequent buffer read.
     pub fn evaluate_animation(
@@ -375,14 +399,7 @@ impl ScriptRenderPlan {
         image: Arc<crate::exo::ScriptPixels>,
         retry: Option<crate::exo::ScriptPixels>,
     ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
-        let mut context = self.context();
-        context.pixels = retry;
-        crate::exo::evaluate_script_frame(
-            &self.body,
-            &context,
-            budget,
-            crate::exo::ScriptInput::Decoded(image),
-        )
+        self.evaluate_raster(budget, Some(image), retry.map(Arc::new), &[])
     }
 
     /// Retry with an owned raster and preserve the actual Lua error, if any.
@@ -391,9 +408,7 @@ impl ScriptRenderPlan {
         budget: &crate::exo::ScriptDrawBudget,
         pixels: crate::exo::ScriptPixels,
     ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
-        let mut context = self.context();
-        context.pixels = Some(pixels);
-        crate::exo::evaluate_script_draw(&self.body, &context, budget)
+        self.evaluate_raster(budget, None, Some(Arc::new(pixels)), &[])
     }
 
     /// Runs the script for this frame in the shared sandbox.

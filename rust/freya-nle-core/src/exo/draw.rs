@@ -23,9 +23,9 @@
 //!   text, three in eight read `obj.w`/`obj.h` afterwards; those position differently.
 //! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
 //!   so their sequences can differ from the original project's.
-//! - Pixel reads ask the caller for one current-image raster. Writes snapshot
-//!   that raster for subsequent draws. Frame captures are ordered transfers: the
-//!   rasterizer supplies the composite, never the planning VM.
+//! - Single-pixel reads and writes independently target the object or screen.
+//!   One current-image raster and ordered screen snapshots come from the
+//!   rasterizer, never the planning VM. Bulk views always use the object.
 //!
 //! The obj field set and units come from ExEdit's Lua reference (`lua.txt`): rotations
 //! are degrees where 360 is one turn, `obj.alpha` is 0.0–1.0, `obj.aspect` is -1.0–1.0
@@ -44,6 +44,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod frame;
 mod pixel;
 mod vibration;
 pub use pixel::{Pixel, Yc};
@@ -79,6 +80,7 @@ const DEFAULT_INSTRUCTION_BUDGET: i64 = 2_000_000;
 const RASTER_INSTRUCTION_BUDGET: i64 = 8_000_000;
 /// Marker asking the caller to rasterize the object image and retry with pixel data.
 const PIXEL_REQUEST_MARKER: &str = "needs-pixels";
+const FRAME_REQUEST_MARKER: &str = "needs-frame-pixels";
 const UNSUPPORTED_MARKER: &str = "unsupported:";
 
 /// Instruction budget shared by every script evaluated in one batch, so a scene of
@@ -137,14 +139,13 @@ pub enum ScriptDrawError {
     InvalidInput,
     /// The script called an API this runtime does not carry; the message names it.
     Unsupported(String),
-    /// The script wants to read or write the current image's pixels. The resource the
-    /// script had loaded rides along, so the caller can rasterize exactly that and
-    /// retry with [`ScriptDrawContext::pixels`].
+    /// The script needs the current object or a composited frame. `frm` requests
+    /// are independent of the one object raster in [`ScriptDrawContext::pixels`].
     NeedsPixels {
         resource: Option<ScriptResource>,
         font: Box<ScriptFont>,
-        /// Present when the object image is a script buffer: the caller rebuilds it
-        /// from these ordered operations instead of rasterizing a single resource.
+        /// Present for a buffer or screen read. The caller rebuilds it from
+        /// these ordered operations instead of rasterizing a single resource.
         buffer: Option<Box<ScriptBufferRequest>>,
     },
     /// The script raised a Lua error; the message is the error text.
@@ -157,6 +158,11 @@ impl std::fmt::Display for ScriptDrawError {
             Self::Budget => formatter.write_str("script evaluation exceeded its work budget"),
             Self::InvalidInput => formatter.write_str("invalid or oversized script input"),
             Self::Unsupported(api) => write!(formatter, "{api} is not supported yet"),
+            Self::NeedsPixels {
+                buffer: Some(b), ..
+            } if b.name.as_ref() == "frm" => {
+                formatter.write_str("the script needs the composited frame's pixels")
+            }
             Self::NeedsPixels { .. } => {
                 formatter.write_str("the script needs the object's pixel data")
             }
@@ -727,8 +733,11 @@ pub struct ScriptBufferOp {
 pub enum ScriptBufferTransfer {
     /// Explicit drawtarget dimensions reset the virtual canvas, even if unchanged.
     ClearTemp { width: u32, height: u32 },
+    /// Consecutive direct writes to the screen, already blended. Entries are
+    /// (row-major pixel index, opaque RGBA), not object-space draws.
+    WriteFrame(Arc<[(u32, [u8; 4])]>),
     /// Snapshot the composited scene, including preceding frame draws but not
-    /// later ones. The destination is either the private object or `tmp`.
+    /// later ones. Target the private object, `tmp`, or a `frm` pixel retry.
     CaptureFrame {
         destination: Arc<str>,
         x: u32,
@@ -779,7 +788,7 @@ pub enum ScriptEffectValue {
 /// The operations that built a script buffer at the point of a pixel read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptBufferRequest {
-    /// Canonical buffer key: `tmp` for the virtual buffer, `cache:…`, or a copy's own.
+    /// Canonical buffer key: `frm`, `tmp`, `cache:…`, or a copy's own.
     pub name: Arc<str>,
     /// Draws emitted before the request, in order.
     pub draws: Vec<ScriptDraw>,
@@ -846,13 +855,38 @@ pub(crate) enum Input {
     Decoded(Arc<ScriptPixels>),
 }
 
+/// Retain retry rasters by reference. A screen read after an object read
+/// must not recopy a full object on every pass through the VM.
+#[derive(Default)]
+pub(crate) struct RasterInputs<'a> {
+    pub object: Option<Arc<ScriptPixels>>,
+    pub frames: &'a [Arc<ScriptPixels>],
+}
+
 pub(crate) fn evaluate(
     body: &str,
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
     input: Input,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate_with_rasters(body, context, budget, input, RasterInputs::default())
+}
+
+pub(crate) fn evaluate_with_rasters(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+    input: Input,
+    rasters: RasterInputs<'_>,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
     if matches!(&input, Input::Decoded(p) if !p.is_empty() && !p.valid())
+        || rasters
+            .object
+            .as_ref()
+            .is_some_and(|p| !p.is_empty() && !p.valid())
+        || rasters.frames.iter().any(|p| {
+            !p.valid() || (p.width, p.height) != (context.screen.0.into(), context.screen.1.into())
+        })
         || context
             .pixels
             .as_ref()
@@ -871,7 +905,11 @@ pub(crate) fn evaluate(
     let [local, root] = directories.each_ref().map(Option::as_deref);
     let search = [local, root.filter(|&root| Some(root) != local)];
 
-    let cap = if context.pixels.is_some() || matches!(input, Input::Decoded(_)) {
+    let cap = if context.pixels.is_some()
+        || rasters.object.is_some()
+        || !rasters.frames.is_empty()
+        || matches!(input, Input::Decoded(_))
+    {
         RASTER_INSTRUCTION_BUDGET
     } else {
         DEFAULT_INSTRUCTION_BUDGET
@@ -890,7 +928,15 @@ pub(crate) fn evaluate(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(&mut vm, body, context, search, budget.image_decoder, input);
+    let output = run_frame(
+        &mut vm,
+        body,
+        context,
+        search,
+        budget.image_decoder,
+        input,
+        rasters,
+    );
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
     if left <= 0 {
@@ -908,6 +954,7 @@ fn run_frame(
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
     input: Input,
+    rasters: RasterInputs<'_>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     super::globals::install(vm, context.frame, context.totalframe, Default::default())
         .map_err(|error| runtime_error(vm, &error))?;
@@ -915,8 +962,15 @@ fn run_frame(
         .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm, !matches!(input, Input::Custom));
-    let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
+    let budget = CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES)));
+    let copies = vm.create_userdata(budget.clone());
     set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
+    let pixels = vm.create_userdata(frame::FramePixels::new(
+        context.screen,
+        rasters.frames,
+        budget,
+    ));
+    set_table_field(vm, state, "frame_pixels", pixels).map_err(|e| runtime_error(vm, &e))?;
     if let Some(decoder) = decoder {
         let value = vm.create_userdata(decoder);
         set_table_field(vm, state, "decoder", value).map_err(|e| runtime_error(vm, &e))?;
@@ -935,7 +989,7 @@ fn run_frame(
             set_table_field(vm, state, name, value).map_err(|error| runtime_error(vm, &error))?;
         }
     }
-    let obj = build_obj_table(vm, context, state);
+    let obj = build_obj_table(vm, context, state, rasters.object);
     set_table_field(vm, state, "obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
     let bounds = match &input {
@@ -1034,6 +1088,29 @@ fn run_frame(
     };
     charge_source(vm, body.len()).map_err(|error| runtime_error(vm, &error))?;
     if let Err(error) = vm.eval_chunk(source.as_deref().unwrap_or(body), "ExEdit custom object") {
+        if vm.error_text(&error) == FRAME_REQUEST_MARKER {
+            let mut prefix = collect_output(vm, state, obj, false)?;
+            prefix.buffer_ops.push(ScriptBufferOp {
+                after_draw: prefix.draws.len(),
+                font: ScriptFont::default(),
+                transfer: ScriptBufferTransfer::CaptureFrame {
+                    destination: "frm".into(),
+                    x: 0,
+                    y: 0,
+                    width: context.screen.0 as u32,
+                    height: context.screen.1 as u32,
+                },
+            });
+            return Err(ScriptDrawError::NeedsPixels {
+                resource: None,
+                font: Box::default(),
+                buffer: Some(Box::new(ScriptBufferRequest {
+                    name: "frm".into(),
+                    draws: prefix.draws,
+                    ops: prefix.buffer_ops,
+                })),
+            });
+        }
         if vm.error_text(&error) == PIXEL_REQUEST_MARKER {
             let mut pool = OutputPool::default();
             let resource = match field(vm, state, "resource") {
@@ -1116,7 +1193,12 @@ const STUBS: [&str; 7] = [
 
 /// The `obj` table the script sees: context fields, mutable transform fields, and the
 /// API functions. Writable fields start at ExEdit's documented defaults.
-fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table>) -> Gc<Table> {
+fn build_obj_table(
+    vm: &mut Vm,
+    context: &ScriptDrawContext<'_>,
+    state: Gc<Table>,
+    retry: Option<Arc<ScriptPixels>>,
+) -> Gc<Table> {
     let state_arg = Value::Table(state);
     let load = vm.native_with(
         load,
@@ -1233,9 +1315,9 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
             Value::Float(context.screen.1.into()),
         ]),
     );
-    let pixel_arg = match context.pixels {
-        Some(ref pixels) => {
-            let data = PixelData::new(vm, state, pixels.clone());
+    let pixel_arg = match retry.or_else(|| context.pixels.clone().map(Arc::new)) {
+        Some(pixels) => {
+            let data = PixelData::shared(vm, state, pixels);
             vm.create_userdata(data)
         }
         None => Value::Nil,
@@ -1445,10 +1527,14 @@ fn collect_output(
                 _ => continue,
             };
             if let Value::Userdata(value) = field(vm, record, "operation") {
-                let transfer = value
-                    .downcast::<ScriptBufferTransfer>()
-                    .ok_or(ScriptDrawError::InvalidInput)?
-                    .clone();
+                let transfer = if let Some(batch) = value.downcast::<frame::Batch>() {
+                    batch.take()
+                } else {
+                    value
+                        .downcast::<ScriptBufferTransfer>()
+                        .ok_or(ScriptDrawError::InvalidInput)?
+                        .clone()
+                };
                 output.buffer_ops.push(ScriptBufferOp {
                     after_draw,
                     transfer,
@@ -1777,6 +1863,9 @@ fn record_draw(
         .build();
     let index = draws.len() + 1;
     table_set(vm, draws, Value::Int(index), Value::Table(record))?;
+    if read_target(vm, state) == ScriptDrawTarget::Frame {
+        frame::invalidate(vm, state);
+    }
     Ok(vm.nat_return(function, &[]))
 }
 
@@ -2043,12 +2132,7 @@ fn buffer_resource(vm: &mut Vm, name: &str) -> Result<Value, LuaError> {
     Ok(Value::Table(resource))
 }
 
-/// Single-pixel operations and bulk views share the same current object.
-///
-/// Classic ExEdit reads the **current image** — the resource the script loaded or
-/// drew into its buffer — which is CPU-rasterizable. Without pixel data the call
-/// fails with [`ScriptDrawError::NeedsPixels`]: the caller rasterizes the resource,
-/// supplies `ScriptDrawContext::pixels`, and retries.
+/// `get` and `put` select independent images. Bulk views always use the object.
 fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let name = match vm.nat_upval(function, 1) {
         Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
@@ -2060,7 +2144,14 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         let value = string_arg(vm, function, arguments, 1).unwrap_or_default();
         match (key.as_str(), value.as_str()) {
             ("type", "rgb" | "col" | "yc") => set_table_field_str(vm, state, "pixel_type", &value)?,
-            ("get" | "put", "obj") => (),
+            ("get" | "put", "obj" | "frm") => {
+                let target = if key == "get" {
+                    "get_frame"
+                } else {
+                    "put_frame"
+                };
+                set_table_field(vm, state, target, Value::Bool(value == "frm"))?;
+            }
             ("blend", _) => {
                 let mode = vm.nat_arg(function, arguments, 1);
                 if !mode.is_nil()
@@ -2086,11 +2177,25 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             "obj.putpixeldata with target or dimensions",
         ));
     }
+    let get_frame = matches!(name.as_str(), "getpixel" | "copypixel")
+        && matches!(field(vm, state, "get_frame"), Value::Bool(true));
+    let put_frame = matches!(name.as_str(), "putpixel" | "copypixel")
+        && matches!(field(vm, state, "put_frame"), Value::Bool(true));
+    let Value::Userdata(frame_data) = field(vm, state, "frame_pixels") else {
+        return Err(host_error(vm, "script host state lost"));
+    };
+    let frame = frame_data.downcast::<frame::FramePixels>().unwrap();
     let current = field(vm, state, "resource");
     // The no-argument forms query bounds, not pixels. Use the resource's
     // own dimensions (not writable obj.w/h) without binding the one retry
     // raster. Zero can mean an unmeasured cache, so keep the fallback.
     let dimensions_only = arguments == 0 && matches!(name.as_str(), "getpixel" | "putpixel");
+    if dimensions_only && (get_frame || put_frame) {
+        return Ok(vm.nat_return(
+            function,
+            &[Value::Int(frame.size.0), Value::Int(frame.size.1)],
+        ));
+    }
     if dimensions_only
         && let Value::Table(resource) = current
         && let (Value::Int(w), Value::Int(h)) =
@@ -2100,49 +2205,61 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     {
         return Ok(vm.nat_return(function, &[Value::Int(w), Value::Int(h)]));
     }
-    // A retry supplies one raster. Never reuse it after another load/copy.
-    let pixels = match current {
-        Value::Table(resource) => field(vm, resource, "pixels"),
-        _ => Value::Nil,
+    let coordinate = |vm: &mut Vm, i| {
+        let n = number_arg(vm, function, arguments, i).unwrap_or(f64::NAN);
+        i64::from(super::globals::lua_integer(n))
     };
-    let data = if let Some(decoded) = PixelData::from_value(pixels) {
-        decoded
-    } else {
-        let Some(data) = PixelData::from_value(vm.nat_upval(function, 2)) else {
-            return Err(host_error(vm, PIXEL_REQUEST_MARKER));
+    let index = |vm: &mut Vm, i, (w, h): (i64, i64)| {
+        let (x, y) = (coordinate(vm, i), coordinate(vm, i + 1));
+        (x >= 0
+            && x < w
+            && y >= 0
+            && y < h
+            && w <= MAX_SCRIPT_DIMENSION
+            && h <= MAX_SCRIPT_DIMENSION)
+            .then(|| (y * w + x) as u32)
+    };
+    // A clipped copy must not force the other image to be rasterized.
+    let frame_dst = if put_frame {
+        let Some(dst) = index(vm, 0, frame.size) else {
+            return Ok(0);
         };
-        match field(vm, state, "pixel_source") {
-            Value::Nil => set_table_field(
-                vm,
-                state,
-                "pixel_source",
-                if current.is_nil() {
-                    Value::Bool(false)
-                } else {
-                    current
-                },
-            )?,
-            Value::Bool(false) if current.is_nil() => (),
-            Value::Table(bound) if matches!(current,Value::Table(t) if t.as_ptr()==bound.as_ptr()) =>
-                {}
-            _ => {
-                return Err(unsupported_error(
-                    vm,
-                    "pixel reads from multiple object images",
-                ));
-            }
-        }
-        data
+        Some(dst)
+    } else {
+        None
     };
-    let (width, height) = (data.image.width, data.image.height);
+    let frame_src = if get_frame {
+        let Some(src) = index(vm, if name == "copypixel" { 2 } else { 0 }, frame.size) else {
+            return if name == "getpixel" {
+                Ok(vm.nat_return(function, &[Value::Int(0); 4]))
+            } else {
+                Ok(0)
+            };
+        };
+        Some(src)
+    } else {
+        None
+    };
+    let needs_object = match name.as_str() {
+        "getpixel" => !get_frame,
+        "putpixel" => !put_frame,
+        "copypixel" => !get_frame || !put_frame,
+        _ => true,
+    };
+    let (pixels, data) = if needs_object {
+        let (slot, data) = object_pixels(vm, function, state, current)?;
+        (slot, Some(data))
+    } else {
+        (Value::Nil, None)
+    };
+    let (width, height) = data
+        .as_ref()
+        .map_or((0, 0), |d| (d.image.width, d.image.height));
     if dimensions_only {
         return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
     }
     let arg = |vm: &mut Vm, i| number_arg(vm, function, arguments, i).unwrap_or_default();
-    let offset = |vm: &mut Vm, i| {
-        let (x, y) = (arg(vm, i) as i64, arg(vm, i + 1) as i64);
-        (x >= 0 && x < width && y >= 0 && y < height).then(|| ((y * width + x) * 4) as usize)
-    };
+    let offset = |vm: &mut Vm, i| index(vm, i, (width, height)).map(|i| i as usize * 4);
     let slot = match &pixels {
         Value::Userdata(value) => value.downcast::<CurrentPixels>(),
         _ => None,
@@ -2153,15 +2270,18 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         {
             Pixel::Yc(yc)
         } else {
-            Pixel::Rgba(data.image.rgba[src..src + 4].try_into().unwrap())
+            let image = &data.as_ref().unwrap().image;
+            Pixel::Rgba(image.rgba[src..src + 4].try_into().unwrap())
         }
     };
     match name.as_str() {
         "putpixel" | "copypixel" => {
-            let Some(dst) = offset(vm, 0) else {
+            let Some(dst) = frame_dst.map(|i| i as usize * 4).or_else(|| offset(vm, 0)) else {
                 return Ok(0);
             };
-            let pixel = if name == "copypixel" {
+            let pixel = if let Some(src) = frame_src {
+                frame.read(vm, src)?
+            } else if name == "copypixel" {
                 let Some(src) = offset(vm, 2) else {
                     return Ok(0);
                 };
@@ -2180,8 +2300,13 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                     ),
                 }
             };
-            let pixel = if let Some(mode) = read_number(vm, state, "pixel_blend") {
-                pixel.over(read_pixel(dst), mode as u8)
+            let mode = read_number(vm, state, "pixel_blend").map(|v| v as u8);
+            if let Some(index) = frame_dst {
+                frame.write(vm, state, index, pixel, mode)?;
+                return Ok(0);
+            }
+            let pixel = if let Some(mode) = mode {
+                pixel.over(read_pixel(dst), mode)
             } else {
                 pixel
             };
@@ -2191,7 +2316,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 drop(data);
                 current.write(vm, dst, pixel)?;
             } else {
-                let current = CurrentPixels::new(data);
+                let current = CurrentPixels::new(data.unwrap());
                 current.write(vm, dst, pixel)?;
                 let resource = current.into_resource(vm);
                 set_table_field(vm, state, "resource", resource)?;
@@ -2202,7 +2327,13 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             let kind = string_arg(vm, function, arguments, 2)
                 .or_else(|| read_string(vm, state, "pixel_type"))
                 .unwrap_or_else(|| "col".to_owned());
-            let pixel = offset(vm, 0).map_or(Pixel::Rgba([0; 4]), read_pixel);
+            let pixel = if let Some(src) = frame_src {
+                frame.read(vm, src)?
+            } else if let Some(src) = offset(vm, 0) {
+                read_pixel(src)
+            } else {
+                return Ok(vm.nat_return(function, &[Value::Int(0); 4]));
+            };
             if kind == "yc" {
                 return Ok(vm.nat_return(function, &pixel.yc().map(|v| Value::Int(v.into()))));
             }
@@ -2231,7 +2362,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             }
         }
         "getpixeldata" => {
-            let mut copy = data;
+            let mut copy = data.unwrap();
             for index in 0..arguments {
                 match string_arg(vm, function, arguments, index).as_deref() {
                     Some("alloc") => (),
@@ -2255,6 +2386,45 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         }
         _ => Err(unsupported_error(vm, &format!("obj.{name}"))),
     }
+}
+
+/// A retry supplies one object raster. Never reuse it after another load/copy.
+fn object_pixels(
+    vm: &mut Vm,
+    function: u32,
+    state: Gc<Table>,
+    current: Value,
+) -> Result<(Value, PixelData), LuaError> {
+    if let Value::Table(resource) = current {
+        let slot = field(vm, resource, "pixels");
+        if let Some(data) = PixelData::from_value(slot) {
+            return Ok((slot, data));
+        }
+    }
+    let Some(data) = PixelData::from_value(vm.nat_upval(function, 2)) else {
+        return Err(host_error(vm, PIXEL_REQUEST_MARKER));
+    };
+    match field(vm, state, "pixel_source") {
+        Value::Nil => set_table_field(
+            vm,
+            state,
+            "pixel_source",
+            if current.is_nil() {
+                Value::Bool(false)
+            } else {
+                current
+            },
+        )?,
+        Value::Bool(false) if current.is_nil() => (),
+        Value::Table(bound) if matches!(current,Value::Table(t) if t.as_ptr()==bound.as_ptr()) => {}
+        _ => {
+            return Err(unsupported_error(
+                vm,
+                "pixel reads from multiple object images",
+            ));
+        }
+    }
+    Ok((Value::Nil, data))
 }
 
 /// The mutable slot is private to the host. Draws and transfers snapshot
@@ -2293,7 +2463,7 @@ impl CurrentPixels {
         let mut yc = self.yc.borrow_mut();
         if matches!(pixel, Pixel::Yc(_)) && yc.is_none() {
             let pixels = data.image.rgba.as_chunks::<4>().0;
-            data.charge_copy(vm, pixels.len() * size_of::<Yc>())?;
+            data.budget.charge(vm, pixels.len() * size_of::<Yc>())?;
             *yc = Some(pixels.iter().map(|&rgba| Pixel::Rgba(rgba).yc()).collect());
         }
         data.writable(vm)?.rgba[dst..dst + 4].copy_from_slice(&pixel.rgba());
@@ -2324,11 +2494,24 @@ impl CurrentPixels {
 #[derive(Clone)]
 struct PixelData {
     image: Arc<ScriptPixels>,
-    remaining: Rc<Cell<usize>>,
+    budget: CopyBudget,
 }
 
+#[derive(Clone)]
 struct CopyBudget(Rc<Cell<usize>>);
 impl LuaUserdata for CopyBudget {}
+
+impl CopyBudget {
+    fn charge(&self, vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
+        let left = self
+            .0
+            .get()
+            .checked_sub(bytes)
+            .ok_or_else(|| host_error(vm, "pixel copy budget exceeded"))?;
+        self.0.set(left);
+        Ok(())
+    }
+}
 
 impl PixelData {
     fn new(vm: &mut Vm, state: Gc<Table>, image: ScriptPixels) -> Self {
@@ -2340,10 +2523,9 @@ impl PixelData {
         };
         Self {
             image,
-            remaining: budget
+            budget: budget
                 .downcast::<CopyBudget>()
                 .expect("host budget")
-                .0
                 .clone(),
         }
     }
@@ -2356,18 +2538,9 @@ impl PixelData {
                 .map(|pixels| pixels.data.borrow().clone())
         })
     }
-    fn charge_copy(&self, vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
-        let left = self
-            .remaining
-            .get()
-            .checked_sub(bytes)
-            .ok_or_else(|| host_error(vm, "pixel copy budget exceeded"))?;
-        self.remaining.set(left);
-        Ok(())
-    }
     fn writable(&mut self, vm: &mut Vm) -> Result<&mut ScriptPixels, LuaError> {
         if Arc::strong_count(&self.image) > 1 {
-            self.charge_copy(vm, self.image.rgba.len())?;
+            self.budget.charge(vm, self.image.rgba.len())?;
         }
         Ok(Arc::make_mut(&mut self.image))
     }
@@ -5576,11 +5749,77 @@ mod tests {
     }
 
     #[test]
+    fn frame_pixels_keep_signed_channels_and_separate_source_and_destination() {
+        let context = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 2,
+                height: 1,
+                rgba: vec![1, 2, 3, 0, 4, 5, 6, 255],
+            }),
+            screen: (10, 4),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            r#"
+            obj.screen_w=2; obj.screen_h=2
+            pixeloption('put','frm')
+            local w,h=putpixel(); assert(w==10 and h==4 and getpixel()==2)
+            copypixel(7.5,2.5,0,0); copypixel(9,3,2,0); copypixel(-1,0,0,0)
+            pixeloption('get','frm')
+            assert(getpixel()==10)
+            local c,a=getpixel(8,2); assert(c==0x010203 and a==1)
+            local r,g,b,a=getpixel(8,2,'rgb'); assert(r==1 and g==2 and b==3 and a==255)
+            local c,a,b,d=getpixel(10,0); assert(c==0 and a==0 and b==0 and d==0)
+            local data,w,h=getpixeldata(); assert(w==2 and h==1 and data[4]==0)
+            pixeloption('type','yc'); putpixel(9,3,6000,123,-78,0)
+            pixeloption('blend',1); putpixel(9,3,200,10,-20,2048)
+            pixeloption('blend'); copypixel(0,0,9,3)
+            pixeloption('put','obj'); assert(putpixel()==2); copypixel(1,0,0,0)
+            pixeloption('get','obj'); local y,b,r,a=getpixel(1,0)
+            assert(y==6100 and b==128 and r==-88 and a==4096)
+            assert(getpixel(0,0,'col')==0x010203)
+        "#,
+            &context,
+            &Default::default(),
+        )
+        .unwrap();
+        let ScriptBufferTransfer::WriteFrame(batch) = &output.buffer_ops[0].transfer else {
+            panic!()
+        };
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0], (28, [1, 2, 3, 255]));
+        assert_eq!(batch[3].0, 0);
+    }
+
+    #[test]
+    fn frame_pixel_batches_do_not_consume_an_operation_per_write() {
+        let output = evaluate(
+            r#"
+            pixeloption('put','frm')
+            for x=0,1600 do putpixel(x,1,0xabcdef,0) end
+            copybuffer('tmp','frm'); putpixel(1,1,0,1); draw(); putpixel(3,3,0,1)
+        "#,
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        assert!(
+            matches!(&output.buffer_ops[0].transfer, ScriptBufferTransfer::WriteFrame(w) if w.len() == 1601)
+        );
+        assert!(matches!(
+            output.buffer_ops[1].transfer,
+            ScriptBufferTransfer::CaptureFrame { .. }
+        ));
+        assert_eq!(output.buffer_ops[2].after_draw, 0);
+        assert_eq!(output.buffer_ops[3].after_draw, 1);
+    }
+
+    #[test]
     fn unsupported_pixel_destinations_never_overwrite_the_object() {
         for script in [
             "putpixeldata('tempbuffer',{},1,1)",
             "putpixeldata({},'tempbuffer')",
-            "pixeloption('put','frm')",
+            "pixeloption('put','tmp')",
+            "pixeloption('get','cache:x')",
             "pixeloption('blend',10)",
             "pixeloption('blend',1.5)",
         ] {

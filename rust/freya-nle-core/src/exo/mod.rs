@@ -21,7 +21,10 @@ mod motion;
 mod script;
 mod track;
 
-pub(crate) use draw::{Input as ScriptInput, ScriptStack, evaluate as evaluate_script_frame};
+pub(crate) use draw::{
+    Input as ScriptInput, RasterInputs, ScriptStack, evaluate as evaluate_script_frame,
+    evaluate_with_rasters,
+};
 pub use draw::{
     MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_DIMENSION, Pixel as ScriptPixel, ScriptBaseValues,
     ScriptBlend, ScriptBufferOp, ScriptBufferRequest, ScriptBufferTransfer, ScriptCamera,

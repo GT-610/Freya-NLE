@@ -236,8 +236,9 @@ impl PreviewSurface {
             .map(|layer| {
                 // A capture fences both sides. A later clip must not be
                 // depth-sorted between a script and the pixels it sampled.
-                let draw_group = group + u32::from(layer.reads_frame);
-                group = draw_group + u32::from(layer.reads_frame);
+                let fence = u32::from(layer.reads_frame || layer.screen_space);
+                let draw_group = group + fence;
+                group = draw_group + fence;
                 let source = match &layer.content {
                     DecodedContent::Frame(frame) => PreparedSource::Frame(frame.as_ref()),
                     DecodedContent::Scene(scene) => {
@@ -251,6 +252,7 @@ impl PreviewSurface {
                 PreparedLayer {
                     cache_key: layer.cache_key,
                     group: draw_group,
+                    screen_space: layer.screen_space,
                     source,
                     mask: layer.mask.as_deref().map(|scene| {
                         active_nested.insert(scene.instance_key);
@@ -340,6 +342,7 @@ enum PreparedSource<'a> {
 struct PreparedLayer<'a> {
     cache_key: u64,
     group: u32,
+    screen_space: bool,
     source: PreparedSource<'a>,
     mask: Option<PreparedMask>,
     timeline_layer: i32,
@@ -364,6 +367,7 @@ fn composition_layers<'a>(
         .map(|layer| CompositionLayer {
             cache_key: layer.cache_key,
             group: layer.group,
+            screen_space: layer.screen_space,
             source: match &layer.source {
                 PreparedSource::Frame(frame) => CompositionSource::Frame(frame),
                 PreparedSource::Texture { texture, size } => CompositionSource::Texture {

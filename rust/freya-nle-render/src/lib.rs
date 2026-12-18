@@ -1992,6 +1992,8 @@ pub struct CompositionLayer<'a> {
     /// A script that samples the composite must draw after its sources.
     /// Camera and timeline sorting apply within each consecutive group.
     pub group: u32,
+    /// Already projected onto the frame; do not project again through the scene camera.
+    pub screen_space: bool,
     pub source: CompositionSource<'a>,
     pub timeline_layer: i32,
     pub transform: LayerTransform,
@@ -2514,6 +2516,14 @@ impl Compositor {
             target_format: self.target_format,
         };
         for layer in &ordered {
+            let projection = if layer.screen_space {
+                ProjectionContext {
+                    camera: None,
+                    ..projection
+                }
+            } else {
+                projection
+            };
             if let Some(gpu_layer) = self.layers.get_mut(&layer.cache_key) {
                 gpu_layer.update(gpu, layer, projection);
             } else {
@@ -3967,6 +3977,7 @@ mod tests {
         CompositionLayer {
             cache_key,
             group: 0,
+            screen_space: false,
             source: CompositionSource::Frame(frame),
             timeline_layer,
             transform,

@@ -789,8 +789,9 @@ fn probe_script_entries(size: (u32, u32)) {
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
-        // Four frame-buffer presets plan draws/transfers directly. The ones
-        // reading pixels from a capture still require the raster worker.
+        // A preset that needs object pixels (including the sand preset) is
+        // deferred to the worker, not an unsupported API or a completed draw.
+        assert!(unsupported_count <= 45, "{unsupported:?}");
         let (completed, draw_free, mutations, filtered) = match size {
             (0, 0) => (495, 247, 49, 33),
             (320, 180) => (491, 244, 50, 40),
@@ -806,23 +807,20 @@ fn probe_script_entries(size: (u32, u32)) {
     }
 }
 
-#[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
-fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
-    use freya_nle_core::exo::ScriptPixels;
-    use freya_nle_media::VideoFrame;
-    use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
+fn frame_animation_plan(name: &str) -> freya_nle_core::api::SceneRenderPlan {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
         Path::new(&root),
         Some(freya_nle_core::exo::TextEncoding::Gbk),
     );
     let file = ExoFile::parse(
-        "[exedit]\nwidth=64\nheight=48\nrate=30\nscale=1\nlength=60\n\
+        format!(
+            "[exedit]\nwidth=64\nheight=48\nrate=30\nscale=1\nlength=60\n\
          [0]\nstart=1\nend=60\nlayer=2\n[0.0]\n_name=図形\nサイズ=8\n\
-         [0.1]\n_name=动画效果\nname=帧缓存覆盖@白水动画\ntrack2=100\n\
+         [0.1]\n_name=动画效果\nname={name}\ntrack2=100\n\
          [0.2]\n_name=标准属性\nX=0\nY=0\n"
-            .as_bytes(),
+        )
+        .as_bytes(),
     )
     .unwrap();
     let scene = scene_for(&file);
@@ -838,8 +836,73 @@ fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
         ImportPlacement::default(),
     )
     .clips;
-    let mut planner =
-        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap()
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_sand_writes_only_the_screen_and_blends_against_the_backdrop() {
+    use freya_nle_core::exo::ScriptPixels;
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
+    let mut planner = frame_animation_plan("沙尘化_CN");
+    let mut input = VideoFrame {
+        width: 16,
+        height: 16,
+        rgba: [255, 0, 0, 255].repeat(16 * 16),
+        timestamp_seconds: 0.0,
+    };
+    input.rgba[3] = 0;
+    input.rgba[7] = 128;
+    let text = TextRasterizer::new();
+    for time in [0, 1] {
+        let frame = planner.evaluate(time);
+        let animation = frame.layers[0].animation.as_ref().unwrap();
+        let mut calls = 0;
+        let mut capture = || {
+            calls += 1;
+            Ok(ScriptPixels {
+                width: 64,
+                height: 48,
+                rgba: [0, 0, 255, 255].repeat(64 * 48),
+            })
+        };
+        let mut backdrop = ScriptFrameBuffer::new(&mut capture);
+        let (image, _) =
+            rasterize_animation_with_frame(animation, &input, None, &text, &mut backdrop)
+                .unwrap()
+                .unwrap();
+        assert!(image.rgba.iter().all(|&b| b == 0));
+        let overlay = backdrop.into_overlay().unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!((overlay.width, overlay.height), (64, 48));
+        let pixels = overlay.rgba.as_chunks::<4>().0;
+        if time == 0 {
+            for y in 0..48 {
+                for x in 0..64 {
+                    let expected = match (x, y) {
+                        (24, 16) => [0; 4],
+                        (25, 16) => [128, 0, 127, 255],
+                        (24..40, 16..32) => [255, 0, 0, 255],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(pixels[y * 64 + x], expected, "{x},{y}");
+                }
+            }
+        } else {
+            // After one frame the escaping particles add onto the blue scene.
+            assert!(pixels[..16 * 64].iter().any(|p| p[0] > 200 && p[2] > 200));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
+    use freya_nle_core::exo::ScriptPixels;
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
+    let mut planner = frame_animation_plan("帧缓存覆盖@白水动画");
     let frame = planner.evaluate(0);
     let animation = frame.layers[0].animation.as_ref().unwrap();
     let input = VideoFrame {
