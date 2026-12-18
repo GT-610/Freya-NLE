@@ -14,6 +14,9 @@ All notable changes to Freya NLE are documented in this file.
   stack.
   - Imported controls keep declared defaults and editable keyframe ranges. Nonzero
     integer checkboxes, including `100`, also work in older saved projects.
+  - Declared `nil` dialog defaults remain nil rather than becoming the string
+    `"nil"`, and `obj.load` with an omitted type treats a single non-keyword
+    string as text, so computed labels and message strings can be drawn.
   - Scripts can read base coordinates, camera parameters, current trackbars
     and time-sampled transforms including expressions. Supported drawing calls work with or without
     the `obj.` prefix. Preview reports image load success to Lua and accepts

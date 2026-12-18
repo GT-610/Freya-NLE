@@ -1872,26 +1872,42 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 .unwrap_or(0.0)
                 .max(0.0);
             let align = number_arg(vm, function, arguments, 4).unwrap_or(4.0) as i64;
-            let kind = Value::Str(vm.intern_str("text"));
-            let text_value = Value::Str(vm.intern_str(&text));
-            let resource = vm
-                .new_table()
-                .with("kind", kind)
-                .with("text", text_value)
-                .with("speed", Value::Float(speed))
-                .with("time", Value::Float(time))
-                .with("align", Value::Int(align))
-                .build();
-            set_table_field(vm, state, "resource", Value::Table(resource))?;
-            // Text sizes need the font stack in the render crate; scripts that read
-            // obj.w/obj.h here get 0 until that measurement is wired through.
-            let obj = obj_table(vm, state)?;
-            set_table_field(vm, obj, "w", Value::Int(0))?;
-            set_table_field(vm, obj, "h", Value::Int(0))?;
-            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+            set_text_resource(vm, state, function, text, speed, time, align)
         }
+        // With no explicit type, classic ExEdit auto-detects files and treats an
+        // otherwise unrecognised single string as text.  The latter is common in
+        // custom objects that display a computed label such as "40.0%".
+        _ if arguments == 1 => set_text_resource(vm, state, function, kind, 0.0, 0.0, 4),
         _ => Err(unsupported_error(vm, &format!("obj.load(\"{kind}\")"))),
     }
+}
+
+fn set_text_resource(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    function: u32,
+    text: String,
+    speed: f64,
+    time: f64,
+    align: i64,
+) -> Result<u32, LuaError> {
+    let kind = Value::Str(vm.intern_str("text"));
+    let text_value = Value::Str(vm.intern_str(&text));
+    let resource = vm
+        .new_table()
+        .with("kind", kind)
+        .with("text", text_value)
+        .with("speed", Value::Float(speed))
+        .with("time", Value::Float(time))
+        .with("align", Value::Int(align))
+        .build();
+    set_table_field(vm, state, "resource", Value::Table(resource))?;
+    // Text sizes need the font stack in the render crate; scripts that read
+    // obj.w/obj.h here get 0 until that measurement is wired through.
+    let obj = obj_table(vm, state)?;
+    set_table_field(vm, obj, "w", Value::Int(0))?;
+    set_table_field(vm, obj, "h", Value::Int(0))?;
+    Ok(vm.nat_return(function, &[Value::Bool(true)]))
 }
 
 /// `obj.draw([ox, oy, oz, zoom, alpha, rx, ry, rz])`: snapshots the current state and
@@ -4950,6 +4966,19 @@ mod tests {
     }
 
     #[test]
+    fn omitted_load_type_falls_back_to_a_text_resource() {
+        let output = evaluate("assert(load('40.0%')); draw()").unwrap();
+        let Some(ScriptResource::Text {
+            text, speed, time, ..
+        }) = &output.draws[0].resource
+        else {
+            panic!("expected an implicitly typed text resource");
+        };
+        assert_eq!(text.as_ref(), "40.0%");
+        assert_eq!((*speed, *time), (0.0, 0.0));
+    }
+
+    #[test]
     fn rand_is_deterministic_and_consistent_between_the_global_and_obj_forms() {
         // The value is only observable through a draw, so route it through a figure size.
         let probe = |body: &str, context: &ScriptDrawContext<'_>| match evaluate_script_draw(
@@ -6296,17 +6325,14 @@ mod tests {
             evaluate("package.preload.a=function() getpixel() end; pcall(require,'a')"),
             Err(ScriptDrawError::NeedsPixels { .. })
         ));
-        // loadstring and the compiler half of `load` (a string argument compiles
-        // source) are the escape the sandbox must not offer: `load("while true")`
-        // fails because obj.load expects a resource kind, not source text.
-        let error = evaluate("load(\"while true do end\")").unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ScriptDrawError::Runtime(_) | ScriptDrawError::Unsupported(_)
-            ),
-            "{error:?}"
-        );
+        // The bare `load` name is ExEdit's resource loader, not Lua's compiler.
+        // An omitted type therefore produces a text resource and never executes
+        // the string as code.
+        let output = evaluate("assert(load(\"while true do end\")); draw()").unwrap();
+        assert!(matches!(
+            output.draws[0].resource,
+            Some(ScriptResource::Text { .. })
+        ));
     }
 
     #[test]

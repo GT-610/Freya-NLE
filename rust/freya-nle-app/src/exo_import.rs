@@ -950,6 +950,9 @@ fn literal_default(default: &str) -> Option<String> {
         return None;
     }
     // Numbers and colours keep their written form; booleans normalize.
+    if trimmed.eq_ignore_ascii_case("nil") {
+        return Some("nil".to_owned());
+    }
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return Some(trimmed.to_ascii_lowercase());
     }
@@ -2561,6 +2564,8 @@ mod tests {
 
     #[test]
     fn dialog_defaults_exclude_computed_values() {
+        assert_eq!(literal_default("nil"), Some("nil".to_owned()));
+        assert_eq!(literal_default(" NIL "), Some("nil".to_owned()));
         for value in [
             "{fn()}",
             "{1 + 2}",
@@ -2583,7 +2588,8 @@ mod tests {
 --dialog:Artist's style,style=plain;Title,title="default";Options,options={1;2};Size,size={1;2;bounds={min=-4;max=5};[4]="a;b"}
 --dialog:A,a={} -- note
 --dialog:B,b=2
-assert(type(a) == "table" and b == 2)
+--dialog:C,c=nil
+assert(type(a) == "table" and b == 2 and c == nil)
 assert(style == "plain" and title == "a;b" and options[2] == "c;d")
 assert(size[2] == 2 and size.bounds.min == -4 and size[4] == "a;b")
 assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
@@ -2607,6 +2613,16 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         let mut plan =
             freya_nle_core::api::SceneRenderPlan::from_document(&document, document.scenes[0].id)
                 .unwrap();
+        let dialog = &document.clips[0].effects[0].params["scriptDialog"];
+        assert!(
+            dialog.as_str().is_some_and(|value| value.contains("c=nil")),
+            "{dialog}"
+        );
+        assert!(
+            !dialog
+                .as_str()
+                .is_some_and(|value| value.contains("c=\"nil\""))
+        );
         let frame = plan.evaluate(0);
         frame.layers[0]
             .script

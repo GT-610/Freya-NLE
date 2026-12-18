@@ -807,8 +807,8 @@ fn probe_script_entries(size: (u32, u32)) {
             "{unsupported:?}"
         );
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (539, 248, 49, 34),
-            (320, 180) => (536, 245, 50, 41),
+            (0, 0) => (546, 248, 49, 34),
+            (320, 180) => (543, 245, 50, 41),
             _ => unreachable!(),
         };
         assert!(
