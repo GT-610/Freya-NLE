@@ -1,8 +1,8 @@
 //! Execute the visual prefix that needs the decoded object, in stack order.
 
 use super::{
-    MAX_BUFFER_BYTES, ScriptFrameBuffer, decode_script_image, evaluate_with_frame, render_sequence,
-    resource_pixmap, straight_alpha_rgba,
+    MAX_BUFFER_BYTES, ScriptFrameBuffer, evaluate_with_frame, render_sequence, resource_pixmap,
+    straight_alpha_rgba, with_media,
 };
 use crate::TextRasterizer;
 use freya_nle_core::api::{AnimationRasterPlan, EvaluatedTransform};
@@ -81,7 +81,7 @@ fn run_animation(
         height: h.into(),
         rgba,
     });
-    let budget = ScriptDrawBudget::for_raster().with_image_decoder(decode_script_image);
+    let budget = with_media(ScriptDrawBudget::for_raster());
     let mut remaining = MAX_BUFFER_BYTES;
     let mut delta = EvaluatedTransform::default();
     for step in &plan.scripts {

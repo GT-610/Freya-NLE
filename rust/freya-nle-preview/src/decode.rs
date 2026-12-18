@@ -93,20 +93,14 @@ pub struct ScriptAudioPlan {
 impl ScriptAudioPlan {
     fn mix(&self, mixer: &mut TimelineAudioMixer) -> Result<Arc<ScriptAudio>, String> {
         let rate = self.sample_rate;
-        let boundary = |f: f64| (f * f64::from(rate) / self.fps).floor();
-        let frame = f64::from(self.frame);
-        let samples = boundary(frame + 1.0) - boundary(frame);
-        if !(1..=192_000).contains(&rate)
-            || !(0.0..=ScriptAudio::MAX_SAMPLES as f64).contains(&samples)
-        {
-            return Err("invalid script audio timing".into());
-        }
+        let (_, samples) = ScriptAudio::sample_window(self.frame, self.fps, rate)
+            .ok_or("invalid script audio timing")?;
         let block = mixer
             .mix_frame_with_sample_count_and_plugin_block_size(
                 self.frame,
                 self.fps,
                 rate,
-                samples as usize,
+                samples,
                 1024,
                 &self.sources,
             )
@@ -1253,6 +1247,87 @@ mod tests {
         .remove(0)
     }
 
+    fn write_wav(path: PathBuf, rate: u32, channels: u16, samples: &[i16]) {
+        let bytes = (samples.len() * 2) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend((channels * 2).to_le_bytes());
+        wav.extend(b"\x10\0data");
+        wav.extend(bytes.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|x| x.to_le_bytes()));
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn script_audio_files_follow_object_time_and_keep_the_source_sample_rate() {
+        use freya_nle_core::api::TimelineState;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("声音");
+        std::fs::create_dir(&sub).unwrap();
+        // Frame 4 at 30 fps spans [4266, 5333) in the mono file. It ends
+        // five samples into the frame and must not attenuate the centre.
+        let mut mono = vec![0; 4266];
+        mono.extend([1, 8192, -30000, 32767, -32768]);
+        write_wav(sub.join("mono.wav"), 32_000, 1, &mono);
+        let mut stereo = vec![0; 3200 * 2];
+        stereo.extend([0, 0, 16384, 16384, 0, 0, -16384, -16384].repeat(200));
+        write_wav(dir.path().join("tone.wav"), 24_000, 2, &stereo);
+        std::fs::write(
+            dir.path().join("list.wav"),
+            "ffconcat version 1.0\nfile tone.wav\n",
+        )
+        .unwrap();
+        let object = r#"
+            assert(obj.frame==4)
+            local n,r,p=obj.getaudio(nil,[[声音\mono.wav]],'pcm')
+            assert(n==1067 and r==32000 and #p==n)
+            assert(p[1]==1 and p[2]==8192 and p[3]==-30000 and p[4]==32767 and p[5]==-32768)
+            assert(p[6]==0 and p[n]==0)
+            assert(select('#',getaudio(p,'list.wav','pcm'))==0 and p[2]==8192)
+            load('figure','background',p[2])
+            assert(getpixel(1,1)==8192)
+        "#;
+        let animation = r#"
+            local n,r,b=getaudio(nil,'tone.wav','fourier')
+            assert(n==1024 and r==24000 and b[513]==24576)
+            local s = {}; assert(obj.getaudio(s,'tone.wav','spectrum',32)==32 and s[30]==9804)
+            obj.ox=b[513]/1024
+        "#;
+        let doc = TimelineState::from_json(&serde_json::to_vec(&json!({
+            "version":3,"settings":{"width":32,"height":24,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"fps":30,"duration":30,"width":32,"height":24}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","start":3,"duration":20,"layer":0,"effects":[
+                {"id":"aviutl_script","params":{"scriptBody":object,"scriptModuleDir":dir.path()}},
+                {"id":"aviutl_anm_script","params":{"scriptBody":animation,"scriptModuleDir":sub,"scriptModuleRoot":dir.path()}}]}]
+        })).unwrap()).unwrap().snapshot();
+        let plan = crate::PreviewPlanner::new(&doc, None)
+            .build(&doc, 1, 7)
+            .unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert!(plan.scene.layers[0].animation.is_some());
+        let mut errors = Vec::new();
+        let scene = decode_scene(
+            plan.scene,
+            &mut HashMap::new(),
+            &mut ImageCache::default(),
+            &mut HashMap::new(),
+            &TextRasterizer::new(),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let layer = &scene.layers[0];
+        assert_eq!(layer.transform.x, 24.);
+        let DecodedContent::Frame(image) = &layer.content else {
+            unreachable!()
+        };
+        assert_eq!(&image.rgba[..4], &[0, 32, 0, 255]);
+    }
+
     #[test]
     fn script_audio_uses_timeline_position_volume_and_mute_across_the_scene_tree() {
         use freya_nle_core::api::TimelineState;
@@ -1260,19 +1335,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Two stereo frames at 30 fps. Frame 0 is silent and frame 1 is a
         // quarter-rate sine. The script starts at 1, not at the sound's start.
-        let bytes = 3200_u32 * 4;
-        let mut wav = b"RIFF".to_vec();
-        wav.extend((36 + bytes).to_le_bytes());
-        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-        wav.extend(48000_u32.to_le_bytes());
-        wav.extend(192000_u32.to_le_bytes());
-        wav.extend(b"\x04\0\x10\0data");
-        wav.extend(bytes.to_le_bytes());
-        wav.resize(wav.len() + 1600 * 4, 0);
-        for sample in [0_i16, 16384, 0, -16384].repeat(400) {
-            wav.extend(sample.to_le_bytes().repeat(2));
-        }
-        std::fs::write(dir.path().join("tone.wav"), wav).unwrap();
+        let mut samples = vec![0; 1600 * 2];
+        samples.extend([0, 0, 16384, 16384, 0, 0, -16384, -16384].repeat(400));
+        write_wav(dir.path().join("tone.wav"), 48_000, 2, &samples);
         let (wake, ready) = std::sync::mpsc::channel();
         let mut worker = MediaPreview::new(Arc::new(move || {
             let _ = wake.send(());

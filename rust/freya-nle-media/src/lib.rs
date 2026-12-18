@@ -165,6 +165,23 @@ struct AudioChunk {
     samples: Vec<f32>,
 }
 
+/// Script-selected media must be a regular file, not a URL, a playlist,
+/// an image sequence or a demuxer that treats arbitrary bytes as raw PCM.
+fn local_media_input(path: &Path) -> Result<ffmpeg::format::context::Input, MediaError> {
+    ffmpeg::init()?;
+    let path = path.canonicalize()?;
+    if !path.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+    }
+    let mut options = ffmpeg::Dictionary::new();
+    options.set("protocol_whitelist", "file");
+    options.set(
+        "format_whitelist",
+        "wav,aiff,flac,ogg,mp3,aac,ac3,wv,ape,asf,avi,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpeg,mpegts,flv",
+    );
+    Ok(ffmpeg::format::input_with_dictionary(path, options)?)
+}
+
 /// Stateful, seekable audio decoder with a bounded four-second PCM cache.
 pub struct AudioDecoder {
     input: ffmpeg::format::context::Input,
@@ -182,7 +199,18 @@ impl AudioDecoder {
             return Err(MediaError::InvalidSampleRate);
         }
         ffmpeg::init()?;
-        let input = ffmpeg::format::input(path)?;
+        Self::from_input(ffmpeg::format::input(path)?, Some(sample_rate))
+    }
+
+    /// Open script-selected audio without converting it to the project rate.
+    pub fn open_local_native(path: &Path) -> Result<Self, MediaError> {
+        Self::from_input(local_media_input(path)?, None)
+    }
+
+    fn from_input(
+        input: ffmpeg::format::context::Input,
+        output_rate: Option<u32>,
+    ) -> Result<Self, MediaError> {
         let stream = input
             .streams()
             .best(Type::Audio)
@@ -198,6 +226,10 @@ impl AudioDecoder {
         };
         let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
         let decoder = context.decoder().audio()?;
+        let sample_rate = output_rate.unwrap_or_else(|| decoder.rate());
+        if sample_rate == 0 {
+            return Err(MediaError::InvalidSampleRate);
+        }
         Ok(Self {
             input,
             stream_index,
@@ -211,6 +243,21 @@ impl AudioDecoder {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn source_channels(&self) -> u32 {
+        self.decoder.ch_layout().channels()
+    }
+
+    /// One short, sample-aligned read without filling the playback cache.
+    /// Start a little early for codecs that need preceding packets to prime.
+    pub fn decode_window(&mut self, start: i64, count: usize) -> Result<AudioSamples, MediaError> {
+        if start < 0 || count > audio_chunk_frames(self.sample_rate) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        let seek = (start - i64::from(self.sample_rate / 10)).max(0);
+        let samples = self.decode_span(start, count, seek)?;
+        Ok(AudioSamples { samples })
     }
 
     /// Decodes `frame_count` stereo sample frames beginning at `start_seconds`.
@@ -267,12 +314,20 @@ impl AudioDecoder {
     fn decode_chunk(&mut self, index: i64) -> Result<Vec<f32>, MediaError> {
         let chunk_frames = audio_chunk_frames(self.sample_rate);
         let chunk_start_frame = index.saturating_mul(chunk_frames as i64);
-        let chunk_start_seconds = chunk_start_frame as f64 / f64::from(self.sample_rate);
+        self.decode_span(chunk_start_frame, chunk_frames, chunk_start_frame)
+    }
+
+    fn decode_span(
+        &mut self,
+        chunk_start_frame: i64,
+        chunk_frames: usize,
+        seek_frame: i64,
+    ) -> Result<Vec<f32>, MediaError> {
         let chunk_end_frame = chunk_start_frame.saturating_add(chunk_frames as i64);
-        self.seek_to(chunk_start_seconds)?;
+        self.seek_to(seek_frame as f64 / f64::from(self.sample_rate))?;
         let mut resampler = None;
         let mut output = vec![0.0; chunk_frames * 2];
-        let mut fallback_frame = chunk_start_frame;
+        let mut fallback_frame = seek_frame;
         let mut reached_end = false;
 
         while !reached_end {
@@ -813,6 +868,18 @@ mod tests {
             .expect("generated audio duration probes")
             .expect("generated audio reports a duration");
         assert!((duration - 0.3).abs() < 0.02);
+
+        let mut native = AudioDecoder::open_local_native(&path).unwrap();
+        assert_eq!(
+            (native.source_channels(), native.sample_rate()),
+            (1, 24_000)
+        );
+        let window = native.decode_window(5_111, 800).unwrap();
+        assert!(native.cache.is_empty());
+        assert_eq!(native.decode_range(5_111. / 24_000., 800).unwrap(), window);
+        let past = native.decode_window(48_000, 800).unwrap();
+        assert_eq!(past.samples, vec![0.; 1600]);
+        drop(native);
 
         let mut decoder = AudioDecoder::open(&path, 48_000).expect("generated audio opens");
         assert_eq!(decoder.sample_rate(), 48_000);

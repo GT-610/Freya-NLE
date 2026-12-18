@@ -2854,7 +2854,8 @@ fn apply_animation_scripts(
             Ok(output) => output,
             Err(
                 crate::exo::ScriptDrawError::NeedsPixels { .. }
-                | crate::exo::ScriptDrawError::NeedsAudio,
+                | crate::exo::ScriptDrawError::NeedsAudio
+                | crate::exo::ScriptDrawError::NeedsMedia,
             ) => {
                 // The decoded script may replace or resize the object.
                 object_size = None;

@@ -367,6 +367,7 @@ fn probe_script_entries(size: (u32, u32)) {
     let mut no_draws = 0usize;
     let mut budget_errors = 0usize;
     let mut needs_pixels = 0usize;
+    let mut needs_media = 0usize;
     let mut invalid_inputs = 0usize;
     let silence = std::sync::Arc::new(
         freya_nle_core::exo::ScriptAudio::from_stereo(48_000, &[0.0; 3200]).unwrap(),
@@ -757,6 +758,7 @@ fn probe_script_entries(size: (u32, u32)) {
                 Err(ScriptDrawError::NeedsAudio) => {
                     panic!("missing supplied audio for {}", context.script_name)
                 }
+                Err(ScriptDrawError::NeedsMedia) => needs_media += 1,
                 Err(ScriptDrawError::NeedsPixels { .. }) => needs_pixels += 1,
                 Err(ScriptDrawError::InvalidInput) => invalid_inputs += 1,
             }
@@ -767,7 +769,7 @@ fn probe_script_entries(size: (u32, u32)) {
         "object {size:?}, entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
          (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}, filtered animations: {filtered_animations}), \
          runtime errors: {runtime_errors}, budget errors: {budget_errors}, pixel requests: {needs_pixels}, \
-         invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
+         media requests: {needs_media}, invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
     );
     for (message, path) in &runtime_samples {
         eprintln!("  runtime error: {message} ({path})");

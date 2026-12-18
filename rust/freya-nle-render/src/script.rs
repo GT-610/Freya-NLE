@@ -637,6 +637,27 @@ fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels>
     })
 }
 
+fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio> {
+    let mut decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
+    let rate = decoder.sample_rate();
+    let (start, count) = ScriptAudio::sample_window(frame, fps, rate)?;
+    let mut block = decoder.decode_window(start, count).ok()?;
+    if decoder.source_channels() == 1 {
+        // The playback resampler spreads a mono centre over two channels
+        // at -3 dB. The classic file callback reads that channel directly.
+        for value in &mut block.samples {
+            *value *= std::f32::consts::SQRT_2;
+        }
+    }
+    ScriptAudio::from_stereo(rate, &block.samples)
+}
+
+fn with_media(budget: ScriptDrawBudget) -> ScriptDrawBudget {
+    budget
+        .with_image_decoder(decode_script_image)
+        .with_audio_decoder(decode_script_audio)
+}
+
 /// Resolve object pixel requests within the original layer's instruction budget.
 pub fn evaluate_script_layer(
     plan: &ScriptRenderPlan,
@@ -645,7 +666,7 @@ pub fn evaluate_script_layer(
 ) -> Result<ScriptDrawOutput, String> {
     evaluate_with_frame(
         plan,
-        &budget.with_image_decoder(decode_script_image),
+        &with_media(budget),
         None,
         text,
         &mut ScriptFrameBuffer::default(),
@@ -795,7 +816,7 @@ pub fn rasterize_script_layer(
     text: &TextRasterizer,
     frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<VideoFrame, String> {
-    let budget = ScriptDrawBudget::for_raster().with_image_decoder(decode_script_image);
+    let budget = with_media(ScriptDrawBudget::for_raster());
     let output = evaluate_with_frame(plan, &budget, None, text, frame)?;
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     let previous = frame.overlay.clone();

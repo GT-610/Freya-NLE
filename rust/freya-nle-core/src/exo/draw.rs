@@ -83,6 +83,7 @@ const RASTER_INSTRUCTION_BUDGET: i64 = 8_000_000;
 /// Marker asking the caller to rasterize the object image and retry with pixel data.
 const PIXEL_REQUEST_MARKER: &str = "needs-pixels";
 const FRAME_REQUEST_MARKER: &str = "needs-frame-pixels";
+const MEDIA_REQUEST_MARKER: &str = "needs-local-media";
 const UNSUPPORTED_MARKER: &str = "unsupported:";
 
 /// Instruction budget shared by every script evaluated in one batch, so a scene of
@@ -91,7 +92,8 @@ const UNSUPPORTED_MARKER: &str = "unsupported:";
 pub struct ScriptDrawBudget {
     instructions: Cell<i64>,
     image_decoder: Option<ImageDecoder>,
-    audio: std::cell::OnceCell<Arc<ScriptAudio>>,
+    audio: std::cell::OnceCell<audio::Block>,
+    audio_files: Option<audio::Files>,
 }
 
 impl Default for ScriptDrawBudget {
@@ -112,12 +114,22 @@ impl ScriptDrawBudget {
             instructions: Cell::new(instructions),
             image_decoder: None,
             audio: Default::default(),
+            audio_files: None,
         }
     }
 
     /// Supply the mix once for this frame, including any object and screen retries.
     pub fn supply_audio(&self, audio: Arc<ScriptAudio>) -> bool {
-        self.audio.set(audio).is_ok()
+        self.audio.set(audio::Block::new(audio)).is_ok()
+    }
+
+    /// Decode external files on the raster worker, at object-relative time.
+    pub fn with_audio_decoder(
+        mut self,
+        decoder: fn(&Path, i32, f64) -> Option<ScriptAudio>,
+    ) -> Self {
+        self.audio_files = Some(audio::Files::new(decoder));
+        self
     }
 
     /// Let the preview supply its media decoder. Plan-only evaluation can
@@ -156,6 +168,8 @@ pub enum ScriptDrawError {
     },
     /// The script asked for timeline audio before the host supplied a mix block.
     NeedsAudio,
+    /// Plan-only evaluation encountered a file requiring a media decoder.
+    NeedsMedia,
     /// The script raised a Lua error; the message is the error text.
     Runtime(String),
 }
@@ -175,6 +189,7 @@ impl std::fmt::Display for ScriptDrawError {
                 formatter.write_str("the script needs the object's pixel data")
             }
             Self::NeedsAudio => formatter.write_str("the script needs the timeline audio"),
+            Self::NeedsMedia => formatter.write_str("the script needs a local media decoder"),
             Self::Runtime(message) => formatter.write_str(message),
         }
     }
@@ -973,8 +988,12 @@ fn run_frame(
     ));
     set_table_field(vm, state, "frame_pixels", pixels).map_err(|e| runtime_error(vm, &e))?;
     if let Some(audio) = host.audio.get() {
-        let value = vm.create_userdata(audio::Mix(Arc::clone(audio)));
+        let value = vm.create_userdata(audio.clone());
         set_table_field(vm, state, "audio", value).map_err(|e| runtime_error(vm, &e))?;
+    }
+    if let Some(files) = &host.audio_files {
+        let value = vm.create_userdata(files.clone());
+        set_table_field(vm, state, "audio_files", value).map_err(|e| runtime_error(vm, &e))?;
     }
     if let Some(decoder) = host.image_decoder {
         let value = vm.create_userdata(decoder);
@@ -1098,6 +1117,11 @@ fn run_frame(
             && matches!(field(vm, state, "needs_audio"), Value::Bool(true))
         {
             return Err(ScriptDrawError::NeedsAudio);
+        }
+        if vm.error_text(&error) == MEDIA_REQUEST_MARKER
+            && matches!(field(vm, state, "needs_media"), Value::Bool(true))
+        {
+            return Err(ScriptDrawError::NeedsMedia);
         }
         if vm.error_text(&error) == FRAME_REQUEST_MARKER {
             let mut prefix = collect_output(vm, state, obj, false)?;
@@ -1250,7 +1274,14 @@ fn build_obj_table(
             Value::Int(context.frame.into()),
         ]),
     );
-    let getaudio = vm.native_with(audio::getaudio, Box::new([state_arg]));
+    let getaudio = vm.native_with(
+        audio::getaudio,
+        Box::new([
+            state_arg,
+            Value::Int(context.frame.into()),
+            Value::Float(context.fps),
+        ]),
+    );
 
     // Collect every non-constant entry before the builder borrows the VM.
     let param = context.param.map(|param| Value::Str(vm.intern_str(param)));
@@ -3316,6 +3347,31 @@ fn exedit_random(base: i32, frame: i32) -> i32 {
 }
 
 // --- host plumbing ---------------------------------------------------------
+
+fn need_media(vm: &mut Vm, state: Gc<Table>) -> LuaError {
+    if let Err(error) = set_table_field(vm, state, "needs_media", Value::Bool(true)) {
+        return error;
+    }
+    host_error(vm, MEDIA_REQUEST_MARKER)
+}
+
+/// Bound path work separately from the Lua heap. Do not send network paths
+/// or protocol names to the filesystem or media backend.
+fn local_media_path(vm: &mut Vm, state: Gc<Table>, raw: &[u8]) -> Result<Option<String>, LuaError> {
+    if raw.is_empty() || raw.len() > 4096 || raw.contains(&0) {
+        return Ok(None);
+    }
+    let Ok(path) = std::str::from_utf8(raw) else {
+        return Ok(None);
+    };
+    if path.starts_with(['\\', '/']) && matches!(raw.get(1), Some(b'/' | b'\\'))
+        || path.contains(':') && !Path::new(path).is_absolute()
+    {
+        return Ok(None);
+    }
+    charge_source(vm, 8192 + raw.len())?;
+    Ok(resolve_module_path(vm, state, path))
+}
 
 /// Resolves a relative path against the module roots the state recorded at setup;
 /// native absolute paths must exist, and relative paths accept either separator.
@@ -5886,6 +5942,67 @@ mod tests {
         assert!(budget.supply_audio(audio.clone()));
         assert!(!budget.supply_audio(audio));
         evaluate_script_draw(body, &context(), &budget).unwrap();
+    }
+
+    #[test]
+    fn getaudio_caches_file_reads_and_failed_opens_across_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static OPENS: AtomicUsize = AtomicUsize::new(0);
+        let mut ctx = context();
+        ctx.module_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")));
+        ctx.frame = 2;
+        let body = r#"
+            obj.frame=100; obj.framerate=1
+            local t = {7}
+            assert(select('#',getaudio(t,'absent.wav','pcm'))==0 and t[1]==7)
+            assert(select('#',getaudio(t,'src\\lib.rs','pcm'))==0 and t[1]==7)
+            local n,rate=getaudio(t,'Cargo.toml','pcm')
+            assert(n==1 and rate==22050 and t[1]==1024)
+            assert(obj.getaudio(t,'Cargo.toml','fourier')==1024)
+        "#;
+        assert_eq!(
+            evaluate_script_draw(body, &ctx, &ScriptDrawBudget::default()),
+            Err(ScriptDrawError::NeedsMedia)
+        );
+        let budget = ScriptDrawBudget::default().with_audio_decoder(|path, frame, fps| {
+            OPENS.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(fps, 30.);
+            if path.ends_with("lib.rs") {
+                return None;
+            }
+            assert!(path.ends_with("Cargo.toml"));
+            ScriptAudio::from_stereo(22050, &[frame as f32 / 64.; 2])
+        });
+        for _ in 0..2 {
+            evaluate_script_draw(body, &ctx, &budget).unwrap();
+        }
+        assert_eq!(OPENS.load(Ordering::Relaxed), 2);
+        for frame in 3..9 {
+            ctx.frame = frame;
+            evaluate_script_draw("getaudio({},'src/lib.rs','pcm')", &ctx, &budget).unwrap();
+        }
+        ctx.frame += 1;
+        assert!(
+            matches!(evaluate_script_draw("getaudio({},'src/lib.rs','pcm')", &ctx, &budget), Err(ScriptDrawError::Runtime(e)) if e.contains("load budget"))
+        );
+        assert_eq!(OPENS.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn getaudio_charges_the_same_fresh_budget_for_a_warm_spectrum() {
+        let audio = Arc::new(ScriptAudio::from_stereo(48_000, &[0.; 8]).unwrap());
+        let run = || {
+            let budget = ScriptDrawBudget::default();
+            budget.supply_audio(audio.clone());
+            evaluate_script_draw(
+                "getaudio({},'audiobuffer','spectrum',32)",
+                &context(),
+                &budget,
+            )
+            .unwrap();
+            budget.remaining()
+        };
+        assert_eq!(run(), run());
     }
 
     #[test]

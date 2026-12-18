@@ -3,9 +3,10 @@
 //! but differ in how they combine multiple blocks and map frequencies.
 
 use super::{
-    Arc, LuaError, LuaUserdata, Value, Vm, field, host_error, host_state, number_arg, string_arg,
-    table_set, unsupported_error,
+    Arc, LuaError, LuaUserdata, Path, Rc, Value, Vm, field, host_error, host_state,
+    local_media_path, need_media, number_arg, table_set,
 };
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 const N: usize = 2048;
@@ -31,6 +32,20 @@ struct Analysis {
 impl ScriptAudio {
     /// Enough for one second even at 192 kHz, bounded independently of Lua.
     pub const MAX_SAMPLES: usize = 262_144;
+
+    /// Take the difference between adjacent absolute sample boundaries. A
+    /// rounded fixed block length drifts when frame rate does not divide rate.
+    pub fn sample_window(frame: i32, fps: f64, rate: u32) -> Option<(i64, usize)> {
+        if frame < 0 || !fps.is_finite() || fps <= 0.0 || !(1..=192_000).contains(&rate) {
+            return None;
+        }
+        let boundary = |f: f64| (f * f64::from(rate) / fps).floor();
+        let start = boundary(f64::from(frame));
+        let count = boundary(f64::from(frame) + 1.0) - start;
+        (0.0..=Self::MAX_SAMPLES as f64)
+            .contains(&count)
+            .then_some((start as i64, count as usize))
+    }
 
     pub fn from_stereo(rate: u32, samples: &[f32]) -> Option<Self> {
         let (frames, extra) = samples.as_chunks::<2>();
@@ -179,16 +194,87 @@ impl Analysis {
     }
 }
 
-pub(super) struct Mix(pub Arc<ScriptAudio>);
-impl LuaUserdata for Mix {}
+/// A shared analysis can already be warm from another object. Charge its
+/// first use once per layer budget, regardless of evaluation order or retries.
+#[derive(Debug, Clone)]
+pub(super) struct Block {
+    audio: Arc<ScriptAudio>,
+    charged: Rc<Cell<bool>>,
+}
+impl LuaUserdata for Block {}
+
+impl Block {
+    pub(super) fn new(audio: Arc<ScriptAudio>) -> Self {
+        Self {
+            audio,
+            charged: Rc::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FileBlock {
+    path: String,
+    frame: i32,
+    fps: f64,
+    block: Option<Block>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Files {
+    decode: fn(&Path, i32, f64) -> Option<ScriptAudio>,
+    entries: Rc<RefCell<Vec<FileBlock>>>,
+}
+impl LuaUserdata for Files {}
+
+impl Files {
+    pub(super) fn new(decode: fn(&Path, i32, f64) -> Option<ScriptAudio>) -> Self {
+        Self {
+            decode,
+            entries: Rc::default(),
+        }
+    }
+
+    fn read(
+        &self,
+        vm: &mut Vm,
+        path: String,
+        frame: i32,
+        fps: f64,
+    ) -> Result<Option<Block>, LuaError> {
+        let mut entries = self.entries.borrow_mut();
+        if let Some(entry) = entries
+            .iter()
+            .find(|e| e.path == path && e.frame == frame && e.fps == fps)
+        {
+            return Ok(entry.block.clone());
+        }
+        // Including failed opens, at most eight decodes or 4 MiB of mono
+        // samples per layer. A pixel retry keeps the original file snapshot.
+        if entries.len() >= 8 {
+            return Err(host_error(vm, "audio file load budget exceeded"));
+        }
+        let block = (self.decode)(Path::new(&path), frame, fps)
+            .map(Arc::new)
+            .map(Block::new);
+        entries.push(FileBlock {
+            path,
+            frame,
+            fps,
+            block: block.clone(),
+        });
+        Ok(block)
+    }
+}
 
 pub(super) fn getaudio(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    let Some(file) = string_arg(vm, function, arguments, 1) else {
+    let Value::Str(file) = vm.nat_arg(function, arguments, 1) else {
         return Ok(0);
     };
-    let Some(kind) = string_arg(vm, function, arguments, 2) else {
+    let Value::Str(kind) = vm.nat_arg(function, arguments, 2) else {
         return Ok(0);
     };
+    let kind = kind.as_bytes();
     let size = if arguments < 4 {
         4096
     } else {
@@ -199,32 +285,48 @@ pub(super) fn getaudio(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32
     if size < 1 {
         return Ok(0);
     }
-    if file != "audiobuffer" {
-        return Err(unsupported_error(vm, "obj.getaudio(file)"));
-    }
     let state = host_state(vm, function)?;
-    let Value::Userdata(mix) = field(vm, state, "audio") else {
-        super::set_table_field(vm, state, "needs_audio", Value::Bool(true))?;
-        return Err(host_error(vm, REQUEST));
+    let block = if file.as_bytes() == b"audiobuffer" {
+        let Value::Userdata(mix) = field(vm, state, "audio") else {
+            super::set_table_field(vm, state, "needs_audio", Value::Bool(true))?;
+            return Err(host_error(vm, REQUEST));
+        };
+        mix.downcast::<Block>().expect("host audio").clone()
+    } else {
+        let Some(path) = local_media_path(vm, state, file.as_bytes())? else {
+            return Ok(0);
+        };
+        let Value::Userdata(files) = field(vm, state, "audio_files") else {
+            return Err(need_media(vm, state));
+        };
+        let (Value::Int(frame), Value::Float(fps)) =
+            (vm.nat_upval(function, 1), vm.nat_upval(function, 2))
+        else {
+            unreachable!()
+        };
+        let files = files.downcast::<Files>().expect("host audio decoder");
+        let Some(block) = files.read(vm, path, frame as i32, fps)? else {
+            return Ok(0);
+        };
+        block
     };
-    let audio = &mix.downcast::<Mix>().expect("host audio").0;
+    let audio = &block.audio;
     let size = size as usize;
-    let count = match kind.as_str() {
-        "fourier" => BINS,
-        "spectrum" => size.min(BINS),
+    let count = match kind {
+        b"fourier" => BINS,
+        b"spectrum" => size.min(BINS),
         _ => size.min(audio.mono.len()),
     };
     // Bound both the actual FFT work and repeated table fills, including
     // calls that reuse the analysis instead of allocating a new table.
-    let blocks =
-        if matches!(kind.as_str(), "fourier" | "spectrum") && audio.analysis.get().is_none() {
-            audio.mono.len().div_ceil(N)
-        } else {
-            0
-        };
+    let blocks = if matches!(kind, b"fourier" | b"spectrum") && !block.charged.replace(true) {
+        audio.mono.len().div_ceil(N)
+    } else {
+        0
+    };
     // Even one output band scans all 512 source bands. Larger spectra
     // also run the triangular filter, at most 17 taps per output value.
-    let spectrum_work = if kind == "spectrum" {
+    let spectrum_work = if kind == b"spectrum" {
         BANDS + count * (count / 128 * 2 + 1)
     } else {
         0
@@ -236,9 +338,9 @@ pub(super) fn getaudio(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32
         return Err(host_error(vm, "audio work budget exceeded"));
     }
     let bands;
-    let values = match kind.as_str() {
-        "fourier" => audio.analyze().fourier.as_slice(),
-        "spectrum" => {
+    let values = match kind {
+        b"fourier" => audio.analyze().fourier.as_slice(),
+        b"spectrum" => {
             bands = audio.analyze().spectrum(count);
             &bands
         }
@@ -269,6 +371,22 @@ pub(super) fn getaudio(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_frame_windows_are_contiguous_and_bounded() {
+        let fps = 30_000.0 / 1001.0;
+        let mut first = 0;
+        for frame in 0..30_000 {
+            let (start, count) = ScriptAudio::sample_window(frame, fps, 48_000).unwrap();
+            assert_eq!(start, first);
+            assert!(matches!(count, 1601 | 1602));
+            first += count as i64;
+        }
+        assert_eq!(first, 48_000 * 1001);
+        assert!(ScriptAudio::sample_window(0, 0.1, 48_000).is_none());
+        assert!(ScriptAudio::sample_window(0, f64::NAN, 48_000).is_none());
+        assert!(ScriptAudio::sample_window(0, 30., 0).is_none());
+    }
 
     #[test]
     fn fourier_keeps_the_last_block_but_spectrum_holds_peaks() {
