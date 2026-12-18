@@ -1,8 +1,8 @@
 //! Execute the visual prefix that needs the decoded object, in stack order.
 
 use super::{
-    MAX_BUFFER_BYTES, decode_script_image, render_sequence, request_pixels, resource_pixmap,
-    straight_alpha_rgba,
+    MAX_BUFFER_BYTES, ScriptFrameBuffer, decode_script_image, render_sequence, request_pixels,
+    resource_pixmap, straight_alpha_rgba,
 };
 use crate::TextRasterizer;
 use freya_nle_core::api::{AnimationRasterPlan, EvaluatedTransform, ScriptRenderPlan};
@@ -20,6 +20,22 @@ pub fn rasterize_animation(
     frame: &VideoFrame,
     logical_size: Option<(u32, u32)>,
     text: &TextRasterizer,
+) -> Result<Option<(VideoFrame, EvaluatedTransform)>, String> {
+    rasterize_animation_with_frame(
+        plan,
+        frame,
+        logical_size,
+        text,
+        &mut ScriptFrameBuffer::default(),
+    )
+}
+
+pub fn rasterize_animation_with_frame(
+    plan: &AnimationRasterPlan,
+    frame: &VideoFrame,
+    logical_size: Option<(u32, u32)>,
+    text: &TextRasterizer,
+    backdrop: &mut ScriptFrameBuffer<'_>,
 ) -> Result<Option<(VideoFrame, EvaluatedTransform)>, String> {
     let (w, h) = logical_size.unwrap_or((frame.width, frame.height));
     let max = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as u32;
@@ -59,7 +75,7 @@ pub fn rasterize_animation(
             .checked_sub(image.rgba.len())
             .ok_or("animation pixel budget exceeded")?;
         let script = &step.script;
-        let mut output = evaluate(script, &budget, image, text)?;
+        let mut output = evaluate(script, &budget, image, text, backdrop)?;
         let screen = (script.screen.0 as u32, script.screen.1 as u32);
         let implicit = output.implicit_draw.then(|| output.draws.pop()).flatten();
         if implicit.is_some() && !step.replay {
@@ -94,6 +110,7 @@ pub fn rasterize_animation(
                         screen,
                         text,
                         frame.timestamp_seconds,
+                        backdrop,
                     )
                     .map_err(|e| e.to_string())?;
                     let Some(map) = rendered
@@ -126,6 +143,7 @@ pub fn rasterize_animation(
                     screen,
                     text,
                     frame.timestamp_seconds,
+                    backdrop,
                 )
                 .map_err(|e| e.to_string())?
                 .canvas
@@ -157,11 +175,12 @@ fn evaluate(
     budget: &ScriptDrawBudget,
     image: Arc<ScriptPixels>,
     text: &TextRasterizer,
+    backdrop: &mut ScriptFrameBuffer<'_>,
 ) -> Result<ScriptDrawOutput, String> {
     match script.evaluate_animation(budget, Arc::clone(&image), None) {
         Err(error @ ScriptDrawError::NeedsPixels { .. }) => {
             let screen = (script.screen.0 as u32, script.screen.1 as u32);
-            let pixels = request_pixels(&error, text, 0.0, screen)?;
+            let pixels = request_pixels(&error, text, 0.0, screen, backdrop)?;
             script
                 .evaluate_animation(budget, image, Some(pixels))
                 .map_err(|e| e.to_string())

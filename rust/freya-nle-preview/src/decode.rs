@@ -2,11 +2,11 @@ use freya_nle_core::api::{
     AnimationRasterPlan, CameraRenderPlan, MediaPlaybackPlan, ProceduralObjectRenderPlan,
     ScriptRenderPlan, ShapeRenderPlan, TextRenderPlan,
 };
-use freya_nle_core::exo::ScriptDrawBudget;
+use freya_nle_core::exo::{MAX_SCRIPT_DIMENSION, ScriptPixels};
 use freya_nle_media::{VideoDecoder, VideoFrame, decode_image};
 use freya_nle_render::{
-    BlendMode, LayerCrop, LayerTransform, TextRasterizer, VisualEffect,
-    rasterize_procedural_object, rasterize_script_object, rasterize_shape,
+    BlendMode, LayerCrop, LayerTransform, ScriptFrameBuffer, TextRasterizer, VisualEffect,
+    rasterize_procedural_object, rasterize_script_layer, rasterize_shape,
 };
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -459,6 +459,8 @@ pub enum DecodedContent {
 
 pub struct DecodedLayer {
     pub cache_key: u64,
+    /// True only when this layer actually sampled earlier timeline layers.
+    pub reads_frame: bool,
     pub timeline_layer: i32,
     pub transform: LayerTransform,
     pub blend_mode: BlendMode,
@@ -548,15 +550,28 @@ pub struct MediaPreview {
     displayed_generation: u64,
 }
 
+type CaptureFrame<'a> = dyn FnMut(&DecodedScene, i32) -> Result<ScriptPixels, String> + 'a;
+
+fn no_capture(_: &DecodedScene, _: i32) -> Result<ScriptPixels, String> {
+    Err("a composed frame requires a preview surface".into())
+}
+
 impl MediaPreview {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_capture(wake, no_capture)
+    }
+
+    pub(crate) fn with_capture(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        mut capture: impl FnMut(&DecodedScene, i32) -> Result<ScriptPixels, String> + Send + 'static,
+    ) -> Self {
         let request_queue = Arc::new(DecodeQueue::new());
         let completed = Arc::new(Mutex::new(None));
         let worker_completed = Arc::clone(&completed);
         let worker_queue = Arc::clone(&request_queue);
         let worker = thread::Builder::new()
             .name("freya-nle-media-preview".to_owned())
-            .spawn(move || run_worker(worker_queue, worker_completed, wake))
+            .spawn(move || run_worker(worker_queue, worker_completed, wake, &mut capture))
             .expect("media preview worker must start");
         Self {
             request_queue,
@@ -634,6 +649,7 @@ fn run_worker(
     queue: Arc<DecodeQueue>,
     completed: Arc<Mutex<Option<DecodeResult>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    capture: &mut CaptureFrame<'_>,
 ) {
     let mut videos = HashMap::<PathBuf, VideoDecoder>::new();
     let mut images = ImageCache::default();
@@ -654,13 +670,14 @@ fn run_worker(
         videos.retain(|path, _| active_videos.contains(path));
         images.set_budget(image_budget);
         let mut errors = Vec::new();
-        let scene = decode_scene(
+        let scene = decode_with_capture(
             request.scene,
             &mut videos,
             &mut images,
             &mut native_canvases,
             &text,
             &mut errors,
+            capture,
         );
         let batch = PreviewBatch {
             generation: request.generation,
@@ -752,15 +769,23 @@ impl ImageCache {
     }
 }
 
-fn decode_scene(
+fn decode_with_capture(
     scene: PreviewScene,
     videos: &mut HashMap<PathBuf, VideoDecoder>,
     images: &mut ImageCache,
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
     errors: &mut Vec<String>,
+    capture: &mut CaptureFrame<'_>,
 ) -> DecodedScene {
-    let mut layers = Vec::with_capacity(scene.layers.len());
+    let mut prefix = DecodedScene {
+        instance_key: scene.instance_key,
+        width: scene.width,
+        height: scene.height,
+        camera: scene.camera,
+        opaque_background: scene.opaque_background,
+        layers: Vec::with_capacity(scene.layers.len()),
+    };
     for source in scene.layers {
         let mut cache_key = source.render_cache_key();
         let label = source.label();
@@ -775,97 +800,133 @@ fn decode_scene(
             mask,
             mut effects,
         } = source;
+        let mut reads_frame = false;
         let decoded = match content {
-            PreviewContent::Scene { scene } => DecodedContent::Scene(Box::new(decode_scene(
-                *scene,
-                videos,
-                images,
-                native_canvases,
-                text,
-                errors,
-            ))),
-            content => match decode_source(&content, videos, images, native_canvases, text) {
-                Ok(mut frame) => {
-                    if let Some((plan, passes)) = &animation {
-                        let size = match &content {
-                            PreviewContent::Shape { plan, .. } => {
-                                Some((plan.width.round() as u32, plan.height.round() as u32))
-                            }
-                            _ => None,
-                        };
-                        match freya_nle_render::rasterize_animation(plan, &frame, size, text) {
-                            Ok(None) => continue,
-                            Ok(Some((next, delta))) if *passes <= effects.len() => {
-                                frame = Arc::new(next);
-                                effects.drain(..*passes);
-                                // LayerTransform adds the pivot back after rotation.
-                                // ExEdit's image centre instead maps to the draw origin.
-                                transform.x += delta.x - delta.pivot_x;
-                                transform.y += delta.y - delta.pivot_y;
-                                transform.pivot_x += delta.pivot_x;
-                                transform.pivot_y += delta.pivot_y;
-                                transform.z += delta.z;
-                                transform.rotation_x_degrees += delta.rotation_x;
-                                transform.rotation_y_degrees += delta.rotation_y;
-                                transform.rotation_z_degrees += delta.rotation_z;
-                                transform.scale_percent = (transform.scale_percent
-                                    * (delta.scale_percent / 100.0))
-                                    .clamp(0.0, 1.0e6);
-                                transform.opacity *= delta.opacity;
-                            }
-                            Ok(_) => errors
-                                .push(format!("clip #{clip_id}: invalid animation pass count")),
-                            Err(error) => {
-                                errors.push(format!("clip #{clip_id} ({label}) animation: {error}"))
-                            }
-                        }
-                    }
-                    if animation.is_some() || matches!(content, PreviewContent::Script { .. }) {
-                        // A module or image can change without changing the plan or
-                        // presentation time. Stamp fresh decodes, not every repaint.
-                        let mut stamp = DefaultHasher::new();
-                        cache_key.hash(&mut stamp);
-                        frame.width.hash(&mut stamp);
-                        frame.height.hash(&mut stamp);
-                        frame.rgba.hash(&mut stamp);
-                        cache_key = stamp.finish();
-                    }
-                    DecodedContent::Frame(frame)
-                }
-                Err(error) => {
-                    errors.push(format!("clip #{clip_id} ({label}): {error}"));
-                    continue;
-                }
-            },
-        };
-        layers.push(DecodedLayer {
-            cache_key,
-            timeline_layer,
-            transform,
-            blend_mode,
-            crop,
-            mask: mask.map(|scene| {
-                Box::new(decode_scene(
+            PreviewContent::Scene { scene } => {
+                DecodedContent::Scene(Box::new(decode_with_capture(
                     *scene,
                     videos,
                     images,
                     native_canvases,
                     text,
                     errors,
+                    capture,
+                )))
+            }
+            content => {
+                let mut read = || {
+                    if prefix
+                        .layers
+                        .iter()
+                        .any(|l| l.timeline_layer < timeline_layer)
+                    {
+                        return capture(&prefix, timeline_layer);
+                    }
+                    // An empty frame is opaque black, not the preview's UI clear colour.
+                    let (width, height) = (prefix.width, prefix.height);
+                    if width == 0 || height == 0 || width.max(height) > MAX_SCRIPT_DIMENSION as u32
+                    {
+                        return Err("invalid script frame dimensions".into());
+                    }
+                    Ok(ScriptPixels {
+                        width: width.into(),
+                        height: height.into(),
+                        rgba: [0, 0, 0, 255].repeat((width * height) as usize),
+                    })
+                };
+                let mut backdrop = ScriptFrameBuffer::new(&mut read);
+                let result = match &content {
+                    PreviewContent::Script { plan } => {
+                        rasterize_script_layer(plan, text, &mut backdrop).map(Arc::new)
+                    }
+                    _ => decode_source(&content, videos, images, native_canvases, text),
+                };
+                let mut frame = match result {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        errors.push(format!("clip #{clip_id} ({label}): {error}"));
+                        continue;
+                    }
+                };
+                reads_frame = backdrop.captured();
+                if let Some((plan, passes)) = &animation {
+                    let size = match &content {
+                        PreviewContent::Shape { plan, .. } => {
+                            Some((plan.width.round() as u32, plan.height.round() as u32))
+                        }
+                        _ => None,
+                    };
+                    match freya_nle_render::rasterize_animation_with_frame(
+                        plan,
+                        &frame,
+                        size,
+                        text,
+                        &mut backdrop,
+                    ) {
+                        Ok(None) => continue,
+                        Ok(Some((next, delta))) if *passes <= effects.len() => {
+                            reads_frame = backdrop.captured();
+                            frame = Arc::new(next);
+                            effects.drain(..*passes);
+                            // LayerTransform adds the pivot back after rotation.
+                            // ExEdit's image centre instead maps to the draw origin.
+                            transform.x += delta.x - delta.pivot_x;
+                            transform.y += delta.y - delta.pivot_y;
+                            transform.pivot_x += delta.pivot_x;
+                            transform.pivot_y += delta.pivot_y;
+                            transform.z += delta.z;
+                            transform.rotation_x_degrees += delta.rotation_x;
+                            transform.rotation_y_degrees += delta.rotation_y;
+                            transform.rotation_z_degrees += delta.rotation_z;
+                            transform.scale_percent = (transform.scale_percent
+                                * (delta.scale_percent / 100.0))
+                                .clamp(0.0, 1.0e6);
+                            transform.opacity *= delta.opacity;
+                        }
+                        Ok(_) => {
+                            errors.push(format!("clip #{clip_id}: invalid animation pass count"))
+                        }
+                        Err(error) => {
+                            errors.push(format!("clip #{clip_id} ({label}) animation: {error}"))
+                        }
+                    }
+                }
+                if animation.is_some() || matches!(content, PreviewContent::Script { .. }) {
+                    // A module or image can change without changing the plan or
+                    // presentation time. Stamp fresh decodes, not every repaint.
+                    let mut stamp = DefaultHasher::new();
+                    cache_key.hash(&mut stamp);
+                    frame.width.hash(&mut stamp);
+                    frame.height.hash(&mut stamp);
+                    frame.rgba.hash(&mut stamp);
+                    cache_key = stamp.finish();
+                }
+                DecodedContent::Frame(frame)
+            }
+        };
+        prefix.layers.push(DecodedLayer {
+            cache_key,
+            reads_frame,
+            timeline_layer,
+            transform,
+            blend_mode,
+            crop,
+            mask: mask.map(|scene| {
+                Box::new(decode_with_capture(
+                    *scene,
+                    videos,
+                    images,
+                    native_canvases,
+                    text,
+                    errors,
+                    capture,
                 ))
             }),
             effects,
             content: decoded,
         });
     }
-    DecodedScene {
-        instance_key: scene.instance_key,
-        width: scene.width,
-        height: scene.height,
-        camera: scene.camera,
-        opaque_background: scene.opaque_background,
-        layers,
-    }
+    prefix
 }
 
 fn decode_source(
@@ -924,19 +985,7 @@ fn decode_source(
             rasterize_procedural_object(plan, *timestamp_seconds)
                 .map_err(|error| error.to_string())?,
         )),
-        PreviewContent::Script { plan } => {
-            // Each script layer gets its own allowance: a runaway script fails alone
-            // instead of silencing every other script object in the scene.
-            let output = freya_nle_render::evaluate_script_layer(
-                plan,
-                ScriptDrawBudget::for_raster(),
-                text,
-            )?;
-            let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
-            let frame = rasterize_script_object(&output, screen, text, 0.0)
-                .map_err(|error| error.to_string())?;
-            Ok(Arc::new(frame))
-        }
+        PreviewContent::Script { .. } => unreachable!("scripts need the scene prefix"),
         PreviewContent::NativeCanvas { width, height } => {
             let key = (*width, *height);
             if let Some(frame) = native_canvases.get(&key) {
@@ -982,6 +1031,25 @@ mod tests {
     use freya_nle_core::api::{
         RgbaColor, ShapeGradientKind, ShapeKind, TextAlignment, TextRenderPlan,
     };
+
+    fn decode_scene(
+        scene: PreviewScene,
+        videos: &mut HashMap<PathBuf, VideoDecoder>,
+        images: &mut ImageCache,
+        native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
+        text: &TextRasterizer,
+        errors: &mut Vec<String>,
+    ) -> DecodedScene {
+        decode_with_capture(
+            scene,
+            videos,
+            images,
+            native_canvases,
+            text,
+            errors,
+            &mut no_capture,
+        )
+    }
 
     fn empty_scene() -> PreviewScene {
         PreviewScene {
@@ -1366,6 +1434,109 @@ mod tests {
             unreachable!()
         };
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn frame_reads_are_lazy_and_failed_animation_reads_keep_the_source() {
+        let mut scene = animation_scene(&["copybuffer('obj','frm'); assert(getpixel(0,0)==0)"]);
+        let mut errors = Vec::new();
+        let first = decode_animation(scene.clone(), &mut errors);
+        assert!(errors.is_empty());
+        let DecodedContent::Frame(frame) = first.content else {
+            unreachable!()
+        };
+        assert_eq!(frame.rgba, [0, 0, 0, 255].repeat(32 * 24));
+        scene.layers[0].timeline_layer = 1;
+        let mut source = shape_source(20);
+        source.timeline_layer = 0;
+        scene.layers.insert(0, source);
+        let mut calls = 0;
+        let decoded = decode_with_capture(
+            scene,
+            &mut HashMap::new(),
+            &mut ImageCache::default(),
+            &mut HashMap::new(),
+            &TextRasterizer::new(),
+            &mut errors,
+            &mut |prefix, before| {
+                assert_eq!(before, 1);
+                assert_eq!(prefix.layers.len(), 1);
+                calls += 1;
+                Err("readback failed".into())
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("readback failed"), "{errors:?}");
+        assert_eq!(decoded.layers.len(), 2);
+        assert!(!decoded.layers[1].reads_frame);
+        let DecodedContent::Frame(frame) = &decoded.layers[1].content else {
+            unreachable!()
+        };
+        assert!(frame.rgba.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn script_frame_reads_use_the_current_filtered_scene_before_preview_scaling() {
+        use freya_nle_core::api::TimelineState;
+        use serde_json::json;
+        let document = TimelineState::from_json(&serde_json::to_vec(&json!({
+            "version":3,"settings":{"width":32,"height":24,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":30,"width":32,"height":24}],
+            "clips":[
+                {"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"layer":0,"effects":[
+                    {"id":"aviutl_script","params":{"scriptBody":"load('figure','background',0xffffff)"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('Monochrome','color',obj.frame==0 and 0xff0000 or 0x00ff00,'preserveLuma',false)"}}]},
+                {"id":2,"sceneId":1,"type":"aviutl_script","duration":30,"layer":1,"effects":[
+                    {"id":"aviutl_script","params":{"scriptBody":"copybuffer('tmp','frm'); load('tmp',24,8,8,8); assert(getpixel(3,3)==(obj.frame==0 and 0xff0000 or 0x00ff00)); effect('Invert','luma',1,'chroma',1)"}}]},
+                {"id":3,"sceneId":1,"type":"rect","duration":30,"layer":2,"effects":[
+                    {"id":"rect","params":{"sizeW":4,"sizeH":4,"color":"#000000"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"load('framebuffer',12,8,8,8); assert(obj.w==8 and obj.h==8); obj.ox=-10"}}]}
+            ]
+        })).unwrap()).unwrap().snapshot();
+        let mut planner = crate::PreviewPlanner::new(&document, None);
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut surface = crate::PreviewSurface::new(device, queue);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut decoder = surface.media_preview(Arc::new(move || sender.send(()).unwrap()));
+        for (time, scale) in [(0, 1.0), (1, 0.5), (0, 1.0)] {
+            let plan = planner.build(&document, 1, time).unwrap();
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+            surface.set_render_scale(scale);
+            decoder.request_fresh(plan.scene);
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
+            let batch = decoder.poll().unwrap();
+            assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+            assert_eq!(
+                batch
+                    .scene
+                    .layers
+                    .iter()
+                    .map(|l| l.reads_frame)
+                    .collect::<Vec<_>>(),
+                [false, true, true]
+            );
+            surface.compose(&batch.scene, batch.generation);
+            let pixels = surface.read_rgba().unwrap();
+            let pixel = |x: f32| {
+                pixels.as_chunks::<4>().0
+                    [(12. * scale) as usize * (32. * scale) as usize + (x * scale) as usize]
+            };
+            let (source, changed) = if time == 0 {
+                ([255, 0, 0, 255], [0, 255, 255, 255])
+            } else {
+                ([0, 255, 0, 255], [255, 0, 255, 255])
+            };
+            assert_eq!(pixel(26.), source);
+            assert_eq!(pixel(16.), changed);
+            assert_eq!(pixel(6.), changed);
+        }
     }
 
     #[test]

@@ -462,6 +462,42 @@ fn probe_script_entries(size: (u32, u32)) {
             if reference_cn
                 && matches!(
                     context.script_name.as_str(),
+                    "临时保存@临时保存读取"
+                        | "临时保存(4面)@临时保存读取"
+                        | "帧缓存覆盖@白水动画"
+                        | "4:3转换（16:9专用）@白水物件"
+                )
+            {
+                use freya_nle_core::exo::ScriptBufferTransfer;
+                let captures = result
+                    .as_ref()
+                    .unwrap()
+                    .buffer_ops
+                    .iter()
+                    .filter_map(|op| match &op.transfer {
+                        ScriptBufferTransfer::CaptureFrame {
+                            destination,
+                            width,
+                            height,
+                            ..
+                        } => Some((destination.as_ref(), *width, *height)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                match context.script_name.as_str() {
+                    "4:3转换（16:9专用）@白水物件" => {
+                        assert_eq!(captures.len(), 3);
+                        assert_eq!(captures[2], ("obj", 1440, 1080));
+                    }
+                    "临时保存(4面)@临时保存读取" => {
+                        assert_eq!(captures, [("obj", 1920, 1080)])
+                    }
+                    _ => assert_eq!(captures, [("tmp", 1920, 1080)]),
+                }
+            }
+            if reference_cn
+                && matches!(
+                    context.script_name.as_str(),
                     "对角线裁剪"
                         | "主体@裁剪擦除"
                         | "线性擦除@新式效果1"
@@ -753,12 +789,11 @@ fn probe_script_entries(size: (u32, u32)) {
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
-        // Seven diagonal presets above skip empty images (six used to
-        // emit phantom filters and one rejected atan(0/0)). At 320x180
-        // three pixel loops start reading and sphere fragments hit the draw cap.
+        // Four frame-buffer presets plan draws/transfers directly. The ones
+        // reading pixels from a capture still require the raster worker.
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (491, 247, 49, 33),
-            (320, 180) => (487, 244, 50, 40),
+            (0, 0) => (495, 247, 49, 33),
+            (320, 180) => (491, 244, 50, 40),
             _ => unreachable!(),
         };
         assert!(
@@ -768,6 +803,78 @@ fn probe_script_entries(size: (u32, u32)) {
                 && filtered_animations >= filtered,
             "CN corpus regression at {size:?}: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
+    use freya_nle_core::exo::ScriptPixels;
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=64\nheight=48\nrate=30\nscale=1\nlength=60\n\
+         [0]\nstart=1\nend=60\nlayer=2\n[0.0]\n_name=図形\nサイズ=8\n\
+         [0.1]\n_name=动画效果\nname=帧缓存覆盖@白水动画\ntrack2=100\n\
+         [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(0);
+    let animation = frame.layers[0].animation.as_ref().unwrap();
+    let input = VideoFrame {
+        width: 16,
+        height: 16,
+        rgba: [255, 0, 0, 255].repeat(16 * 16),
+        timestamp_seconds: 0.0,
+    };
+    let mut capture = || {
+        Ok(ScriptPixels {
+            width: 64,
+            height: 48,
+            rgba: [32, 96, 160, 255].repeat(64 * 48),
+        })
+    };
+    let (image, _) = rasterize_animation_with_frame(
+        animation,
+        &input,
+        None,
+        &TextRasterizer::new(),
+        &mut ScriptFrameBuffer::new(&mut capture),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((image.width, image.height), (64, 48));
+    let pixels = image.rgba.as_chunks::<4>().0;
+    for y in 0..48 {
+        for x in 0..64 {
+            let expected = if (24..40).contains(&x) && (16..32).contains(&y) {
+                [32, 96, 160, 255]
+            } else {
+                [0; 4]
+            };
+            assert_eq!(pixels[y * 64 + x], expected, "{x},{y}");
+        }
     }
 }
 

@@ -9,7 +9,8 @@ mod text;
 pub use effects::{NativeEffectMode, NativeRenderDefinition, VisualEffect};
 pub use procedural::{ProceduralRasterError, rasterize_procedural_object};
 pub use script::{
-    ScriptRasterError, evaluate_script_layer, pixels_for_plan, rasterize_animation,
+    ScriptFrameBuffer, ScriptRasterError, evaluate_script_layer, pixels_for_plan,
+    rasterize_animation, rasterize_animation_with_frame, rasterize_script_layer,
     rasterize_script_object,
 };
 pub use shape::{ShapeRasterError, rasterize_shape};
@@ -1988,6 +1989,9 @@ impl CompositionSource<'_> {
 pub struct CompositionLayer<'a> {
     /// Stable for one clip and media source while the preview is alive.
     pub cache_key: u64,
+    /// A script that samples the composite must draw after its sources.
+    /// Camera and timeline sorting apply within each consecutive group.
+    pub group: u32,
     pub source: CompositionSource<'a>,
     pub timeline_layer: i32,
     pub transform: LayerTransform,
@@ -2058,6 +2062,9 @@ fn ordered_composition_layers<'layers, 'source>(
         .unwrap_or_else(|| default_camera(projection.logical_size.1.max(1) as f32));
     let mut ordered = layers.iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
+        if left.group != right.group {
+            return left.group.cmp(&right.group);
+        }
         let left_depth = qt_transparent_camera_depth(left.transform, camera);
         let right_depth = qt_transparent_camera_depth(right.transform, camera);
         right_depth
@@ -3959,6 +3966,7 @@ mod tests {
     ) -> CompositionLayer<'_> {
         CompositionLayer {
             cache_key,
+            group: 0,
             source: CompositionSource::Frame(frame),
             timeline_layer,
             transform,

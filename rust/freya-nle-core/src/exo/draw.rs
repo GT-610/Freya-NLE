@@ -24,8 +24,8 @@
 //! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
 //!   so their sequences can differ from the original project's.
 //! - Pixel reads ask the caller for one current-image raster. Writes snapshot
-//!   that raster for subsequent draws; frame-buffer access, other layers' pixels and
-//!   movie loads return [`ScriptDrawError::Unsupported`].
+//!   that raster for subsequent draws. Frame captures are ordered transfers: the
+//!   rasterizer supplies the composite, never the planning VM.
 //!
 //! The obj field set and units come from ExEdit's Lua reference (`lua.txt`): rotations
 //! are degrees where 360 is one turn, `obj.alpha` is 0.0–1.0, `obj.aspect` is -1.0–1.0
@@ -727,6 +727,15 @@ pub struct ScriptBufferOp {
 pub enum ScriptBufferTransfer {
     /// Explicit drawtarget dimensions reset the virtual canvas, even if unchanged.
     ClearTemp { width: u32, height: u32 },
+    /// Snapshot the composited scene, including preceding frame draws but not
+    /// later ones. The destination is either the private object or `tmp`.
+    CaptureFrame {
+        destination: Arc<str>,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
     /// Load an independent copy of a virtual canvas region into the object.
     LoadTempRegion {
         x: u32,
@@ -1131,7 +1140,14 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
-    let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
+    let copybuffer = vm.native_with(
+        copybuffer,
+        Box::new([
+            state_arg,
+            Value::Int(context.screen.0.into()),
+            Value::Int(context.screen.1.into()),
+        ]),
+    );
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
     let interpolation = vm.native(super::motion::interpolation);
     let getinfo = vm.native_with(getinfo, Box::new([state_arg, Value::Bool(context.saving)]));
@@ -1560,11 +1576,19 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             set_table_field(vm, obj, "h", Value::Int(height))?;
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
         }
-        b"tempbuffer" | b"tmp" => {
-            let known = temp_dimensions(vm, state);
+        b"framebuffer" | b"tempbuffer" | b"tmp" => {
+            let frame = kind == "framebuffer";
+            let known = if frame {
+                Some(screen_dimensions(vm, function))
+            } else {
+                temp_dimensions(vm, state)
+            };
             let (w, h) = if arguments > 1 {
-                let [x, y, w, h] = [1, 2, 3, 4]
-                    .map(|i| number_arg(vm, function, arguments, i).unwrap_or_default() as i64);
+                let [x, y, w, h] = [1, 2, 3, 4].map(|i| {
+                    i64::from(super::globals::lua_integer(
+                        number_arg(vm, function, arguments, i).unwrap_or_default(),
+                    ))
+                });
                 if x < 0
                     || y < 0
                     || !valid_temp_size(w, h)
@@ -1578,17 +1602,26 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                     set_table_field(vm, obj, "h", Value::Int(0))?;
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 }
-                record_operation(
-                    vm,
-                    state,
+                let op = if frame {
+                    ScriptBufferTransfer::CaptureFrame {
+                        destination: "obj".into(),
+                        x: x as u32,
+                        y: y as u32,
+                        width: w as u32,
+                        height: h as u32,
+                    }
+                } else {
                     ScriptBufferTransfer::LoadTempRegion {
                         x: x as u32,
                         y: y as u32,
                         width: w as u32,
                         height: h as u32,
-                    },
-                )?;
+                    }
+                };
+                record_operation(vm, state, op)?;
                 (w, h)
+            } else if frame {
+                capture_frame(vm, state, function, "obj")?
             } else {
                 let source = buffer_resource(vm, "tmp")?;
                 record_transfer(vm, state, "obj", source)?;
@@ -1805,15 +1838,63 @@ fn read_uv(vm: &mut Vm, function: u32, arguments: u32, base: u32) -> [f64; 8] {
     uv
 }
 
-/// `obj.copybuffer(dst, src)`: copies image buffers. The virtual buffer and named
-/// caches are carried; the frame buffer is composed after every layer, so a script
-/// cannot copy from it here and the call fails rather than inventing its content.
+fn screen_dimensions(vm: &Vm, function: u32) -> (i64, i64) {
+    let [w, h] = [1, 2].map(|i| number_of(vm.nat_upval(function, i)).expect("host screen") as i64);
+    (w, h)
+}
+
+fn capture_frame(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    function: u32,
+    destination: &str,
+) -> Result<(i64, i64), LuaError> {
+    let (w, h) = screen_dimensions(vm, function);
+    if !valid_temp_size(w, h) {
+        return Err(host_error(vm, "invalid frame buffer dimensions"));
+    }
+    record_operation(
+        vm,
+        state,
+        ScriptBufferTransfer::CaptureFrame {
+            destination: destination.into(),
+            x: 0,
+            y: 0,
+            width: w as u32,
+            height: h as u32,
+        },
+    )?;
+    Ok((w, h))
+}
+
+/// `obj.copybuffer(dst, src)`: the frame is a source, never a destination.
 fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
     let destination = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.copybuffer expects a destination"))?;
     let source = string_arg(vm, function, arguments, 1)
         .ok_or_else(|| host_error(vm, "obj.copybuffer expects a source"))?;
+    if matches!(source.as_str(), "frm" | "frame" | "framebuffer") {
+        match destination.as_str() {
+            "obj" | "object" => {
+                let (w, h) = capture_frame(vm, state, function, "obj")?;
+                set_table_field(vm, state, "projected", Value::Bool(false))?;
+                select_object_buffer(vm, state, w, h)?;
+            }
+            "tmp" | "tempbuffer" => {
+                let (w, h) = capture_frame(vm, state, function, "tmp")?;
+                set_table_field(vm, state, "tmp_w", Value::Int(w))?;
+                set_table_field(vm, state, "tmp_h", Value::Int(h))?;
+            }
+            _ => {
+                return Err(unsupported_error(
+                    vm,
+                    &format!("obj.copybuffer(\"{destination}\", \"{source}\")"),
+                ));
+            }
+        }
+        return Ok(vm.nat_return(function, &[Value::Bool(true)]));
+    }
     // The object's image as a destination changes the current resource; as a source
     // it is the current resource snapshot.
     match destination.as_str() {
@@ -1821,13 +1902,6 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
             let name = match source.as_str() {
                 "tmp" | "tempbuffer" => "tmp".to_owned(),
                 other if other.starts_with("cache:") => other.to_owned(),
-                // The frame is not readable from inside a layer.
-                "frm" | "frame" | "framebuffer" | "object" | "obj" => {
-                    return Err(unsupported_error(
-                        vm,
-                        &format!("obj.copybuffer(\"obj\", \"{source}\")"),
-                    ));
-                }
                 _ => {
                     return Err(unsupported_error(
                         vm,
@@ -5086,10 +5160,51 @@ mod tests {
     }
 
     #[test]
+    fn frame_captures_use_host_dimensions_and_ordered_integer_regions() {
+        let out = evaluate(
+            r#"
+            obj.screen_w=1; obj.screen_h=2
+            assert(load('framebuffer') and obj.w==1920 and obj.h==1080); draw()
+            assert(load('framebuffer',1.5,2.5,3.5,5.5) and obj.w==4 and obj.h==6)
+            assert(not load('framebuffer',1919,0,2,2) and obj.w==0 and obj.h==0)
+            assert(not load('framebuffer',-1,0,1,1))
+            assert(not load('framebuffer',0,0,1/0,1))
+            assert(copybuffer('tmp','frm') and obj.w==0)
+            assert(load('tempbuffer',1919,1079,1,1) and obj.w==1)
+            assert(copybuffer('obj','framebuffer') and obj.w==1920 and obj.h==1080)
+        "#,
+        )
+        .unwrap();
+        assert_eq!(out.buffer_ops.len(), 5);
+        assert_eq!(out.buffer_ops[0].after_draw, 0);
+        assert_eq!(out.buffer_ops[1].after_draw, 1);
+        assert_eq!(
+            out.buffer_ops[1].transfer,
+            ScriptBufferTransfer::CaptureFrame {
+                destination: "obj".into(),
+                x: 2,
+                y: 2,
+                width: 4,
+                height: 6,
+            }
+        );
+        assert_eq!(
+            out.buffer_ops[2].transfer,
+            ScriptBufferTransfer::CaptureFrame {
+                destination: "tmp".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+        assert_eq!(out.buffer_ops[0].transfer, out.buffer_ops[4].transfer);
+    }
+
+    #[test]
     fn unavailable_buffer_sources_fail_instead_of_inventing_content() {
         for body in [
-            "obj.copybuffer(\"obj\",\"frm\")",
-            "obj.copybuffer(\"tmp\",\"framebuffer\")",
+            "obj.copybuffer(\"cache:a\",\"frm\")",
             "obj.copybuffer(\"framebuffer\",\"obj\")",
             "obj.copybuffer(\"obj\",\"image:x.png\")",
         ] {

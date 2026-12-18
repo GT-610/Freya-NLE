@@ -1,10 +1,12 @@
-use crate::decode::{DecodedContent, DecodedScene};
+use crate::decode::{DecodedContent, DecodedScene, MediaPreview};
+use freya_nle_core::exo::{MAX_SCRIPT_DIMENSION, ScriptPixels};
 use freya_nle_media::VideoFrame;
 use freya_nle_render::{
     CompositionLayer, CompositionMask, CompositionSize, CompositionSource, Compositor,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use wgpu;
 
@@ -20,7 +22,7 @@ pub struct PreviewSurface {
     readback_capacity: u64,
     nested_surfaces: HashMap<u64, SceneSurface>,
     render_scale: f32,
-    msaa_samples: u32,
+    msaa_samples: Arc<AtomicU32>,
 }
 
 impl PreviewSurface {
@@ -36,7 +38,7 @@ impl PreviewSurface {
             readback_capacity: 0,
             nested_surfaces: HashMap::new(),
             render_scale: 1.0,
-            msaa_samples: 1,
+            msaa_samples: Arc::new(AtomicU32::new(1)),
         }
     }
 
@@ -58,10 +60,9 @@ impl PreviewSurface {
             2 | 4 | 8 => msaa_samples,
             _ => 1,
         };
-        if self.msaa_samples == msaa_samples {
+        if self.msaa_samples.swap(msaa_samples, Ordering::Relaxed) == msaa_samples {
             return false;
         }
-        self.msaa_samples = msaa_samples;
         self.compositor = Compositor::new_with_sample_count(
             &self.device,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -75,7 +76,45 @@ impl PreviewSurface {
         &self.texture
     }
 
+    /// Use the preview device, but never read the displayed texture. The worker
+    /// creates a separate full-resolution target only on the first actual read.
+    pub fn media_preview(&self, wake: Arc<dyn Fn() + Send + Sync>) -> MediaPreview {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let samples = Arc::clone(&self.msaa_samples);
+        let mut surface = None;
+        let mut stamp = 0u64;
+        MediaPreview::with_capture(wake, move |scene, before| {
+            let size = (scene.width, scene.height);
+            let max = device
+                .limits()
+                .max_texture_dimension_2d
+                .min(MAX_SCRIPT_DIMENSION as u32);
+            if size.0 == 0 || size.1 == 0 || size.0.max(size.1) > max {
+                return Err("invalid script frame dimensions".into());
+            }
+            let surface = surface.get_or_insert_with(|| Self::new(device.clone(), queue.clone()));
+            surface.set_msaa_samples(samples.load(Ordering::Relaxed));
+            stamp = stamp.wrapping_add(1);
+            surface.compose_inner(scene, stamp, Some(before));
+            Ok(ScriptPixels {
+                width: size.0.into(),
+                height: size.1.into(),
+                rgba: surface.read_rgba()?,
+            })
+        })
+    }
+
     pub fn compose(&mut self, scene: &DecodedScene, generation: u64) -> bool {
+        self.compose_inner(scene, generation, None)
+    }
+
+    fn compose_inner(
+        &mut self,
+        scene: &DecodedScene,
+        generation: u64,
+        before: Option<i32>,
+    ) -> bool {
         let logical_size = (scene.width.max(1), scene.height.max(1));
         let (width, height) = scaled_preview_size(logical_size, self.render_scale);
         let target_replaced = self.texture.width() != width || self.texture.height() != height;
@@ -83,19 +122,30 @@ impl PreviewSurface {
             self.replace_target(width, height);
         }
         let mut active_nested = HashSet::new();
-        let prepared = self.prepare_layers(scene, generation, &mut active_nested);
+        let prepared = self.prepare_layers(scene, generation, &mut active_nested, before);
         let layers = composition_layers(&prepared, generation);
-        self.compositor.render_scaled(
-            &self.device,
-            &self.queue,
-            &self.texture,
-            CompositionSize {
-                physical: (width, height),
-                logical: logical_size,
-            },
-            &layers,
-            scene.camera.as_ref(),
-        );
+        if before.is_some() {
+            self.compositor.render_opaque_black(
+                &self.device,
+                &self.queue,
+                &self.texture,
+                logical_size,
+                &layers,
+                scene.camera.as_ref(),
+            );
+        } else {
+            self.compositor.render_scaled(
+                &self.device,
+                &self.queue,
+                &self.texture,
+                CompositionSize {
+                    physical: (width, height),
+                    logical: logical_size,
+                },
+                &layers,
+                scene.camera.as_ref(),
+            );
+        }
         self.nested_surfaces
             .retain(|key, _| active_nested.contains(key));
         target_replaced
@@ -176,11 +226,18 @@ impl PreviewSurface {
         scene: &'a DecodedScene,
         generation: u64,
         active_nested: &mut HashSet<u64>,
+        before: Option<i32>,
     ) -> Vec<PreparedLayer<'a>> {
+        let mut group = 0;
         scene
             .layers
             .iter()
+            .filter(|layer| before.is_none_or(|end| layer.timeline_layer < end))
             .map(|layer| {
+                // A capture fences both sides. A later clip must not be
+                // depth-sorted between a script and the pixels it sampled.
+                let draw_group = group + u32::from(layer.reads_frame);
+                group = draw_group + u32::from(layer.reads_frame);
                 let source = match &layer.content {
                     DecodedContent::Frame(frame) => PreparedSource::Frame(frame.as_ref()),
                     DecodedContent::Scene(scene) => {
@@ -193,6 +250,7 @@ impl PreviewSurface {
                 };
                 PreparedLayer {
                     cache_key: layer.cache_key,
+                    group: draw_group,
                     source,
                     mask: layer.mask.as_deref().map(|scene| {
                         active_nested.insert(scene.instance_key);
@@ -219,9 +277,9 @@ impl PreviewSurface {
         active_nested: &mut HashSet<u64>,
     ) -> Arc<wgpu::Texture> {
         let size = (scene.width.max(1), scene.height.max(1));
-        let prepared = self.prepare_layers(scene, generation, active_nested);
+        let prepared = self.prepare_layers(scene, generation, active_nested, None);
         let layers = composition_layers(&prepared, generation);
-        let msaa_samples = self.msaa_samples;
+        let msaa_samples = self.msaa_samples.load(Ordering::Relaxed);
         let surface = self
             .nested_surfaces
             .entry(scene.instance_key)
@@ -281,6 +339,7 @@ enum PreparedSource<'a> {
 
 struct PreparedLayer<'a> {
     cache_key: u64,
+    group: u32,
     source: PreparedSource<'a>,
     mask: Option<PreparedMask>,
     timeline_layer: i32,
@@ -304,6 +363,7 @@ fn composition_layers<'a>(
         .iter()
         .map(|layer| CompositionLayer {
             cache_key: layer.cache_key,
+            group: layer.group,
             source: match &layer.source {
                 PreparedSource::Frame(frame) => CompositionSource::Frame(frame),
                 PreparedSource::Texture { texture, size } => CompositionSource::Texture {
