@@ -42,9 +42,13 @@ All notable changes to Freya NLE are documented in this file.
   - Animation effects can change the transform, filter the input, draw or
     edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
-  - Successive animation effects on one object can pass Lua globals and loaded
-    modules within a frame's planning stack, including Mobject's point and
-    receiver entries. Raster replay rebuilds prior globals in stack order.
+  - Animation effects on one object share Lua globals, loaded modules and a
+    random stream within each frame. Mobject's receiver can read its point,
+    and later scripts can use values computed from pixels or audio. Retrying
+    a read does not advance script counters or random numbers twice.
+    Cached `require` calls look for new modules in the current script's
+    directories. Invalid input or an exhausted Lua budget resets the stack's
+    shared state.
   - A script can produce up to 4,096 draws and 1,024 effect calls per layer
     evaluation, leaving room for dense procedural meshes and colour ramps
     while the instruction budget still bounds each frame.

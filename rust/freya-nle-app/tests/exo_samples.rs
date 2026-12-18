@@ -1280,21 +1280,26 @@ fn classic_flare_preserves_three_draws_and_two_distinct_blur_passes() {
     }
 }
 
-#[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
-fn classic_mobject_entries_share_coordinates_in_a_stack() {
+fn mobject_stack(middle: Option<&str>) -> freya_nle_core::api::SceneRenderPlan {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
         Path::new(&root),
         freya_nle_core::exo::TextEncoding::from_legacy_code_page(936),
     );
+    let receiver = 2 + usize::from(middle.is_some());
+    let extra = middle
+        .map(|name| format!("[0.2]\n_name=动画效果\nname={name}\ntrack2=100\n"))
+        .unwrap_or_default();
     let file = ExoFile::parse(
-        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
-         [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
-         [0.1]\n_name=动画效果\nname=点@Mobject\n\
-         [0.2]\n_name=动画效果\nname=接受@Mobject\ntrack0=2\ntrack1=300\n\
-         [0.3]\n_name=标准属性\nX=50\nY=20\n"
-            .as_bytes(),
+        format!(
+            "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+             [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
+             [0.1]\n_name=动画效果\nname=点@Mobject\n\
+             {extra}[0.{receiver}]\n_name=动画效果\nname=接受@Mobject\ntrack0=2\ntrack1=300\n\
+             [0.{}]\n_name=标准属性\nX=50\nY=20\n",
+            receiver + 1
+        )
+        .as_bytes(),
     )
     .unwrap();
     let scene = scene_for(&file);
@@ -1309,13 +1314,55 @@ fn classic_mobject_entries_share_coordinates_in_a_stack() {
         1,
         ImportPlacement::default(),
     );
-    assert_eq!(outcome.report.scripts, 2, "{:?}", outcome.report);
+    assert_eq!(outcome.report.scripts, receiver, "{:?}", outcome.report);
     project.clips = outcome.clips;
-    let mut planner =
-        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap()
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_mobject_entries_share_coordinates_in_a_stack() {
+    let mut planner = mobject_stack(None);
     // The installed receiver reads the point entry's global coordinate. At
     // zero distance it adds the full track0 strength (2) to Lua zoom (1).
     assert_eq!(planner.evaluate(5).layers[0].transform.scale_percent, 300.0);
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_mobject_receiver_reads_its_point_across_a_waveform_retry() {
+    use freya_nle_core::exo::ScriptAudio;
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
+    let mut planner = mobject_stack(Some("音频波形Plus4@音频"));
+    let frame = planner.evaluate(0);
+    let layer = &frame.layers[0];
+    assert_eq!(layer.transform.scale_percent, 100.0);
+    let input = VideoFrame {
+        width: 200,
+        height: 200,
+        rgba: [255, 0, 0, 255].repeat(200 * 200),
+        timestamp_seconds: 0.0,
+    };
+    let mut reads = 0;
+    let mut read = || {
+        reads += 1;
+        Ok(std::sync::Arc::new(
+            ScriptAudio::from_stereo(48_000, &[0.; 3200]).unwrap(),
+        ))
+    };
+    let (image, delta) = rasterize_animation_with_frame(
+        layer.animation.as_ref().unwrap(),
+        &input,
+        None,
+        &TextRasterizer::new(),
+        &mut ScriptFrameBuffer::default().with_audio(&mut read),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(reads, 1);
+    assert_eq!((image.width, image.height), (100, 100));
+    assert_eq!(delta.scale_percent, 300.0);
 }
 
 #[test]

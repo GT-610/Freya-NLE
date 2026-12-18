@@ -70,7 +70,7 @@ const MAX_EFFECTS: i64 = 1024;
 const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
 /// Extra `obj.setoption` pairs recorded for one evaluation.
 const MAX_OPTIONS: i64 = 64;
-/// Cumulative host-side pixel copies per evaluation. Lua's heap budget does
+/// Cumulative host-side pixel copies per VM. Lua's heap budget does
 /// not account for native byte vectors, including copy-on-write snapshots.
 const MAX_PIXEL_BYTES: usize = MAX_SCRIPT_DIMENSION as usize * MAX_SCRIPT_DIMENSION as usize * 4;
 pub const MAX_SCRIPT_DIMENSION: i64 = 8192;
@@ -889,8 +889,8 @@ pub fn evaluate_script_animation_with_size(
 /// clears only the stack before a draw (0x10064300). Here we keep globals and
 /// loaded modules within one planning stack, not across seeks or worker jobs.
 /// Budget exhaustion and invalid input discard the environment. Pixel/audio
-/// requests rerun in the same state; Lua mutations before the request are not
-/// rolled back, matching a script that restarts against the same VM globals.
+/// requests leave a partial state: the renderer retries in a fresh batch after
+/// replaying only completed entries with their original inputs.
 #[derive(Default)]
 pub struct ScriptAnimationBatch {
     cached: Option<AnimationVm>,
@@ -1146,13 +1146,27 @@ fn run_frame_inner(
     rasters: RasterInputs<'_>,
     (state, dispatch): (Gc<Table>, Option<Gc<Table>>),
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    let budget = CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES)));
-    let copies = vm.create_userdata(budget.clone());
-    set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
+    // getpixeldata views can escape into a module/global for the lifetime of
+    // the batch. They must share one native allocation limit across entries.
+    let limits = dispatch.unwrap_or(state);
+    let copies = match field(vm, limits, "copy_budget") {
+        value @ Value::Userdata(_) => value,
+        _ => {
+            let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
+            set_table_field(vm, limits, "copy_budget", copies)
+                .map_err(|e| runtime_error(vm, &e))?;
+            copies
+        }
+    };
+    if let Some(dispatch) = dispatch {
+        set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
+        set_table_field(vm, state, "limits", Value::Table(dispatch))
+            .map_err(|e| runtime_error(vm, &e))?;
+    }
     let pixels = vm.create_userdata(frame::FramePixels::new(
         context.screen,
         rasters.frames,
-        budget,
+        CopyBudget::from_value(copies),
     ));
     set_table_field(vm, state, "frame_pixels", pixels).map_err(|e| runtime_error(vm, &e))?;
     if let Some(audio) = host.audio.get() {
@@ -1986,20 +2000,24 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             };
             let resource = if let Value::Userdata(loader) = field(vm, state, "decoder") {
                 let decoder = loader.downcast::<ImageDecoder>().expect("host decoder").0;
-                let remaining = read_number(vm, state, "image_bytes")
+                let limits = match field(vm, state, "limits") {
+                    Value::Table(table) => table,
+                    _ => state,
+                };
+                let remaining = read_number(vm, limits, "image_bytes")
                     .unwrap_or(MAX_PIXEL_BYTES as f64) as usize;
-                let loads = read_number(vm, state, "image_loads").unwrap_or(0.0) as i64;
+                let loads = read_number(vm, limits, "image_loads").unwrap_or(0.0) as i64;
                 if loads >= MAX_DRAWS || remaining == 0 {
                     return Err(host_error(vm, "image load budget exceeded"));
                 }
-                set_table_field(vm, state, "image_loads", Value::Int(loads + 1))?;
+                set_table_field(vm, limits, "image_loads", Value::Int(loads + 1))?;
                 let Some(image) = decoder(Path::new(&resolved)).filter(ScriptPixels::valid) else {
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 };
                 let left = remaining
                     .checked_sub(image.rgba.len())
                     .ok_or_else(|| host_error(vm, "image load budget exceeded"))?;
-                set_table_field(vm, state, "image_bytes", Value::Int(left as i64))?;
+                set_table_field(vm, limits, "image_bytes", Value::Int(left as i64))?;
                 set_table_field(vm, obj, "w", Value::Int(image.width))?;
                 set_table_field(vm, obj, "h", Value::Int(image.height))?;
                 let data = PixelData::new(vm, state, image);
@@ -2819,6 +2837,13 @@ struct CopyBudget(Rc<Cell<usize>>);
 impl LuaUserdata for CopyBudget {}
 
 impl CopyBudget {
+    fn from_value(value: Value) -> Self {
+        let Value::Userdata(value) = value else {
+            unreachable!("host budget")
+        };
+        value.downcast::<Self>().expect("host budget").clone()
+    }
+
     fn charge(&self, vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
         let left = self
             .0
@@ -2835,15 +2860,9 @@ impl PixelData {
         Self::shared(vm, state, Arc::new(image))
     }
     fn shared(vm: &mut Vm, state: Gc<Table>, image: Arc<ScriptPixels>) -> Self {
-        let Value::Userdata(budget) = field(vm, state, "copy_budget") else {
-            unreachable!("host budget")
-        };
         Self {
             image,
-            budget: budget
-                .downcast::<CopyBudget>()
-                .expect("host budget")
-                .clone(),
+            budget: CopyBudget::from_value(field(vm, state, "copy_budget")),
         }
     }
     fn from_value(value: Value) -> Option<Self> {
@@ -6630,6 +6649,48 @@ mod tests {
         batch.evaluate(first, &ctx, &budget, None).unwrap();
         ctx.totalframe += 1;
         batch.evaluate(first, &ctx, &budget, None).unwrap();
+    }
+
+    #[test]
+    fn animation_batch_shares_native_copy_limits_with_escaped_pixel_views() {
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::for_raster();
+        let ctx = context();
+        let image = Arc::new(ScriptPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 20, 30, 255],
+        });
+        batch
+            .evaluate_with_image(
+                "saved=getpixeldata()",
+                &ctx,
+                &budget,
+                image.clone(),
+                None,
+                &[],
+            )
+            .unwrap();
+        // Leave room for just one 4-byte copy without allocating a full-sized frame.
+        let cached = batch.cached.as_mut().unwrap();
+        let limit = CopyBudget::from_value(field(&mut cached.vm, cached.dispatch, "copy_budget"));
+        limit.0.set(4);
+        let error = batch
+            .evaluate_with_image(
+                "saved[1]=42; assert(saved[1]==42 and getpixel(0,0,'rgb')==10); putpixel(0,0,0,1)",
+                &ctx,
+                &budget,
+                image.clone(),
+                None,
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ScriptDrawError::Runtime(ref reason) if reason.contains("pixel copy budget")),
+            "{error:?}"
+        );
+        assert_eq!(limit.0.get(), 0);
+        assert_eq!(image.rgba, [10, 20, 30, 255]);
     }
 
     #[test]

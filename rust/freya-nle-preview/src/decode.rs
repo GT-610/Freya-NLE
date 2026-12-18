@@ -133,6 +133,13 @@ impl PreviewSource {
         if let Some((plan, passes)) = &self.animation {
             passes.hash(&mut hasher);
             for step in &plan.scripts {
+                step.reset_state.hash(&mut hasher);
+                step.state_prefix.len().hash(&mut hasher);
+                for seed in &step.state_prefix {
+                    seed.size.hash(&mut hasher);
+                    seed.failed.hash(&mut hasher);
+                    hash_script_plan(&seed.script, &mut hasher);
+                }
                 step.replay.hash(&mut hasher);
                 hash_script_plan(&step.script, &mut hasher);
             }
@@ -1443,6 +1450,138 @@ mod tests {
             };
             assert_eq!(child.layers[0].transform.y, if mute { 0. } else { 8. });
         }
+    }
+
+    #[test]
+    fn animation_globals_survive_interleaved_filters_and_state_only_entries() {
+        let scene = animation_scene(&[
+            "shared={v=obj.w}; obj.ox=1",
+            "shared.v=shared.v+1; effect('Monochrome','color',0x00ff00,'preserveLuma',false)",
+            "shared.v=shared.v+2; obj.ox=2",
+            "shared.v=shared.v+4; obj.ox=99; error('ignore this transform')",
+            "assert(getpixel(4,3)==0x00ff00); obj.oy=shared.v; putpixel(0,0,shared.v,1)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.y), (13., 15.));
+        let DecodedContent::Frame(image) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!(&image.rgba[..4], &[0, 0, 15, 255]);
+    }
+
+    #[test]
+    fn animation_globals_from_decoded_pixels_reach_later_transforms() {
+        let scene = animation_scene(&[
+            "local r=getpixel(4,3,'rgb'); red=r",
+            "obj.ox=(red or 1)/5; obj.zoom=(red or 1)/255",
+            "obj.effect('Monochrome','color',red or 0,'preserveLuma',false)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            (layer.transform.x, layer.transform.scale_percent),
+            (61., 100.)
+        );
+        let DecodedContent::Frame(image) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!(&image.rgba[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn animation_invalid_entry_resets_globals_without_discarding_previous_pixels() {
+        let oversized = " ".repeat(freya_nle_core::exo::MAX_SCRIPT_BODY_BYTES + 1);
+        let scene = animation_scene(&[
+            "old=1; putpixel(0,0,0xabcdef,1)",
+            &oversized,
+            "assert(not old); new=2; obj.ox=new",
+            "assert(not old and new==2 and getpixel(0,0)==0xabcdef); obj.oy=new",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.y), (12., 2.));
+    }
+
+    #[test]
+    fn animation_globals_do_not_advance_twice_on_a_pixel_retry() {
+        let scene = animation_scene(&[
+            "shared={v=1}",
+            "shared.v=shared.v+1; effect('Monochrome','color',0xff,'preserveLuma',false); \
+             assert(getpixel(4,3)==0xff); obj.oy=shared.v",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(layer.transform.y, 2.);
+    }
+
+    #[test]
+    fn animation_retries_reuse_completed_inputs_and_publish_writes_once() {
+        let scene = animation_scene(&[
+            "package.preload.counter=function() local v=0; return function() v=v+1; return v end end",
+            "local next=require('counter'); assert(next()==1 and math.random(0,32766)==41); \
+             pixeloption('get','frm'); saved=getpixel(0,0); pixeloption('put','frm'); putpixel(0,0,0xabcdef,1)",
+            "assert(require('counter')()==2 and math.random(0,32766)==18467); \
+             local _,_,t=getaudio(nil,'audiobuffer','pcm'); assert(t[1]==8192); \
+             pixeloption('get','frm'); assert(getpixel(0,0)==0xabcdef and saved==0x123456); \
+             putpixel(1,1,0x001122,1)",
+            "assert(require('counter')()==3 and math.random(0,32766)==6334); obj.oy=getpixel(1,1)",
+        ]);
+        let (plan, _) = scene.layers[0].animation.as_ref().unwrap();
+        let mut reads = 0;
+        let mut capture = || {
+            reads += 1;
+            Ok(ScriptPixels {
+                width: 32,
+                height: 24,
+                rgba: [0x12, 0x34, 0x56, 255].repeat(32 * 24),
+            })
+        };
+        let mut mixes = 0;
+        let mut audio = || {
+            mixes += 1;
+            Ok(Arc::new(
+                ScriptAudio::from_stereo(48000, &[0.25; 8]).unwrap(),
+            ))
+        };
+        let mut frame = ScriptFrameBuffer::new(&mut capture).with_audio(&mut audio);
+        let input = VideoFrame {
+            width: 8,
+            height: 6,
+            rgba: [255, 0, 0, 255].repeat(48),
+            timestamp_seconds: 0.,
+        };
+        let (output, delta) = freya_nle_render::rasterize_animation_with_frame(
+            plan,
+            &input,
+            None,
+            &TextRasterizer::new(),
+            &mut frame,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            &frame.into_overlay().unwrap().rgba[..4],
+            &[0xab, 0xcd, 0xef, 255]
+        );
+        assert_eq!((reads, mixes), (1, 1));
+        assert_eq!(&output.rgba[36..40], &[0, 0x11, 0x22, 255]);
+        assert_eq!(delta.y, 0x1122 as f32);
+    }
+
+    #[test]
+    fn animation_cache_includes_the_script_between_two_visual_passes() {
+        let mut scene =
+            animation_scene(&["effect('Monochrome')", "colour=1", "putpixel(0,0,colour,1)"]);
+        let layer = &mut scene.layers[0];
+        let key = layer.render_cache_key();
+        let (plan, _) = layer.animation.as_mut().unwrap();
+        plan.scripts[1].state_prefix[0].script.body = "colour=2".into();
+        assert_ne!(key, layer.render_cache_key());
     }
 
     #[test]

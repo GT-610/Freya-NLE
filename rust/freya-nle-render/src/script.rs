@@ -706,36 +706,45 @@ pub fn evaluate_script_layer(
     evaluate_with_frame(
         plan,
         &with_media(budget),
-        None,
         text,
         &mut ScriptFrameBuffer::default(),
-        None,
     )
 }
 
 fn evaluate_with_frame(
     plan: &ScriptRenderPlan,
     budget: &ScriptDrawBudget,
-    image: Option<Arc<ScriptPixels>>,
     text: &TextRasterizer,
     frame: &mut ScriptFrameBuffer<'_>,
-    mut batch: Option<&mut freya_nle_core::exo::ScriptAnimationBatch>,
 ) -> Result<ScriptDrawOutput, String> {
-    let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
-    let mut object = None;
-    let mut frames = Vec::new();
+    let mut inputs = RetryInputs::default();
     let mut remaining = MAX_BUFFER_BYTES;
     loop {
-        let evaluation = if let Some(batch) = batch.as_deref_mut() {
-            let image = image
-                .clone()
-                .ok_or_else(|| "animation batch replay has no current image".to_owned())?;
-            plan.evaluate_animation_batch(batch, budget, image, object.clone(), &frames)
-        } else {
-            plan.evaluate_raster(budget, image.clone(), object.clone(), &frames)
-        };
-        let error = match evaluation {
-            Err(ScriptDrawError::NeedsAudio) => {
+        match plan.evaluate_raster(budget, None, inputs.object.clone(), &inputs.frames) {
+            Ok(output) => return Ok(output),
+            Err(error) => inputs.resolve(error, plan, budget, text, frame, &mut remaining)?,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RetryInputs {
+    object: Option<Arc<ScriptPixels>>,
+    frames: Vec<Arc<ScriptPixels>>,
+}
+
+impl RetryInputs {
+    fn resolve(
+        &mut self,
+        error: ScriptDrawError,
+        plan: &ScriptRenderPlan,
+        budget: &ScriptDrawBudget,
+        text: &TextRasterizer,
+        frame: &mut ScriptFrameBuffer<'_>,
+        remaining: &mut usize,
+    ) -> Result<(), String> {
+        match &error {
+            ScriptDrawError::NeedsAudio => {
                 let read = frame
                     .audio
                     .as_mut()
@@ -743,34 +752,36 @@ fn evaluate_with_frame(
                 if !budget.supply_audio(read()?) {
                     return Err("script requested timeline audio twice".into());
                 }
-                continue;
+                return Ok(());
             }
-            Err(error @ ScriptDrawError::NeedsPixels { .. }) => error,
-            result => return result.map_err(|e| e.to_string()),
-        };
+            ScriptDrawError::NeedsPixels { .. } => {}
+            _ => return Err(error.to_string()),
+        }
+        let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
         // Reads separated by a frame draw need a fresh snapshot of that
         // prefix. Bound both replay count and the bytes retained across VMs.
         let screen_read = matches!(&error,
             ScriptDrawError::NeedsPixels { buffer: Some(b), .. } if b.name.as_ref() == "frm"
         );
         if screen_read {
-            if frames.len() >= 8
-                || u64::from(screen.0) * u64::from(screen.1) > (remaining / 4) as u64
+            if self.frames.len() >= 8
+                || u64::from(screen.0) * u64::from(screen.1) > (*remaining / 4) as u64
             {
                 return Err("frame pixel replay budget exceeded".into());
             }
-        } else if object.is_some() {
+        } else if self.object.is_some() {
             return Err(error.to_string());
         }
         let pixels = request_pixels(&error, text, 0.0, screen, frame)?;
-        remaining = remaining
+        *remaining = remaining
             .checked_sub(pixels.rgba.len())
             .ok_or("pixel replay budget exceeded")?;
         if screen_read {
-            frames.push(Arc::new(pixels));
+            self.frames.push(Arc::new(pixels));
         } else {
-            object = Some(Arc::new(pixels));
+            self.object = Some(Arc::new(pixels));
         }
+        Ok(())
     }
 }
 
@@ -866,7 +877,7 @@ pub fn rasterize_script_layer(
     frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<VideoFrame, String> {
     let budget = with_media(ScriptDrawBudget::for_raster());
-    let output = evaluate_with_frame(plan, &budget, None, text, frame, None)?;
+    let output = evaluate_with_frame(plan, &budget, text, frame)?;
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     let previous = frame.overlay.clone();
     let result = rasterize_with_frame(&output, screen, text, 0.0, frame);
