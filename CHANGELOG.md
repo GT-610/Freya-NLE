@@ -39,6 +39,9 @@ All notable changes to Freya NLE are documented in this file.
   - Animation effects can change the transform, filter the input, draw or
     edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
+  - A script can produce up to 4,096 draws and 1,024 effect calls per layer
+    evaluation, leaving room for dense procedural meshes and colour ramps
+    while the instruction budget still bounds each frame.
   - Classic `rand` returns integers including both endpoints. Negative seeds
     share the classic sequence; other seeds use Freya clip IDs.
   - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded

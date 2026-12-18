@@ -60,10 +60,10 @@ const MEMORY_CAP: usize = 16 * 1024 * 1024;
 pub const MAX_SCRIPT_BODY_BYTES: usize = 256 * 1024;
 /// Keep ordinary raster work bounded. Particle presets can stamp a shared
 /// filtered sprite many times without repeating its decode or filter work.
-const MAX_DRAWS: i64 = 1024;
+const MAX_DRAWS: i64 = 4096;
 const MAX_SPRITE_DRAWS: i64 = 4096;
 /// Effect invocations one script may record.
-const MAX_EFFECTS: i64 = 128;
+const MAX_EFFECTS: i64 = 1024;
 /// Native strings retained by one output, independently of the VM heap.
 const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
 /// Extra `obj.setoption` pairs recorded for one evaluation.
@@ -4233,7 +4233,7 @@ mod tests {
         .unwrap();
         assert_eq!(output, evaluate(&format!("{setup} {finish}")).unwrap());
         assert!(matches!(
-            evaluate("for i=1,129 do effect('放射光') end"),
+            evaluate("for i=1,1025 do effect('放射光') end"),
             Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit")
         ));
     }
@@ -4551,7 +4551,7 @@ mod tests {
         assert_eq!(xyz(1), [2095.0, -14474.0, 9227.0]);
         assert_eq!(xyz(2), [7606.0, -29354.0, 18767.0]);
         assert!(
-            matches!(evaluate("for i=1,129 do effect('振动') end"), Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit"))
+            matches!(evaluate("for i=1,1025 do effect('振动') end"), Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit"))
         );
     }
 
@@ -4912,7 +4912,7 @@ mod tests {
             "effect('亮度键','type',1.5)",
             "effect('RGB分离','type',6)",
             "effect('RGB分离','type',-1)",
-            "for i=1,129 do effect('モザイク') end",
+            "for i=1,1025 do effect('モザイク') end",
         ] {
             assert!(
                 evaluate(&format!("load('figure','circle',0,8); {call}")).is_err(),
@@ -4927,7 +4927,7 @@ mod tests {
         assert_eq!(output.draws.len(), 1500);
         assert_eq!(output.buffer_ops.len(), 2);
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
-        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,1025 do draw() end").is_err());
+        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,4097 do draw() end").is_err());
         assert!(
             evaluate("load('figure','circle',0,5); effect('Blur'); for i=1,4097 do draw() end")
                 .is_err()
@@ -6005,6 +6005,38 @@ mod tests {
         assert!(budget.supply_audio(audio.clone()));
         assert!(!budget.supply_audio(audio));
         evaluate_script_draw(body, &context(), &budget).unwrap();
+    }
+
+    #[test]
+    fn dense_effect_and_draw_lists_keep_bounded_headroom() {
+        let budget = ScriptDrawBudget::new(4_000_000);
+        let output = evaluate_script_draw(
+            r#"
+                obj.load("figure","square",0xffffff,1)
+                for i=1,150 do obj.effect(); obj.draw() end
+            "#,
+            &context(),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(output.effects.len(), 150);
+        assert_eq!(output.draws.len(), 150);
+        for (script, message) in [
+            (
+                "for i=1,1025 do obj.effect() end",
+                "script effect limit exceeded",
+            ),
+            (
+                "obj.load('figure','square',0xffffff,1); for i=1,4097 do obj.draw() end",
+                "script draw limit exceeded",
+            ),
+        ] {
+            let budget = ScriptDrawBudget::new(4_000_000);
+            assert!(matches!(
+                evaluate_script_draw(script, &context(), &budget),
+                Err(ScriptDrawError::Runtime(error)) if error == message
+            ));
+        }
     }
 
     #[test]

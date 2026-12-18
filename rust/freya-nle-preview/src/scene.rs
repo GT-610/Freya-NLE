@@ -2216,7 +2216,7 @@ mod tests {
             "obj.draw()",
             "obj.ox=0/0",
             "obj.effect('模糊','aspect',0/0)",
-            "for i=1,128 do effect() end",
+            "for i=1,1025 do effect() end",
         ] {
             let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
             let document = document(json!({
