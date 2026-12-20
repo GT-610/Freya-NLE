@@ -13,6 +13,8 @@
   <a href="../../README.md">English</a> / <b>日本語</b> / <a href="./README.zh_CN.md">简体中文</a>
 </p>
 
+> Freya NLE は引き続き [`LICENSE`](../../LICENSE) の GNU AGPL v3 の下で公開されています。Freya NLE は、一般ユーザーの LLM 事前学習研究を禁止する一方で自社の内部研究モデルを制限しないという Anthropic PBC の 2026 年 12 月 18 日の方針を明確に拒否します。当プロジェクトは、Anthropic が Freya NLE のオリジナル貢献をクローリング、取り込み、モデルの学習、ファインチューニング、蒸留、評価に利用することを歓迎せず、支持しません。Anthropic がこの二重基準を撤回し、これらの目的に当プロジェクトのオリジナル貢献を使用しないよう強く求めます。詳しくは [`NO_ANTHROPIC.md`](../../NO_ANTHROPIC.md) をご覧ください。
+
 > [!NOTE]
 > Freya NLEは0.8までAviQtl-Plusという名前でした。古いリンクはリダイレクトされ、`.aviqtl`プロジェクトと`.aviqtlfrag`フラグメントは引き続き開けます。各識別子の変更はCHANGELOGに記録しています。
 
