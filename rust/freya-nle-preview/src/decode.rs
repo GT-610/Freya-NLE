@@ -1159,6 +1159,24 @@ mod tests {
     }
 
     #[test]
+    fn border_blur_observes_the_shape_rectangle_and_supports_pixel_retries() {
+        let scene = animation_scene(&[
+            "effect('边缘模糊','范围',2,'横纵比',100); local r,g,b,a=getpixel(0,2,'rgb'); assert(r==255 and a==79)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 6));
+        for row in frame.rgba.as_chunks::<32>().0 {
+            let alpha: Vec<_> = row.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert_eq!(alpha, [79, 206, 255, 255, 255, 255, 206, 79]);
+        }
+    }
+
+    #[test]
     fn animation_quarter_turns_update_dimensions_and_keep_the_pivot() {
         for (turns, x, y, w, h) in [
             (-4, 1, 2, 8, 6),
@@ -1311,6 +1329,13 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        let ring = render(
+            "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
+            "effect('极坐标变换','中心径',2); assert(obj.w==24 and obj.h==24); local _,a=getpixel(12,12); assert(a==0)",
+        );
+        let red = |x: usize| ring[(16 * 32 + x) * 4];
+        assert_eq!([red(16), red(18), red(26), red(28)], [4, 255, 255, 4]);
+        assert!(red(17).abs_diff(130) <= 1);
         let painted = render(
             "",
             "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",
@@ -1359,6 +1384,151 @@ mod tests {
         // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            for name in ["平滑描边", "滑边", "光彩", "内描边"] {
+                let folder = if name == "内描边" {
+                    "杂项"
+                } else {
+                    "[Kaisatsu]"
+                };
+                let path = std::path::Path::new(&root).join(format!("script/{folder}/{name}.anm"));
+                let (script, source) = ScriptFile::parse_with_classic_encoding(
+                    &std::fs::read(path).unwrap(),
+                    ScriptFormat::Classic,
+                    Some(TextEncoding::Gbk),
+                );
+                let body = format!(
+                    "obj.track0=5; obj.track1=5; obj.track2=2; obj.track3=0; obj.check0=false; local color,huchi_clip,nameraka,opt=0x00ff00,0,0,1;\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                let frame = render(solid, &body);
+                let pixel = |x: usize| frame.as_chunks::<4>().0[16 * 32 + x];
+                assert_eq!(pixel(16), [255, 0, 0, 255], "{name}");
+                if name == "内描边" {
+                    assert_eq!(pixel(7), pixel(0));
+                    assert_eq!(pixel(9), [0, 255, 0, 255]);
+                } else {
+                    assert_eq!(pixel(8), [255, 0, 0, 255], "{name}");
+                    assert_eq!(pixel(6), [0, 255, 0, 255], "{name}");
+                    assert!(pixel(3)[1] > pixel(1)[1], "{name}");
+                }
+            }
+            let presets = std::path::Path::new(&root).join("script/基础预设/@动画效果1.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(presets).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            for name in ["光栅", "随机光栅"] {
+                let entry = script.entries.iter().find(|e| e.name == name).unwrap();
+                let body = format!(
+                    "obj.track0=12; obj.track1=12; obj.track2=0; obj.track3=0; local dir0,dir1,h,iro,ty=1,0,8,0,0;\n{}\nassert(obj.w==30 and obj.h==16)",
+                    entry.source(&source).unwrap()
+                );
+                let frame = render(solid, &body);
+                let red = |x: usize, y: usize| frame[(32 * (y + 8) + x) * 4];
+                if name == "光栅" {
+                    // The two crests shift the source left five and right four.
+                    assert_eq!(
+                        [red(2, 2), red(3, 2), red(26, 6), red(27, 6)],
+                        [4, 255, 255, 255]
+                    );
+                    assert_eq!(red(28, 6), 4);
+                } else {
+                    // Only one neighbour shifts: the leading edge is half covered.
+                    assert_eq!([red(6, 4), red(8, 4)], [4, 255]);
+                    assert!(red(7, 4).abs_diff(130) <= 1);
+                }
+            }
+            let masks = std::path::Path::new(&root).join("script/[白水]/@白水动画.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(masks).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let entry = script
+                .entries
+                .iter()
+                .find(|e| e.name == "反转斜向裁剪")
+                .unwrap();
+            let mask = format!(
+                "obj.track0=2; obj.track1=0; obj.track2=90; obj.track3=0; local isRandom,isDialogSetting=0,0;\n{}",
+                entry.source(&source).unwrap()
+            );
+            let quadrants = render("", &mask);
+            // Two perpendicular black/white steps, difference, then alpha
+            // subtraction retain just the two quadrants where the steps differ.
+            for (x, y, keep) in [
+                (13, 13, true),
+                (18, 13, false),
+                (13, 18, false),
+                (18, 18, true),
+            ] {
+                let i = (y * 32 + x) * 4;
+                assert_eq!(quadrants[i], if keep { original[i] } else { original[0] });
+            }
+            let wheels = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(wheels).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            for name in ["彩虹轮", "彩虹轮2"] {
+                let entry = script.entries.iter().find(|e| e.name == name).unwrap();
+                let body = format!(
+                    "obj.track0=4; obj.track1=6; obj.track2=30;\n{}\nassert(obj.w==22 and obj.h==22)",
+                    entry.source(&source).unwrap()
+                );
+                let wheel = render(&body, "");
+                let rgb = |x: usize, y: usize| &wheel[(y * 32 + x) * 4..(y * 32 + x) * 4 + 3];
+                assert_eq!(rgb(16, 16), rgb(0, 0));
+                // The inscribed square leaves the wrap seam at the top
+                // transparent. Its centre maps to the opposite side.
+                assert_eq!(rgb(16, 10), rgb(0, 0));
+                assert!(rgb(16, 22).iter().any(|&c| c > 128), "{name}");
+                assert_ne!(rgb(16, 22), rgb(16, 23));
+            }
+            let rounded = std::path::Path::new(&root).join("script/杂项/圆角化.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(rounded).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=10; obj.check0=false;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            // Fill the entire 16x16 input so the corners and edge locations
+            // don't depend on the inscribed square's antialiasing.
+            let frame = render(solid, &body);
+            let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
+            assert_eq!(red(16, 16), 255);
+            assert!(red(8, 8) < 10);
+            // A 5-wide box covers 3, then 4, then 5 opaque pixels. After
+            // contrast and compositing over the dark background: 54, 155, 255.
+            assert!(red(8, 16).abs_diff(54) <= 1);
+            assert!(red(9, 16).abs_diff(155) <= 1);
+            assert_eq!(red(10, 16), 255);
+            let colors = std::path::Path::new(&root).join("script/文字效果/@TA交替运动.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(colors).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let entry = script
+                .entries
+                .iter()
+                .find(|e| e.name == "TA交替颜色")
+                .unwrap();
+            for (reverse, rgb) in [(false, [255, 128, 33, 255]), (true, [0, 255, 0, 255])] {
+                let body = format!(
+                    "obj.track0=1; obj.check0={reverse}; local col1,col2='0xff8021','0x00ff00';\n{}",
+                    entry.source(&source).unwrap()
+                );
+                for frame in [render("", &body), render(&body, "")] {
+                    assert_eq!(&frame[center..center + 4], &rgb);
+                }
+            }
             let wheel = std::path::Path::new(&root).join("script/[ティム]/色轮.obj");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(wheel).unwrap(),
@@ -1518,6 +1688,13 @@ mod tests {
         let fixed = render("", "effect('方向模糊','范围',3,'角度',90,'固定大小',1)");
         assert_eq!(fixed[outside], original[outside]);
         let split = render("", "effect('RGB分离','偏移度',3,'角度',90,'type',1)");
+        assert_eq!(
+            render(
+                "",
+                "effect('RGB分离','偏移度','3','角度','90','type',1,'',0)"
+            ),
+            split
+        );
         assert!(split[outside + 2] > original[outside + 2]);
         let above = (7 * 32 + 16) * 4;
         assert_eq!(split[above + 2], original[above + 2]);
@@ -1529,6 +1706,9 @@ mod tests {
             original
         );
         for body in [
+            "effect('单色化','color',0x806040)",
+            "effect('単色化','色',0xff8021,'強さ',37.5)",
+            "effect('Monochrome','color',0x00ff00,'preserveLuma',false)",
             "effect('模糊','范围',4,'长宽比',100)",
             "effect('ぼかし','範囲',5,'縦横比',-100,'サイズ固定',1,'発光強度',60)",
             "effect('模糊','范围',5,'长宽比',23.4);effect('方向模糊','范围',2,'角度',0)",
@@ -1554,6 +1734,9 @@ mod tests {
             "effect('渐变','color',0xffff00,'no_color2',1,'宽',7,'type',1,'强度',70,'blend',5)",
             "effect('渐变','color',0x202020,'color2',0xffffff,'宽',9,'blend',8)",
             "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',9)",
+            "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',10)",
+            "effect('渐变','color',0x1000ff,'color2',0xffffff,'宽',7,'强度',30,'blend',11,'type',1)",
+            "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',12)",
             "effect('渐变','no_color',1,'color2',0x00ff00,'宽',0,'角度',-90); effect('反转','左右翻转',1)",
             "effect('斜向裁剪','角度',45,'模糊',3,'宽',-4)",
         ] {

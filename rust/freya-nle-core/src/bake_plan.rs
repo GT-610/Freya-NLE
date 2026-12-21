@@ -3056,12 +3056,16 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
             ]),
         ),
         ScriptFilter::Clip { .. }
+        | ScriptFilter::Border { .. }
+        | ScriptFilter::BorderBlur { .. }
+        | ScriptFilter::Polar { .. }
+        | ScriptFilter::Raster { .. }
         | ScriptFilter::Resize { .. }
         | ScriptFilter::Expand { .. }
         | ScriptFilter::ImageLoop { .. }
         | ScriptFilter::Mirror { .. }
         | ScriptFilter::QuarterTurns(_) => {
-            unreachable!("image geometry filters run on the decoded object")
+            unreachable!("object-space filters run on the decoded object")
         }
     };
     EvaluatedEffect {

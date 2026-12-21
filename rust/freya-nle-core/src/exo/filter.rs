@@ -157,6 +157,23 @@ impl ScriptColorCorrection {
 pub enum ScriptFilter {
     /// Clockwise quarter turns, normalized to 0..=3.
     QuarterTurns(u8),
+    Raster {
+        width: u32,
+        height: u32,
+        /// Hundredths of a cycle per second, relative to the object start.
+        speed: i32,
+        time: f64,
+        vertical: bool,
+        random: bool,
+    },
+    Polar {
+        /// Inner radius in pixels, scale in tenths of a percent, angle in
+        /// tenths of a degree and spiral in hundredths of a turn.
+        inner: u32,
+        scale: u32,
+        angle: i32,
+        spiral: i32,
+    },
     ImageLoop {
         count: [u32; 2],
         /// Source origin at the current frame, in whole pixels before wrapping.
@@ -203,6 +220,17 @@ pub enum ScriptFilter {
         glow: u32,
         fixed: bool,
     },
+    Border {
+        radius: u32,
+        blur: u32,
+        color: u32,
+    },
+    BorderBlur {
+        radius: u32,
+        aspect: i32,
+        /// Follow the alpha contour instead of the image rectangle.
+        alpha: bool,
+    },
     Monochrome {
         color: u32,
         strength: f32,
@@ -233,9 +261,23 @@ pub enum ScriptFilter {
 }
 
 impl ScriptFilter {
-    pub(super) fn new(id: &str) -> Option<Self> {
+    pub(super) fn new(id: &str, time: f64) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
+            "raster" => Self::Raster {
+                width: 100,
+                height: 100,
+                speed: 100,
+                time,
+                vertical: false,
+                random: false,
+            },
+            "polar_transform" => Self::Polar {
+                inner: 0,
+                scale: 1000,
+                angle: 0,
+                spiral: 0,
+            },
             "image_loop" => Self::ImageLoop {
                 count: [1, 1],
                 offset: [0, 0],
@@ -299,6 +341,16 @@ impl ScriptFilter {
                 glow: 0,
                 fixed: false,
             },
+            "border" => Self::Border {
+                radius: 3,
+                blur: 10,
+                color: 0,
+            },
+            "border_blur" => Self::BorderBlur {
+                radius: 5,
+                aspect: 0,
+                alpha: false,
+            },
             "monochrome" => Self::Monochrome {
                 color: 0xffffff,
                 strength: 1.0,
@@ -358,6 +410,31 @@ impl ScriptFilter {
         match (self, param) {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
+            }
+            (Self::Raster { width: size, .. }, "width")
+            | (Self::Raster { height: size, .. }, "height") => {
+                *size = value.round_ties_even().clamp(0.0, 2000.0) as u32;
+            }
+            (Self::Raster { speed, .. }, "speed") => {
+                *speed = (value.clamp(-40.0, 40.0) * 100.0) as i32;
+            }
+            (Self::Raster { vertical, .. }, "垂直光栅" | "縦ラスター" | "vertical") => {
+                *vertical = value != 0.0;
+            }
+            (Self::Raster { random, .. }, "随机振幅" | "ランダム振幅" | "random") => {
+                *random = value != 0.0;
+            }
+            (Self::Polar { inner, .. }, "centerX" | "中心点" | "inner") => {
+                *inner = value.round_ties_even().clamp(0.0, 2000.0) as u32;
+            }
+            (Self::Polar { scale, .. }, "scale") => {
+                *scale = (value.clamp(100.0, 800.0) * 10.0) as u32;
+            }
+            (Self::Polar { angle, .. }, "angleOffset" | "angle") => {
+                *angle = (value.clamp(-3600.0, 3600.0) * 10.0) as i32;
+            }
+            (Self::Polar { spiral, .. }, "漩涡" | "螺旋" | "渦巻き" | "spiral") => {
+                *spiral = (value.clamp(-8.0, 8.0) * 100.0) as i32;
             }
             (Self::ImageLoop { count, .. }, "countX" | "countY") => {
                 count[usize::from(param == "countY")] = value.clamp(1.0, 400.0) as u32;
@@ -465,11 +542,28 @@ impl ScriptFilter {
             }
             (Self::Gradient(g), "type") if value == 0.0 || value == 1.0 => g.radial = value == 1.0,
             (Self::Gradient(g), "blend")
-                if value.fract() == 0.0 && (0.0..=9.0).contains(&value) =>
+                if value.fract() == 0.0 && (0.0..=12.0).contains(&value) =>
             {
                 g.blend = value as u8
             }
             (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 1000.0) as u32,
+            (Self::Border { radius, .. }, "size") => {
+                *radius = value.round_ties_even().clamp(0.0, 500.0) as u32
+            }
+            (Self::Border { blur, .. }, "blur") => {
+                *blur = value.round_ties_even().clamp(0.0, 100.0) as u32
+            }
+            (Self::Border { color, .. }, "color") => *color = (value as i64 & 0xffffff) as u32,
+            (Self::BorderBlur { radius, .. }, "size") => {
+                *radius = value.round_ties_even().clamp(0.0, 2000.0) as u32
+            }
+            (
+                Self::BorderBlur { alpha, .. },
+                "透明度边缘模糊" | "边缘模糊透明度" | "透明度の境界をぼかす" | "blur_alpha",
+            ) => *alpha = value.round_ties_even() != 0.0,
+            (Self::BorderBlur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
+                *aspect = (value.clamp(-100.0, 100.0) * 10.0) as i32
+            }
             (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
                 *aspect = (value.clamp(-100.0, 100.0) * 10.0).round() as i32
             }
@@ -509,8 +603,16 @@ impl ScriptFilter {
 
     /// Aspect is in tenths of a percent, as on the classic trackbar.
     pub fn blur_radii(radius: u32, aspect: i32) -> (u32, u32) {
+        Self::aspect_radii(radius.min(1000), aspect)
+    }
+
+    pub fn border_radii(radius: u32, aspect: i32, w: u32, h: u32) -> (u32, u32) {
+        let (rx, ry) = Self::aspect_radii(radius.min(2000), aspect);
+        (rx.min(w / 2), ry.min(h / 2))
+    }
+
+    fn aspect_radii(radius: u32, aspect: i32) -> (u32, u32) {
         let aspect = aspect.clamp(-1000, 1000);
-        let radius = radius.min(1000);
         (
             radius * (1000 + aspect.min(0)) as u32 / 1000,
             radius * (1000 - aspect.max(0)) as u32 / 1000,
@@ -579,10 +681,69 @@ impl ScriptFilter {
         }
     }
 
+    /// A sub-pixel radial band makes the original filter skip the buffer
+    /// swap and preserve the pivot, even with a nonzero inner radius.
+    pub fn polar_band(width: u32, height: u32) -> u32 {
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        ((f64::from(width) + f64::from(height)) / std::f64::consts::PI) as u32
+    }
+
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::Border { radius, .. } => {
+                if width == 0 || height == 0 {
+                    return (width, height);
+                }
+                let radius = radius.min(500);
+                // When the kernel exceeds either axis, classic temporarily
+                // pads both before fitting the outline, then trims that pad.
+                let small = width.min(height) <= 2 * radius;
+                let room = |size| {
+                    let pad = if small {
+                        (2 * radius).saturating_sub(size) / 2 + 1
+                    } else {
+                        0
+                    };
+                    ((super::MAX_SCRIPT_DIMENSION as u32).saturating_sub(size) / 2)
+                        .saturating_sub(pad)
+                };
+                let growth = 2 * radius.min(room(width)).min(room(height));
+                (width + growth, height + growth)
+            }
+            Self::Raster {
+                width: amplitude,
+                height: wavelength,
+                vertical,
+                ..
+            } => {
+                if width == 0 || height == 0 || wavelength == 0 {
+                    return (width, height);
+                }
+                let size = if vertical { height } else { width };
+                let room = (super::MAX_SCRIPT_DIMENSION as u32).saturating_sub(size) / 2;
+                let expanded = size + 2 * amplitude.min(2000).min(room);
+                if vertical {
+                    (width, expanded)
+                } else {
+                    (expanded, height)
+                }
+            }
+            Self::Polar { inner, scale, .. } => {
+                // Truncate before scaling as well as after.
+                let base = Self::polar_band(width, height);
+                if base == 0 {
+                    return (width, height);
+                }
+                let band = u64::from(base) * u64::from(scale.clamp(1000, 8000)) / 1000;
+                let radius =
+                    (band + u64::from(inner.min(2000))).min(super::MAX_SCRIPT_DIMENSION as u64 / 2);
+                let side = radius as u32 * 2;
+                (side, side)
+            }
             Self::ImageLoop { count, .. } => {
                 if width == 0 || height == 0 {
                     return (0, 0);

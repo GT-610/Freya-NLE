@@ -1062,7 +1062,11 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let draw = vm.native_with(draw, Box::new([state_arg]));
     let effect = vm.native_with(
         effect,
-        Box::new([state_arg, Value::Int(context.frame.into())]),
+        Box::new([
+            state_arg,
+            Value::Int(context.frame.into()),
+            Value::Float(context.time()),
+        ]),
     );
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
@@ -2505,10 +2509,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
-    let mut filter = ScriptFilter::new(mapping.effect_id).ok_or_else(|| unsupported(vm))?;
-    let Value::Int(frame) = vm.nat_upval(function, 1) else {
+    let (Value::Int(frame), Value::Float(time)) =
+        (vm.nat_upval(function, 1), vm.nat_upval(function, 2))
+    else {
         return Err(host_error(vm, "script frame lost"));
     };
+    let mut filter = ScriptFilter::new(mapping.effect_id, time).ok_or_else(|| unsupported(vm))?;
     if arguments.is_multiple_of(2) || arguments > 65 {
         return Err(host_error(
             vm,
@@ -2518,14 +2524,16 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     for index in (1..arguments).step_by(2) {
         let key = string_arg(vm, function, arguments, index)
             .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
+        // Generic effect controllers pass an empty name for unused slots.
+        // Classic skips those pairs without even reading their values.
+        if key.is_empty() {
+            continue;
+        }
         let value = match vm.nat_arg(function, arguments, index + 1) {
             Value::Bool(b) => f64::from(b),
-            // Some classic scripts quote checkbox values, including flip flags.
-            Value::Str(s) if matches!(filter, ScriptFilter::Invert { .. }) => match s.as_bytes() {
-                b"0" => 0.0,
-                b"1" => 1.0,
-                _ => return Err(unsupported(vm)),
-            },
+            // Lua's numeric conversions also accept quoted track values,
+            // checkbox flags and packed colours such as "0xffffff".
+            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
             value => number_of(value).ok_or_else(|| unsupported(vm))?,
         };
         if !(value as f32).is_finite() || !filter.set(mapping, &key, value, frame as i32) {
@@ -2535,8 +2543,15 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             ));
         }
     }
-    if matches!(filter, ScriptFilter::QuarterTurns(0)) {
-        // A complete turn does not swap buffers or invalidate a live pixel view.
+    if matches!(
+        filter,
+        ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Border { radius: 0, .. }
+            | ScriptFilter::BorderBlur { radius: 0, .. }
+            | ScriptFilter::Raster { width: 0, .. }
+            | ScriptFilter::Raster { height: 0, .. }
+    ) {
+        // A no-op does not swap buffers or invalidate a live pixel view.
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
         return Ok(vm.nat_return(function, &[]));
     }
@@ -2544,11 +2559,15 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         if !matches!(field(vm, state, "animation"), Value::Bool(true)) {
             return Err(unsupported(vm));
         }
-        // These operations change the object texture itself. Resume with
-        // the decoded object even when Lua never explicitly reads a pixel.
+        // These operations need the logical object bounds, without the shape
+        // raster's transparent gutter. Resume even without an explicit pixel read.
         if matches!(
             filter,
             ScriptFilter::Clip { .. }
+                | ScriptFilter::Border { .. }
+                | ScriptFilter::BorderBlur { .. }
+                | ScriptFilter::Polar { .. }
+                | ScriptFilter::Raster { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
                 | ScriptFilter::ImageLoop { .. }
@@ -2617,6 +2636,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 let fixed = (zoom * 65536.0).trunc() * f64::from(w) / f64::from(tile_width);
                 set_table_field(vm, obj, "zoom", Value::Float(fixed.trunc() / 65536.0))?;
             }
+        }
+        // The polar image is centred on its new disc, not on a previous
+        // crop or expansion. A sub-pixel band leaves the image untouched.
+        if matches!(filter, ScriptFilter::Polar { .. }) && ScriptFilter::polar_band(w, h) != 0 {
+            set_table_field(vm, obj, "cx", Value::Float(0.0))?;
+            set_table_field(vm, obj, "cy", Value::Float(0.0))?;
         }
         // Keep the original pixels anchored. Lua can explicitly cancel the
         // half-pixel shift by editing obj.cx/cy after the operation.
@@ -3712,6 +3737,173 @@ mod tests {
     }
 
     #[test]
+    fn raster_tracks_use_host_time_and_expand_only_the_displacement_axis() {
+        let output = evaluate_script_draw(
+            "load('figure','square',0,5); obj.cx=1; obj.cy=-2; obj.time=7; obj.frame=50; \
+             effect('光栅','宽度',-1); effect('光栅','高度',0); assert(obj.w==10 and obj.h==10); \
+             effect('光栅','宽度',4.5,'高度',9.5,'周期',-1.125,'垂直光栅',true,'随机振幅',1); \
+             assert(obj.w==10 and obj.h==18 and obj.cx==1 and obj.cy==-2); \
+             effect('ラスター','幅',3000,'高さ',99,'周期',50); assert(obj.w==4010 and obj.h==18)",
+            &ScriptDrawContext {
+                frame: 15,
+                ..context()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 3);
+        let filter = ScriptFilter::Raster {
+            width: 4,
+            height: 10,
+            speed: -112,
+            time: 0.5,
+            vertical: true,
+            random: true,
+        };
+        assert_eq!(
+            output.buffer_ops[1].transfer,
+            ScriptBufferTransfer::FilterObject(filter)
+        );
+        assert_eq!(filter.dimensions(5, 8185), (5, 8191));
+        assert_eq!(filter.dimensions(0, 5), (0, 5));
+        assert!(matches!(
+            output.buffer_ops[2].transfer,
+            ScriptBufferTransfer::FilterObject(ScriptFilter::Raster {
+                speed: 4000,
+                width: 2000,
+                ..
+            })
+        ));
+        assert!(matches!(
+            evaluate_script_animation("effect('Raster')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
+    }
+
+    #[test]
+    fn polar_transform_resets_the_xy_pivot_and_truncates_before_scaling() {
+        let output = evaluate(
+            "load('figure','square',0,5); obj.cx=1; obj.cy=-3; obj.cz=5; \
+             effect('極座標変換','中心径',2.5,'拡大率',150,'回転',-45.5,'渦巻き',1.25); \
+             assert(obj.w==22 and obj.h==22 and obj.cx==0 and obj.cy==0 and obj.cz==5); \
+             effect('极坐标变换','缩放率',999,'漩涡',-50,'中心径',3000,'旋转',4100); \
+             assert(obj.w==4224 and obj.h==4224); \
+             effect('Polar transform','scale',800); assert(obj.w==8192 and obj.h==8192)",
+        )
+        .unwrap();
+        let filters: Vec<_> = output
+            .buffer_ops
+            .iter()
+            .filter_map(|op| match op.transfer {
+                ScriptBufferTransfer::FilterObject(filter) => Some(filter),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            filters,
+            [
+                ScriptFilter::Polar {
+                    inner: 2,
+                    scale: 1500,
+                    angle: -455,
+                    spiral: 125
+                },
+                ScriptFilter::Polar {
+                    inner: 2000,
+                    scale: 8000,
+                    angle: 36000,
+                    spiral: -800
+                },
+                ScriptFilter::Polar {
+                    inner: 0,
+                    scale: 8000,
+                    angle: 0,
+                    spiral: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn border_expands_symmetrically_with_integer_tracks_and_a_solid_color() {
+        let output = evaluate(
+            "load('figure','square',0,2); obj.cx=2; obj.cy=3; effect('Border'); \
+             assert(obj.w==10 and obj.h==10 and obj.cx==2 and obj.cy==3); \
+             effect('描边','大小',0.5); effect('描边','大小',0.51,'模糊',105,'颜色',0x12abcd); \
+             assert(obj.w==12 and obj.h==12); effect('縁取り','サイズ',510,'ぼかし',-1,'色',0xff0011); \
+             assert(obj.w==1012 and obj.h==1012)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (radius, blur, color)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(3, 10, 0), (1, 100, 0x12abcd), (500, 0, 0xff0011)])
+        {
+            let filter = ScriptFilter::Border {
+                radius,
+                blur,
+                color,
+            };
+            assert_eq!(op.transfer, ScriptBufferTransfer::FilterObject(filter));
+            assert_eq!(filter.dimensions(8188, 2), (8190, 4));
+        }
+        assert!(matches!(
+            evaluate("load('figure','square',0,4); effect('描边','file','texture.png')"),
+            Err(ScriptDrawError::Unsupported(_)) | Err(ScriptDrawError::Runtime(_))
+        ));
+    }
+
+    #[test]
+    fn border_blur_uses_classic_track_limits_and_does_not_grow_the_image() {
+        let output = evaluate(
+            "load('figure','square',0,5); effect('边缘模糊'); \
+             effect('境界ぼかし','範囲',2.5,'縦横比',-25.5,'透明度の境界をぼかす',1); \
+             effect('Border blur','size',3000,'aspect',105,'blur_alpha',true); \
+             effect('边缘模糊','范围',0); assert(obj.w==10 and obj.h==10)",
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (radius, aspect, alpha)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(5, 0, false), (2, -255, true), (2000, 1000, true)])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::BorderBlur {
+                    radius,
+                    aspect,
+                    alpha
+                })
+            );
+        }
+        assert_eq!(ScriptFilter::border_radii(2000, -250, 4000, 33), (1500, 16));
+    }
+
+    #[test]
+    fn quoted_effect_values_and_blank_slots_match_numeric_calls() {
+        let quoted = "effect('单色化','强度','37.5','保持亮度','0','color','0xff8021'); \
+                      effect('RGB分离','偏移度','3','',nil,'角度','90','',0)";
+        let numeric = "effect('单色化','强度',37.5,'保持亮度',0,'color',0xff8021); \
+                       effect('RGB分离','偏移度',3,'角度',90)";
+        let animation = |body| {
+            evaluate_script_animation(body, &context(), &ScriptDrawBudget::default()).unwrap()
+        };
+        let output = animation(quoted);
+        assert_eq!(output, animation(numeric));
+        assert_eq!(
+            output.effects[0],
+            ScriptEffectCall::LayerFilter(ScriptFilter::Monochrome {
+                strength: 0.375,
+                preserve_luma: false,
+                color: 0xff8021,
+            })
+        );
+        let image = |body| evaluate(&format!("load('figure','circle',0,8); {body}")).unwrap();
+        assert_eq!(image(quoted), image(numeric));
+    }
+
+    #[test]
     fn named_filters_need_a_resource_and_valid_parameters() {
         let output = evaluate("obj.effect()").unwrap();
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
@@ -3722,11 +3914,14 @@ mod tests {
             "effect('Blur','unknown',1)",
             "effect('Blur','size')",
             "effect('Blur','size',0/0)",
+            "effect('Blur','size','1e500')",
+            "effect('单色化','color','0xff0000junk')",
+            "effect('RGB分离','',0,'unknown','3')",
             "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
             "effect('镜像','type',4)",
             "effect('Mirror','type',-1)",
-            "effect('渐变','blend',10)",
+            "effect('渐变','blend',13)",
             "effect('渐变','type',2)",
             "effect('渐变','blend',0.5)",
             "effect('亮度键','type',4)",

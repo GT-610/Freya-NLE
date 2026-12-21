@@ -609,6 +609,9 @@ fn apply_visual_effects(
                     case 3u: { blended = base_rgb * tint.rgb; }
                     case 4u: { blended = 1.0 - (1.0 - base_rgb) * (1.0 - tint.rgb); }
                     case 5u, 6u, 7u, 8u, 9u: { blended = exedit_mix(mode, base_rgb, tint.rgb); }
+                    case 10u: { blended = max(base_rgb + tint.rgb - 1.0, vec3<f32>(0.0)); }
+                    case 11u: { blended = clamp(base_rgb + 2.0 * tint.rgb - 1.0, vec3<f32>(0.0), vec3<f32>(2.0)); }
+                    case 12u: { blended = abs(base_rgb - tint.rgb); }
                     default: {}
                 }
                 color = vec4<f32>(mix(base_rgb, blended, tint.a), color.a);
