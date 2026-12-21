@@ -134,7 +134,11 @@ impl SceneRenderPlan {
                 .keys()
                 .filter(|name| name.starts_with("track"))
             {
-                if let Some(value) = inputs.resolve(index, i, name, &mut HashSet::new(), &mut cache)
+                let mut resolution = Resolution {
+                    visiting: HashSet::new(),
+                    cache: &mut cache,
+                };
+                if let Some(value) = inputs.resolve(index, i, name, &mut resolution)
                     && value.is_finite()
                 {
                     values
@@ -437,26 +441,6 @@ impl ScriptRenderPlan {
         let mut context = self.context();
         context.pixels = None;
         batch.evaluate_with_image(&self.body, &context, budget, image, retry, frames)
-    }
-
-    /// A decoded animation starts with a live object, independently of the
-    /// optional retry raster for a subsequent buffer read.
-    pub fn evaluate_animation(
-        &self,
-        budget: &crate::exo::ScriptDrawBudget,
-        image: Arc<crate::exo::ScriptPixels>,
-        retry: Option<crate::exo::ScriptPixels>,
-    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
-        self.evaluate_raster(budget, Some(image), retry.map(Arc::new), &[])
-    }
-
-    /// Retry with an owned raster and preserve the actual Lua error, if any.
-    pub fn evaluate_with_pixels(
-        &self,
-        budget: &crate::exo::ScriptDrawBudget,
-        pixels: crate::exo::ScriptPixels,
-    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
-        self.evaluate_raster(budget, None, Some(Arc::new(pixels)), &[])
     }
 
     /// Runs the script for this frame in the shared sandbox.
@@ -1165,9 +1149,11 @@ fn resolve_scene_expressions(
         };
         for effect_index in 0..clip.effects.len() {
             for name in scene.clips[clip_index].effects[effect_index].expression_names() {
-                let mut visiting = HashSet::new();
-                if let Some(value) =
-                    scene.resolve(clip_index, effect_index, &name, &mut visiting, &mut cache)
+                let mut resolution = Resolution {
+                    visiting: HashSet::new(),
+                    cache: &mut cache,
+                };
+                if let Some(value) = scene.resolve(clip_index, effect_index, &name, &mut resolution)
                 {
                     resolved.push(((clip_index, effect_index, name), value));
                 }
@@ -1191,6 +1177,13 @@ struct ExpressionScene<'a> {
     active: Option<&'a [usize]>,
     current_frame: i32,
     layer_settings: &'a BTreeMap<i32, LayerSetting>,
+}
+
+/// The bookkeeping one resolution carries through its reference chain: the keys
+/// being resolved right now, which stop a cycle, and the values already computed.
+struct Resolution<'a> {
+    visiting: HashSet<(usize, usize, String)>,
+    cache: &'a mut HashMap<(usize, usize, String), Option<f64>>,
 }
 
 impl ExpressionScene<'_> {
@@ -1217,22 +1210,21 @@ impl ExpressionScene<'_> {
         clip_index: usize,
         effect_index: usize,
         name: &str,
-        visiting: &mut HashSet<(usize, usize, String)>,
-        cache: &mut HashMap<(usize, usize, String), Option<f64>>,
+        resolution: &mut Resolution<'_>,
     ) -> Option<f64> {
         self.charge(64)?;
         // Bound the native call stack independently of the instruction count.
         if let Some(remaining) = self.remaining
-            && visiting.len() >= 64
+            && resolution.visiting.len() >= 64
         {
             remaining.set(0);
             return None;
         }
         let key = (clip_index, effect_index, name.to_owned());
-        if let Some(cached) = cache.get(&key) {
+        if let Some(cached) = resolution.cache.get(&key) {
             return *cached;
         }
-        if !visiting.insert(key.clone()) {
+        if !resolution.visiting.insert(key.clone()) {
             return None;
         }
         let resolved = (|| {
@@ -1241,7 +1233,7 @@ impl ExpressionScene<'_> {
             self.charge(source.len())?;
             let frame = self.relative_frame(clip_index);
             let substituted = substitute_references(source, &mut |chain| {
-                self.resolve_chain(clip_index, effect_index, name, chain, visiting, cache)
+                self.resolve_chain(clip_index, effect_index, name, chain, resolution)
             });
             let value = effect.raw_numeric(name, frame).unwrap_or(0.0);
             expression::evaluate_with_budget(
@@ -1252,8 +1244,8 @@ impl ExpressionScene<'_> {
                 self.remaining,
             )
         })();
-        visiting.remove(&key);
-        cache.insert(key, resolved);
+        resolution.visiting.remove(&key);
+        resolution.cache.insert(key, resolved);
         resolved
     }
 
@@ -1265,8 +1257,7 @@ impl ExpressionScene<'_> {
         effect_index: usize,
         self_param: &str,
         chain: &str,
-        visiting: &mut HashSet<(usize, usize, String)>,
-        cache: &mut HashMap<(usize, usize, String), Option<f64>>,
+        resolution: &mut Resolution<'_>,
     ) -> Option<f64> {
         self.charge(32)?;
         if chain == "$" {
@@ -1275,14 +1266,13 @@ impl ExpressionScene<'_> {
                 effect_index,
                 self_param,
                 self_param,
-                visiting,
-                cache,
+                resolution,
             );
         }
         let parts = chain.split('.').collect::<Vec<_>>();
         match parts.as_slice() {
             [param] => {
-                self.resolve_parameter(clip_index, effect_index, self_param, param, visiting, cache)
+                self.resolve_parameter(clip_index, effect_index, self_param, param, resolution)
             }
             [scope, param] => {
                 self.charge(self.layer_settings.len())?;
@@ -1294,43 +1284,33 @@ impl ExpressionScene<'_> {
                         target_effect,
                         self_param,
                         param,
-                        visiting,
-                        cache,
+                        resolution,
                     );
                 }
                 let target_effect = self.effect_by_name(clip_index, scope)?;
-                self.resolve_parameter(
-                    clip_index,
-                    target_effect,
-                    self_param,
-                    param,
-                    visiting,
-                    cache,
-                )
+                self.resolve_parameter(clip_index, target_effect, self_param, param, resolution)
             }
             [scope, effect_name, param] => {
                 let target = self.layer_target(clip_index, scope)?;
                 let target_effect = self.effect_by_name(target, effect_name)?;
-                self.resolve_parameter(target, target_effect, self_param, param, visiting, cache)
+                self.resolve_parameter(target, target_effect, self_param, param, resolution)
             }
             _ => None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_parameter(
         &self,
         clip_index: usize,
         effect_index: usize,
         self_param: &str,
         param: &str,
-        visiting: &mut HashSet<(usize, usize, String)>,
-        cache: &mut HashMap<(usize, usize, String), Option<f64>>,
+        resolution: &mut Resolution<'_>,
     ) -> Option<f64> {
         let param = if param == "$" { self_param } else { param };
         let effect = self.clips.get(clip_index)?.effects.get(effect_index)?;
         if effect.expression_source(param).is_some() {
-            return self.resolve(clip_index, effect_index, param, visiting, cache);
+            return self.resolve(clip_index, effect_index, param, resolution);
         }
         effect.raw_numeric(param, self.relative_frame(clip_index))
     }
@@ -2662,14 +2642,12 @@ impl TimedExpression {
             layer_settings: &self.scene.layer_settings,
         };
         let effect = &clip.effects[self.effect];
+        let mut resolution = Resolution {
+            visiting: HashSet::new(),
+            cache: &mut HashMap::new(),
+        };
         let value = scene
-            .resolve(
-                self.clip,
-                self.effect,
-                &self.name,
-                &mut HashSet::new(),
-                &mut HashMap::new(),
-            )
+            .resolve(self.clip, self.effect, &self.name, &mut resolution)
             .map(Value::from)
             // Do not restart a failed inline expression with a fresh allowance.
             .unwrap_or_else(|| effect.raw_value(&self.name, frame));
@@ -3097,6 +3075,11 @@ fn animation_draw_passes(
 
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
+    // An animation pass runs before the object exists, so a filter that needs its
+    // pixels cannot be part of one.
+    if filter.needs_object_pixels() {
+        unreachable!("object-space filters run on the decoded object");
+    }
     let (id, params) = match filter {
         ScriptFilter::RgbSplit(split) => {
             let [x, y] = split.displacement();
@@ -3212,25 +3195,9 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("blur".into(), Value::from(blur)),
             ]),
         ),
-        ScriptFilter::Clip { .. }
-        | ScriptFilter::Mask(_)
-        | ScriptFilter::Noise(_)
-        | ScriptFilter::EdgeDetection { .. }
-        | ScriptFilter::Bevel { .. }
-        | ScriptFilter::Sharpen { .. }
-        | ScriptFilter::Border { .. }
-        | ScriptFilter::BorderBlur { .. }
-        | ScriptFilter::Polar { .. }
-        | ScriptFilter::Glow(_)
-        | ScriptFilter::RadialBlur(_)
-        | ScriptFilter::Raster { .. }
-        | ScriptFilter::Resize { .. }
-        | ScriptFilter::Expand { .. }
-        | ScriptFilter::ImageLoop { .. }
-        | ScriptFilter::Mirror { .. }
-        | ScriptFilter::QuarterTurns(_) => {
-            unreachable!("object-space filters run on the decoded object")
-        }
+        // The guard above rejects every object-space filter, so nothing should reach
+        // this arm; a new animation-capable filter needs its own arm instead.
+        _ => unreachable!("object-space filters run on the decoded object"),
     };
     EvaluatedEffect {
         effect_index,

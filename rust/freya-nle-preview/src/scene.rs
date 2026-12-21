@@ -21,6 +21,22 @@ pub struct PlannedPreview {
     pub warnings: Vec<String>,
 }
 
+/// One audio planning walk: the document it reads plus the interval and the
+/// accumulators it carries down through nested scenes.
+struct AudioWalk<'a> {
+    document: &'a ProjectDocument,
+    /// The root scene's frame rate, which nested scenes convert through.
+    root_fps: f64,
+    /// Where the current output interval starts.
+    start: f64,
+    /// The interval end, shortened as each scene advances a frame.
+    end: &'a mut f64,
+    /// Scenes above this one, so a cycle cannot recurse forever.
+    stack: &'a mut Vec<i32>,
+    /// The plans collected so far.
+    audio: &'a mut Vec<AudioLayerPlan>,
+}
+
 #[derive(Clone, Copy)]
 struct SceneAudioClock {
     frame: f64,
@@ -217,18 +233,20 @@ impl PreviewPlanner {
             let mut end = 1.0;
             let mut interval = Vec::new();
             self.collect_audio_interval(
-                document,
                 scene_id,
                 instance_key,
                 SceneAudioClock {
                     frame: f64::from(frame) + start,
                     rate: 1.0,
                 },
-                root_fps,
-                start,
-                &mut end,
-                &mut vec![scene_id],
-                &mut interval,
+                &mut AudioWalk {
+                    document,
+                    root_fps,
+                    start,
+                    end: &mut end,
+                    stack: &mut vec![scene_id],
+                    audio: &mut interval,
+                },
             );
             // Rounding at a scene boundary must not trap planning in one interval.
             if end <= start + 1e-12 {
@@ -253,19 +271,15 @@ impl PreviewPlanner {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_audio_interval(
         &mut self,
-        document: &ProjectDocument,
         scene_id: i32,
         instance_key: u64,
         clock: SceneAudioClock,
-        root_fps: f64,
-        start: f64,
-        end: &mut f64,
-        stack: &mut Vec<i32>,
-        audio: &mut Vec<AudioLayerPlan>,
+        walk: &mut AudioWalk<'_>,
     ) {
+        let document = walk.document;
+        let (root_fps, start) = (walk.root_fps, walk.start);
         let Some(scene) = document.scenes.iter().find(|scene| scene.id == scene_id) else {
             return;
         };
@@ -283,14 +297,15 @@ impl PreviewPlanner {
             return;
         }
         if clock.frame < 0.0 {
-            *end = (*end).min(start + -clock.frame / frames_per_output_frame);
+            *walk.end = (*walk.end).min(start + -clock.frame / frames_per_output_frame);
             return;
         }
         if clock.frame >= f64::from(scene.duration) {
             return;
         }
         let current = clock.frame.floor();
-        *end = (*end).min(start + (current + 1.0 - clock.frame) / frames_per_output_frame);
+        *walk.end =
+            (*walk.end).min(start + (current + 1.0 - clock.frame) / frames_per_output_frame);
         let Some(plan) = self.scene_plan(document, scene_id) else {
             return;
         };
@@ -304,13 +319,13 @@ impl PreviewPlanner {
                 start_fraction: start,
                 end_fraction: 1.0,
             });
-            audio.push(layer);
+            walk.audio.push(layer);
         }
         for layer in evaluated.layers {
             let Some(nested) = layer.nested_scene else {
                 continue;
             };
-            if stack.len() >= 32 || stack.contains(&nested.target_scene_id) {
+            if walk.stack.len() >= 32 || walk.stack.contains(&nested.target_scene_id) {
                 continue;
             }
             let Some(child) = document
@@ -326,19 +341,14 @@ impl PreviewPlanner {
                 frame: child_frame,
                 rate: clock.rate * nested.speed,
             };
-            stack.push(nested.target_scene_id);
+            walk.stack.push(nested.target_scene_id);
             self.collect_audio_interval(
-                document,
                 nested.target_scene_id,
                 scene_instance_key(instance_key, layer.clip_id, nested.target_scene_id),
                 child_clock,
-                root_fps,
-                start,
-                end,
-                stack,
-                audio,
+                walk,
             );
-            stack.pop();
+            walk.stack.pop();
         }
     }
 

@@ -490,6 +490,46 @@ pub enum ScriptFilter {
 }
 
 impl ScriptFilter {
+    /// Filters that read or rewrite the object's own pixels.
+    ///
+    /// Neither a screen-space pass nor an animation prefix can run them: the host
+    /// rasterizes the object first, so a script that asks for one is resumed through
+    /// the pixel retry, and the animation planner rejects it outright. Both lists
+    /// have to stay identical, which is why they share this one predicate.
+    pub(crate) fn needs_object_pixels(&self) -> bool {
+        // Spelled out rather than `matches!` so a new filter has to be classified
+        // here, where both the draw host and the animation planner read it.
+        match self {
+            Self::Clip { .. }
+            | Self::Mask(_)
+            | Self::Noise(_)
+            | Self::EdgeDetection { .. }
+            | Self::Bevel { .. }
+            | Self::Sharpen { .. }
+            | Self::Border { .. }
+            | Self::BorderBlur { .. }
+            | Self::Polar { .. }
+            | Self::Glow(_)
+            | Self::RadialBlur(_)
+            | Self::Raster { .. }
+            | Self::Resize { .. }
+            | Self::Expand { .. }
+            | Self::ImageLoop { .. }
+            | Self::Mirror { .. }
+            | Self::QuarterTurns(_) => true,
+            Self::RgbSplit(_)
+            | Self::DirectionalBlur { .. }
+            | Self::LumaKey { .. }
+            | Self::ColorCorrection(_)
+            | Self::Gradient(_)
+            | Self::Blur { .. }
+            | Self::Monochrome { .. }
+            | Self::Mosaic { .. }
+            | Self::Invert { .. }
+            | Self::DiagonalClip { .. } => false,
+        }
+    }
+
     pub(super) fn new(id: &str, time: f64, screen: [u32; 2]) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
@@ -1204,5 +1244,182 @@ impl ScriptFilter {
             ),
             _ => (width, height),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty mapping leaves every key resolving to itself, which is the path a
+    /// script takes when it spells a track in its own language.
+    const DIRECT: FilterMapping = FilterMapping {
+        effect_id: "test",
+        aliases: &[],
+        tracks: &[],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    };
+
+    fn filter(id: &str) -> ScriptFilter {
+        ScriptFilter::new(id, 0.0, [320, 180]).expect("known filter id")
+    }
+
+    #[test]
+    fn unknown_keys_are_refused_without_touching_the_filter() {
+        let mut filter = filter("aviutl_mask");
+        let before = filter;
+        assert!(!filter.set(&DIRECT, "not-a-track", 1.0, 0));
+        assert_eq!(filter, before);
+    }
+
+    #[test]
+    fn quarter_turns_wrap_instead_of_growing() {
+        let mut filter = filter("aviutl_rotation");
+        for (value, expected) in [(1.0, 1), (-1.0, 3), (9.0, 0), (2.7, 2), (-3.0, 1)] {
+            assert!(filter.set(&DIRECT, "turns", value, 0), "value {value}");
+            assert_eq!(
+                filter,
+                ScriptFilter::QuarterTurns(expected),
+                "value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_type_only_accepts_the_eight_figure_indices() {
+        let mut filter = filter("aviutl_mask");
+        assert!(filter.set(&DIRECT, "type", 7.0, 0));
+        // A fraction is not a figure, and 8 is past the last one.
+        assert!(!filter.set(&DIRECT, "type", 3.5, 0));
+        assert!(!filter.set(&DIRECT, "type", 8.0, 0));
+        assert_eq!(
+            filter,
+            ScriptFilter::Mask(ScriptMask {
+                kind: 7,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn mask_size_rounds_half_to_even_and_clamps_to_the_track_range() {
+        let mut filter = filter("aviutl_mask");
+        for (value, expected) in [(12.5, 12), (13.5, 14), (-4.0, 0), (9_000.0, 4_000)] {
+            assert!(filter.set(&DIRECT, "大小", value, 0), "value {value}");
+            assert_eq!(
+                filter,
+                ScriptFilter::Mask(ScriptMask {
+                    size: expected,
+                    ..Default::default()
+                }),
+                "value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_tracks_scale_to_tenths_and_hundredths_of_the_display_unit() {
+        let mut filter = filter("aviutl_mask");
+        assert!(filter.set(&DIRECT, "长宽比", 50.0, 0));
+        assert!(filter.set(&DIRECT, "旋转", 90.0, 0));
+        assert!(filter.set(&DIRECT, "X", -4000.0, 0));
+        assert_eq!(
+            filter,
+            ScriptFilter::Mask(ScriptMask {
+                aspect: 500,
+                angle: 9_000,
+                center: [-40_000, 0],
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn non_finite_values_are_refused_where_classic_has_no_conversion() {
+        let mut filter = filter("blur");
+        let before = filter;
+        assert!(!filter.set(&DIRECT, "size", f64::NAN, 0));
+        assert!(!filter.set(&DIRECT, "size", f64::INFINITY, 0));
+        assert_eq!(filter, before);
+    }
+
+    #[test]
+    fn mosaic_size_converts_a_non_finite_value_the_way_classic_does() {
+        let mut filter = filter("mosaic");
+        // Classic converts through a saturating integer, so NaN becomes the
+        // integer minimum and then clamps to the first valid size.
+        assert!(filter.set(&DIRECT, "size", f64::NAN, 0));
+        assert_eq!(
+            filter,
+            ScriptFilter::Mosaic {
+                size: 1,
+                tile: false
+            }
+        );
+        assert!(filter.set(&DIRECT, "size", 0.0, 0));
+        assert_eq!(
+            filter,
+            ScriptFilter::Mosaic {
+                size: 1,
+                tile: false
+            }
+        );
+        assert!(filter.set(&DIRECT, "size", 9_000.0, 0));
+        assert_eq!(
+            filter,
+            ScriptFilter::Mosaic {
+                size: 2_000,
+                tile: false
+            }
+        );
+    }
+
+    #[test]
+    fn edge_detection_parameters_convert_to_twelve_bit_units() {
+        let mut filter = filter("edge_detection");
+        assert!(filter.set(&DIRECT, "strength", 1_000.0, 0));
+        assert!(filter.set(&DIRECT, "threshold", 100.0, 0));
+        assert!(filter.set(&DIRECT, "color", 0x0123_4567_u32 as f64, 0));
+        assert_eq!(
+            filter,
+            ScriptFilter::EdgeDetection {
+                gain: 40_960,
+                threshold: 4_096,
+                luma: true,
+                alpha: false,
+                color: 0x23_4567,
+            }
+        );
+    }
+
+    #[test]
+    fn raster_and_image_loop_tracks_clamp_to_their_editable_ranges() {
+        let mut raster = filter("raster");
+        assert!(raster.set(&DIRECT, "width", 5_000.0, 0));
+        assert!(raster.set(&DIRECT, "speed", -100.0, 0));
+        assert_eq!(
+            raster,
+            ScriptFilter::Raster {
+                width: 2_000,
+                height: 100,
+                speed: -4_000,
+                time: 0.0,
+                vertical: false,
+                random: false,
+            }
+        );
+
+        let mut looped = filter("image_loop");
+        assert!(looped.set(&DIRECT, "countX", 0.0, 0));
+        assert!(looped.set(&DIRECT, "countY", 401.0, 0));
+        assert_eq!(
+            looped,
+            ScriptFilter::ImageLoop {
+                count: [1, 400],
+                offset: [0, 0],
+            }
+        );
     }
 }

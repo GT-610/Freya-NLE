@@ -122,6 +122,15 @@ pub(super) fn lua_integer(value: f64) -> i32 {
     }
 }
 
+/// A numeric Lua value, accepting integers and finite floats.
+pub(super) fn lua_number(value: Value) -> Option<f64> {
+    match value {
+        Value::Int(value) => Some(value as f64),
+        Value::Float(value) if value.is_finite() => Some(value),
+        _ => None,
+    }
+}
+
 fn bitwise(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let a = integer(vm, function, arguments, 0)?;
     let b = integer(vm, function, arguments, 1)?;

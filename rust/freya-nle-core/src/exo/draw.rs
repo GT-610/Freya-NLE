@@ -37,6 +37,7 @@
 //! with positive squeezing horizontally, and `obj.frame`/`obj.time` are object-relative.
 
 use super::encoding::TextEncoding;
+use super::globals::lua_number;
 use super::motion::{charge_source, install_module_loader, module_reader};
 use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
@@ -2360,7 +2361,7 @@ fn read_uv(vm: &mut Vm, function: u32, arguments: u32, base: u32) -> [f64; 8] {
 }
 
 fn screen_dimensions(vm: &Vm, function: u32) -> (i64, i64) {
-    let [w, h] = [1, 2].map(|i| number_of(vm.nat_upval(function, i)).expect("host screen") as i64);
+    let [w, h] = [1, 2].map(|i| lua_number(vm.nat_upval(function, i)).expect("host screen") as i64);
     (w, h)
 }
 
@@ -2587,7 +2588,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             ("blend", _) => {
                 let mode = vm.nat_arg(function, arguments, 1);
                 if !mode.is_nil()
-                    && !number_of(mode)
+                    && !lua_number(mode)
                         .is_some_and(|n| n.fract() == 0.0 && (0.0..=9.0).contains(&n))
                 {
                     return Err(unsupported_error(vm, "obj.pixeloption(blend)"));
@@ -2978,7 +2979,7 @@ impl PixelData {
         Ok(Arc::make_mut(&mut self.image))
     }
     fn offset(&self, key: Value) -> Option<usize> {
-        let index = number_of(key)?;
+        let index = lua_number(key)?;
         (index.fract() == 0.0 && index >= 1.0 && index <= self.image.rgba.len() as f64)
             .then(|| index as usize - 1)
     }
@@ -3020,7 +3021,7 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         "track_mode" => {
             let index = match vm.nat_arg(function, arguments, 1) {
                 Value::Nil => 0,
-                v => number_of(v)
+                v => lua_number(v)
                     .filter(|v| v.fract() == 0.0)
                     .ok_or_else(|| unsupported_error(vm, "obj.getoption(\"track_mode\", index)"))?
                     as i64,
@@ -3052,7 +3053,7 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         "script_name" => {
             let offset = match vm.nat_arg(function, arguments, 1) {
                 Value::Nil => 0,
-                v => number_of(v).filter(|v| v.fract() == 0.0).ok_or_else(|| {
+                v => lua_number(v).filter(|v| v.fract() == 0.0).ok_or_else(|| {
                     unsupported_error(vm, "obj.getoption(\"script_name\", position)")
                 })? as isize,
             };
@@ -3106,16 +3107,16 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         return Err(host_error(vm, "script options lost"));
     };
     let options = data.downcast::<ScriptOptions>().expect("host options");
-    let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
-    let end_time = number_of(vm.nat_upval(function, 4)).unwrap_or_default();
+    let fps = lua_number(vm.nat_upval(function, 6)).expect("host fps");
+    let end_time = lua_number(vm.nat_upval(function, 4)).unwrap_or_default();
     let time = match vm.nat_arg(function, arguments, 1) {
         Value::Nil => None,
         value => {
-            let seconds = number_of(value)
+            let seconds = lua_number(value)
                 .ok_or_else(|| unsupported_error(vm, "obj.getvalue(effect, item)"))?;
             let origin = match vm.nat_arg(function, arguments, 2) {
                 Value::Nil => 0.0,
-                v => match number_of(v).filter(|n| n.fract() == 0.0) {
+                v => match lua_number(v).filter(|n| n.fract() == 0.0) {
                     Some(0.0) => 0.0,
                     Some(section) if section > 0.0 => options
                         .stack
@@ -3138,7 +3139,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         }
         Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
         value => {
-            let index = number_of(value)
+            let index = lua_number(value)
                 .filter(|i| (0.0..=3.0).contains(i) && i.fract() == 0.0)
                 .ok_or_else(|| unsupported_error(vm, "obj.getvalue"))?;
             format!("track.track{}", index as i64)
@@ -3156,7 +3157,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             return Ok(0);
         };
         let seconds = time
-            .or_else(|| number_of(vm.nat_upval(function, 3)))
+            .or_else(|| lua_number(vm.nat_upval(function, 3)))
             .unwrap_or_default();
         let offset = (seconds * fps).round() as i32;
         if let Some(layers) = &options.layers {
@@ -3169,7 +3170,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             });
         }
         // In a standalone invocation the caller is the only known object.
-        if number_of(vm.nat_upval(function, 7)) != Some(f64::from(layer))
+        if lua_number(vm.nat_upval(function, 7)) != Some(f64::from(layer))
             || offset < 0
             || offset > (end_time * fps).round() as i32
         {
@@ -3254,16 +3255,7 @@ fn sampled_curve_value(vm: &mut Vm, function: u32, name: &str, seconds: f64) -> 
 
 /// A byte written by a script: an integer or a float, clamped to 0..=255.
 fn numeric_byte(value: Value) -> Option<i64> {
-    number_of(value).map(|value| value.round().clamp(0.0, 255.0) as i64)
-}
-
-/// A numeric Lua value, accepting integers and finite floats.
-fn number_of(value: Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(value as f64),
-        Value::Float(value) if value.is_finite() => Some(value),
-        _ => None,
-    }
+    lua_number(value).map(|value| value.round().clamp(0.0, 255.0) as i64)
 }
 
 /// `obj.setanchor(name, num, …)`: the editor's draggable anchor points. They are an
@@ -3400,7 +3392,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
         return Ok(vm.nat_return(function, &[]));
     }
-    let screen = [3, 4].map(|i| number_of(vm.nat_upval(function, i)).expect("host screen") as u32);
+    let screen = [3, 4].map(|i| lua_number(vm.nat_upval(function, i)).expect("host screen") as u32);
     let mut filter =
         ScriptFilter::new(mapping.effect_id, time, screen).ok_or_else(|| unsupported(vm))?;
     effect_parameters(vm, function, arguments, &name, |key, value| {
@@ -3438,26 +3430,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
         // These operations need the logical object bounds, without the shape
         // raster's transparent gutter. Resume even without an explicit pixel read.
-        if matches!(
-            filter,
-            ScriptFilter::Clip { .. }
-                | ScriptFilter::Mask(_)
-                | ScriptFilter::Noise(_)
-                | ScriptFilter::EdgeDetection { .. }
-                | ScriptFilter::Bevel { .. }
-                | ScriptFilter::Sharpen { .. }
-                | ScriptFilter::Border { .. }
-                | ScriptFilter::BorderBlur { .. }
-                | ScriptFilter::Polar { .. }
-                | ScriptFilter::Glow(_)
-                | ScriptFilter::RadialBlur(_)
-                | ScriptFilter::Raster { .. }
-                | ScriptFilter::Resize { .. }
-                | ScriptFilter::Expand { .. }
-                | ScriptFilter::ImageLoop { .. }
-                | ScriptFilter::QuarterTurns(_)
-                | ScriptFilter::Mirror { .. }
-        ) {
+        if filter.needs_object_pixels() {
             return Err(host_error(vm, PIXEL_REQUEST_MARKER));
         }
         if matches!(
@@ -3579,7 +3552,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 "color_difference",
             ];
             let numeric = match value {
-                Value::Int(_) | Value::Float(_) => number_of(value),
+                Value::Int(_) | Value::Float(_) => lua_number(value),
                 // Lua's lua_isnumber also accepts numeric strings.
                 Value::Str(_) => super::globals::number(vm, function, arguments, 1).ok(),
                 _ => None,
@@ -3612,7 +3585,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             // lua_tointeger reads nil, a boolean and a table as zero, which is
             // exactly the value that disables the flag.
             let raw = match value {
-                Value::Int(_) | Value::Float(_) => number_of(value).unwrap_or_default(),
+                Value::Int(_) | Value::Float(_) => lua_number(value).unwrap_or_default(),
                 Value::Str(_) => {
                     super::globals::number(vm, function, arguments, 1).unwrap_or_default()
                 }
@@ -3624,7 +3597,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         // back one. A failed or absent value reads as zero, as classic does.
         b"culling" => {
             let raw = match value {
-                Value::Int(_) | Value::Float(_) => number_of(value).unwrap_or_default(),
+                Value::Int(_) | Value::Float(_) => lua_number(value).unwrap_or_default(),
                 Value::Str(_) => {
                     super::globals::number(vm, function, arguments, 1).unwrap_or_default()
                 }

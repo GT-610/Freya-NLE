@@ -27,20 +27,34 @@ use freya_nle_render::{TextRasterizer, rasterize_script_object};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Refusals this corpus is known to hit. Each is a deliberate limit or a
-/// documented gap, not a crash.
-const KNOWN_REFUSALS: [&str; 4] = [
+mod common;
+
+/// Refusals this corpus is known to hit, and how many entries each one accounts
+/// for. Every one is a deliberate limit or a documented gap, not a crash; a count
+/// that moves means the rasterizer gained or lost ground and has to be updated on
+/// purpose. A reason that stopped occurring is pinned as zero, so the other
+/// direction is just as visible.
+const KNOWN_REFUSALS: [(&str, usize); 4] = [
     // Faces with a z coordinate need the camera and perspective texture
     // mapping the 2D rasterizer does not have.
-    "obj.drawpoly requires a flat convex solid or an affine texture mapping at zero depth",
+    (
+        "obj.drawpoly requires a flat convex solid or an affine texture mapping at zero depth",
+        64,
+    ),
     // A script asked for buffers that do not fit the per-object budget.
-    "script buffers exceed the raster byte limit",
+    ("script buffers exceed the raster byte limit", 0),
     // A script produced a transform or canvas that is not a finite rectangle.
-    "script canvas dimensions are invalid or exceed the raster limit",
+    (
+        "script canvas dimensions are invalid or exceed the raster limit",
+        0,
+    ),
     // `obj.load("framebuffer")` needs a composited scene, which this smoke
     // check does not supply; the preview and bake paths pass one.
-    "script frame buffer: no scene composite was supplied",
+    ("script frame buffer: no scene composite was supplied", 4),
 ];
+
+/// Draw lists in the reference corpus that rasterize successfully.
+const EXPECTED_RASTERIZED: usize = 223;
 
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
@@ -58,7 +72,7 @@ fn corpus_scripts_rasterize_their_draw_lists() {
         freya_nle_core::exo::ScriptAudio::from_stereo(48_000, &[0.0; 3200]).expect("silence"),
     );
 
-    for path in script_files(root) {
+    for path in common::script_files(root) {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
@@ -142,45 +156,24 @@ fn corpus_scripts_rasterize_their_draw_lists() {
         );
     }
     eprintln!("rasterized {rasterized} script outputs");
-    assert!(
-        rasterized > 150,
-        "only {rasterized} script outputs rasterized"
+    assert_eq!(
+        rasterized, EXPECTED_RASTERIZED,
+        "the number of rasterized script outputs changed"
     );
+    for (reason, expected) in KNOWN_REFUSALS {
+        let actual: usize = refusals
+            .iter()
+            .filter(|(refused, _)| refused.starts_with(reason))
+            .map(|(_, count)| count)
+            .sum();
+        assert_eq!(actual, expected, "refusal count changed for {reason}");
+    }
     for reason in refusals.keys() {
         assert!(
-            KNOWN_REFUSALS.iter().any(|known| reason.starts_with(known)),
+            KNOWN_REFUSALS
+                .iter()
+                .any(|(known, _)| reason.starts_with(known)),
             "unexpected refusal: {reason}"
         );
     }
-}
-
-/// The package's script folders also hold binaries, helper modules and sample
-/// exports, so only classic entries one directory deep are entries.
-fn script_files(root: &Path) -> Vec<PathBuf> {
-    let mut scripts = Vec::new();
-    let directory = root.join("script");
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return scripts;
-    };
-    let wanted = |path: &Path| {
-        path.extension()
-            .is_some_and(|ext| ext == "obj" || ext == "anm")
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            if let Ok(inner) = std::fs::read_dir(&path) {
-                scripts.extend(
-                    inner
-                        .flatten()
-                        .map(|file| file.path())
-                        .filter(|p| wanted(p)),
-                );
-            }
-        } else if wanted(&path) {
-            scripts.push(path);
-        }
-    }
-    scripts.sort();
-    scripts
 }

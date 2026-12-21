@@ -1,6 +1,7 @@
 //! wgpu composition independent of egui and window-system types.
 
 mod effects;
+mod pixels;
 mod procedural;
 mod script;
 mod shape;

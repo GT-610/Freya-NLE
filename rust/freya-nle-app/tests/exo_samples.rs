@@ -30,6 +30,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod common;
+
 /// Collects every `.exo` file below `root`.
 fn object_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -374,26 +376,7 @@ fn probe_script_entries(size: (u32, u32)) {
     );
     // Classic custom-object and animation scripts only: the package's script folders
     // also hold binaries, helper modules, and sample exports that are not entries.
-    let mut scripts = Vec::new();
-    let script_dir = root.join("script");
-    let wanted = |path: &PathBuf| {
-        path.extension()
-            .is_some_and(|ext| ext == "obj" || ext == "anm")
-    };
-    if let Ok(entries) = std::fs::read_dir(&script_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_dir {
-                if let Ok(inner) = std::fs::read_dir(&path) {
-                    scripts.extend(inner.flatten().map(|file| file.path()).filter(wanted));
-                }
-            } else if wanted(&path) {
-                scripts.push(path);
-            }
-        }
-    }
-    scripts.sort();
+    let scripts = common::script_files(root);
     for path in scripts {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -464,120 +447,8 @@ fn probe_script_entries(size: (u32, u32)) {
                 }
             };
             let result = evaluate(&context);
-            if reference_cn
-                && matches!(
-                    context.script_name.as_str(),
-                    "临时保存@临时保存读取"
-                        | "临时保存(4面)@临时保存读取"
-                        | "帧缓存覆盖@白水动画"
-                        | "4:3转换（16:9专用）@白水物件"
-                )
-            {
-                use freya_nle_core::exo::ScriptBufferTransfer;
-                let captures = result
-                    .as_ref()
-                    .unwrap()
-                    .buffer_ops
-                    .iter()
-                    .filter_map(|op| match &op.transfer {
-                        ScriptBufferTransfer::CaptureFrame {
-                            destination,
-                            width,
-                            height,
-                            ..
-                        } => Some((destination.as_ref(), *width, *height)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                match context.script_name.as_str() {
-                    "4:3转换（16:9专用）@白水物件" => {
-                        assert_eq!(captures.len(), 3);
-                        assert_eq!(captures[2], ("obj", 1440, 1080));
-                    }
-                    "临时保存(4面)@临时保存读取" => {
-                        assert_eq!(captures, [("obj", 1920, 1080)])
-                    }
-                    _ => assert_eq!(captures, [("tmp", 1920, 1080)]),
-                }
-            }
-            if reference_cn
-                && matches!(
-                    context.script_name.as_str(),
-                    "对角线裁剪"
-                        | "主体@裁剪擦除"
-                        | "线性擦除@新式效果1"
-                        | "单侧模糊@动画效果1"
-                        | "中心百叶窗@动画效果2"
-                        | "随机百叶窗EX@动画效果2"
-                        | "ADC_斜向裁剪@缓动"
-                )
-            {
-                use freya_nle_core::exo::{ScriptEffectCall, ScriptFilter};
-                let output = result.as_ref().unwrap();
-                let clips = output.effects.iter().any(|call| {
-                    matches!(
-                        call,
-                        ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip { .. })
-                    )
-                });
-                assert_eq!(clips, size != (0, 0), "{}", context.script_name);
-                if size != (0, 0) && context.script_name == "对角线裁剪" {
-                    assert_eq!(
-                        output.effects,
-                        [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {
-                            center: [0.0; 2],
-                            angle: 29.3,
-                            width: 0.0,
-                            blur: 1.0
-                        })]
-                    );
-                }
-            }
-            if reference_cn && context.script_name == "轮廓提取" {
-                use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter};
-                // The first size expression is 0/0. Its integer track clamps
-                // to a no-op and all eight luma slices must still draw.
-                let output = result.as_ref().unwrap();
-                assert_eq!(output.draws.len(), 8);
-                assert_eq!(
-                    output
-                        .buffer_ops
-                        .iter()
-                        .filter(|op| matches!(
-                            op.transfer,
-                            ScriptBufferTransfer::FilterObject(ScriptFilter::LumaKey { .. })
-                        ))
-                        .count(),
-                    8
-                );
-            }
-            if reference_cn && context.script_name == "噪波蒙版@噪波遮罩ver2" {
-                use freya_nle_core::exo::{
-                    ScriptBlend, ScriptBufferTransfer, ScriptDrawTarget, ScriptFilter,
-                };
-                let output = result.as_ref().unwrap();
-                let filters = output
-                    .buffer_ops
-                    .iter()
-                    .filter_map(|op| match op.transfer {
-                        ScriptBufferTransfer::FilterObject(f) => Some(f),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                assert!(matches!(
-                    filters.as_slice(),
-                    [
-                        ScriptFilter::Noise(_),
-                        ScriptFilter::ColorCorrection(_),
-                        ScriptFilter::ColorCorrection(_),
-                        ScriptFilter::Blur { .. }
-                    ]
-                ));
-                assert!(output.implicit_draw);
-                assert_eq!(output.draws.len(), 2);
-                assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
-                assert_eq!(output.draws[0].blend, ScriptBlend::AlphaSub);
-                assert_eq!(output.draws[1].target, ScriptDrawTarget::Frame);
+            if reference_cn {
+                check_reference_goldens(&context.script_name, size, &result);
             }
             if reference_cn && context.script_name == "透过叶子的阳光@自定义物件" {
                 use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter, ScriptGlow};
@@ -818,6 +689,127 @@ fn probe_script_entries(size: (u32, u32)) {
                 && filtered_animations >= filtered,
             "CN corpus regression at {size:?}: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
+    }
+}
+
+/// Golden expectations for the reference CN corpus: the buffer captures and
+/// effect calls a known script has to produce. Kept out of the corpus driver so
+/// the loop stays readable.
+fn check_reference_goldens(
+    name: &str,
+    size: (u32, u32),
+    result: &Result<freya_nle_core::exo::ScriptDrawOutput, freya_nle_core::exo::ScriptDrawError>,
+) {
+    if matches!(
+        name,
+        "临时保存@临时保存读取"
+            | "临时保存(4面)@临时保存读取"
+            | "帧缓存覆盖@白水动画"
+            | "4:3转换（16:9专用）@白水物件"
+    ) {
+        use freya_nle_core::exo::ScriptBufferTransfer;
+        let captures = result
+            .as_ref()
+            .unwrap()
+            .buffer_ops
+            .iter()
+            .filter_map(|op| match &op.transfer {
+                ScriptBufferTransfer::CaptureFrame {
+                    destination,
+                    width,
+                    height,
+                    ..
+                } => Some((destination.as_ref(), *width, *height)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        match name {
+            "4:3转换（16:9专用）@白水物件" => {
+                assert_eq!(captures.len(), 3);
+                assert_eq!(captures[2], ("obj", 1440, 1080));
+            }
+            "临时保存(4面)@临时保存读取" => {
+                assert_eq!(captures, [("obj", 1920, 1080)])
+            }
+            _ => assert_eq!(captures, [("tmp", 1920, 1080)]),
+        }
+    }
+    if matches!(
+        name,
+        "对角线裁剪"
+            | "主体@裁剪擦除"
+            | "线性擦除@新式效果1"
+            | "单侧模糊@动画效果1"
+            | "中心百叶窗@动画效果2"
+            | "随机百叶窗EX@动画效果2"
+            | "ADC_斜向裁剪@缓动"
+    ) {
+        use freya_nle_core::exo::{ScriptEffectCall, ScriptFilter};
+        let output = result.as_ref().unwrap();
+        let clips = output.effects.iter().any(|call| {
+            matches!(
+                call,
+                ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip { .. })
+            )
+        });
+        assert_eq!(clips, size != (0, 0), "{}", name);
+        if size != (0, 0) && name == "对角线裁剪" {
+            assert_eq!(
+                output.effects,
+                [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {
+                    center: [0.0; 2],
+                    angle: 29.3,
+                    width: 0.0,
+                    blur: 1.0
+                })]
+            );
+        }
+    }
+    if name == "轮廓提取" {
+        use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter};
+        // The first size expression is 0/0. Its integer track clamps
+        // to a no-op and all eight luma slices must still draw.
+        let output = result.as_ref().unwrap();
+        assert_eq!(output.draws.len(), 8);
+        assert_eq!(
+            output
+                .buffer_ops
+                .iter()
+                .filter(|op| matches!(
+                    op.transfer,
+                    ScriptBufferTransfer::FilterObject(ScriptFilter::LumaKey { .. })
+                ))
+                .count(),
+            8
+        );
+    }
+    if name == "噪波蒙版@噪波遮罩ver2" {
+        use freya_nle_core::exo::{
+            ScriptBlend, ScriptBufferTransfer, ScriptDrawTarget, ScriptFilter,
+        };
+        let output = result.as_ref().unwrap();
+        let filters = output
+            .buffer_ops
+            .iter()
+            .filter_map(|op| match op.transfer {
+                ScriptBufferTransfer::FilterObject(f) => Some(f),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            filters.as_slice(),
+            [
+                ScriptFilter::Noise(_),
+                ScriptFilter::ColorCorrection(_),
+                ScriptFilter::ColorCorrection(_),
+                ScriptFilter::Blur { .. }
+            ]
+        ));
+        assert!(output.implicit_draw);
+        assert_eq!(output.draws.len(), 2);
+        assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
+        assert_eq!(output.draws[0].blend, ScriptBlend::AlphaSub);
+        assert_eq!(output.draws[1].target, ScriptDrawTarget::Frame);
     }
 }
 

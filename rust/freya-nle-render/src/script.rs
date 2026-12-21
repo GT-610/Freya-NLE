@@ -32,6 +32,7 @@ use tiny_skia::{
     SpreadMode, Stroke, Transform,
 };
 
+use crate::pixels::straight_alpha_rgba;
 use crate::text::TextRasterizer;
 
 mod animation;
@@ -1655,21 +1656,6 @@ fn premultiplied_rgba(straight: &[u8]) -> Vec<u8> {
         }
     }
     premultiplied
-}
-
-fn straight_alpha_rgba(premultiplied: &[u8]) -> Vec<u8> {
-    let mut straight = premultiplied.to_vec();
-    for pixel in straight.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        if alpha == 0 {
-            pixel[..3].fill(0);
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-        }
-    }
-    straight
 }
 
 #[cfg(test)]

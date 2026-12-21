@@ -1,3 +1,4 @@
+use crate::pixels::straight_alpha_rgba;
 use freya_nle_core::api::{RgbaColor, ShapeGradientKind, ShapeKind, ShapeRenderPlan};
 use freya_nle_media::VideoFrame;
 use std::error::Error;
@@ -302,21 +303,6 @@ fn arc_path(plan: &ShapeRenderPlan, center: Point) -> Option<Path> {
 
 fn to_skia_color(color: RgbaColor) -> Color {
     Color::from_rgba8(color.red, color.green, color.blue, color.alpha)
-}
-
-fn straight_alpha_rgba(premultiplied: &[u8]) -> Vec<u8> {
-    let mut straight = premultiplied.to_vec();
-    for pixel in straight.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        if alpha == 0 {
-            pixel[..3].fill(0);
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-        }
-    }
-    straight
 }
 
 #[cfg(test)]

@@ -22,10 +22,10 @@ All notable changes to Freya NLE are documented in this file.
     prefix, spacing and decorations. Vertical text (`align >= 9`) still leaves
     these fields at zero; the size follows Freya's font layout rather than
     Windows GDI rounding.
-  - Scripts can read base coordinates, camera parameters, current trackbars
-    and time-sampled transforms including expressions. Supported drawing calls work with or without
-    the `obj.` prefix. Preview reports image load success to Lua and accepts
-    Windows-style relative paths. Text alignment 0–8 uses both axes.
+  - Scripts can read base coordinates, camera parameters, current trackbars and
+    time-sampled transforms including expressions. Supported drawing calls work
+    with or without the `obj.` prefix. Preview reports image load success to Lua
+    and accepts Windows-style relative paths. Text alignment 0–8 uses both axes.
   - `getpixeldata` returns compact RGBA userdata. `putpixeldata` updates the
     current image for subsequent reads, draws, textured quads and buffer copies
     without changing earlier draws. Buffer reads replay prior draws and copies.
@@ -84,11 +84,14 @@ All notable changes to Freya NLE are documented in this file.
     transparency, so `0` is opaque and `1` is clear. A partial texture
     coordinate list is accepted and leaves the unnamed corners at zero, where
     it used to fail the evaluation.
-  - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded
-    image before drawing or copying it. These CPU approximations run once per
-    call; small filtered sprites allow up to 4,096 draws per frame. Other named
-    filters, non-affine or nonzero-depth quads, timed trackbar queries and
-    native DLL calls are unsupported.
+  - Custom objects can apply object-space filters to a loaded image before
+    drawing or copying it: blur, mask, noise, edge detection, bevel, sharpen,
+    border and border blur, polar transform, raster, resize, expand, image
+    loop, mirror, radial blur, clipping, mosaic, inversion, colour correction
+    and gradients.
+    These CPU approximations run once per call; small filtered sprites allow up
+    to 4,096 draws per frame. Filters outside that set, non-affine or
+    nonzero-depth textured quads and native DLL calls remain unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and

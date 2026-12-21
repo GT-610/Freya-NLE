@@ -5,7 +5,7 @@
 //! fabricated values: an unsupported call lets the importer fall back instead.
 
 use super::encoding::TextEncoding;
-use super::globals::RandomStream;
+use super::globals::{RandomStream, lua_number};
 use luna_core::runtime::Value;
 use luna_core::version::LuaVersion;
 use luna_core::vm::{LuaError, Vm};
@@ -286,7 +286,7 @@ fn evaluate_frame(
     let result = vm
         .eval_chunk(body, "ExEdit motion entry")
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
-    numeric(result.first().copied().unwrap_or(Value::Nil)).ok_or(MotionError::NoResult)
+    lua_number(result.first().copied().unwrap_or(Value::Nil)).ok_or(MotionError::NoResult)
 }
 
 /// Reads a required AviUtl Lua module from the script's own directory or the package's
@@ -392,8 +392,8 @@ fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             },
             b"time" => match option {
                 Value::Nil => vm.nat_upval(function, 3),
-                _ if numeric(option) == Some(0.0) => Value::Float(0.0),
-                _ if numeric(option) == Some(1.0) => vm.nat_upval(function, 4),
+                _ if lua_number(option) == Some(0.0) => Value::Float(0.0),
+                _ if lua_number(option) == Some(1.0) => vm.nat_upval(function, 4),
                 _ => {
                     return Err(host_error(
                         vm,
@@ -412,12 +412,12 @@ fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             }
         },
         point => {
-            if !(option.is_nil() || numeric(option) == Some(0.0))
-                || !(component_count.is_nil() || numeric(component_count) == Some(1.0))
+            if !(option.is_nil() || lua_number(option) == Some(0.0))
+                || !(component_count.is_nil() || lua_number(component_count) == Some(1.0))
             {
                 return Err(host_error(vm, "linked motion components are unavailable"));
             }
-            let index = match numeric(point) {
+            let index = match lua_number(point) {
                 Some(0.0) => 0,
                 Some(1.0) => 1,
                 _ => return Err(host_error(vm, "motion point is outside the imported range")),
@@ -426,14 +426,6 @@ fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         }
     };
     Ok(vm.nat_return(function, &[value]))
-}
-
-fn numeric(value: Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(value as f64),
-        Value::Float(value) if value.is_finite() => Some(value),
-        _ => None,
-    }
 }
 
 /// `obj.interpolation(t, p0, p1, p2, p3)` with one to three components per point.
