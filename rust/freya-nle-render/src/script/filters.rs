@@ -1,0 +1,217 @@
+//! CPU filters for script-local images. All operations stay in premultiplied RGBA.
+
+use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
+use freya_nle_core::exo::ScriptFilter;
+
+pub(super) fn apply(
+    mut image: Pixmap,
+    filter: ScriptFilter,
+    available: usize,
+    work: &mut usize,
+) -> Result<Option<Pixmap>, ScriptRasterError> {
+    let (w, h) = filter.dimensions(image.width(), image.height());
+    if w == 0 || h == 0 {
+        return Ok(None);
+    }
+    if w.max(h) > MAX_RASTER_DIMENSION as u32 {
+        return Err(ScriptRasterError::InvalidDimensions);
+    }
+    let bytes = w as usize * h as usize * 4;
+    let extra = match filter {
+        ScriptFilter::Blur { .. } => 2 * bytes,
+        ScriptFilter::Clip { .. } => bytes,
+        _ => 0,
+    };
+    if image.data().len() + extra > available {
+        return Err(ScriptRasterError::BufferBudget);
+    }
+    *work = work
+        .checked_sub(extra.max(bytes))
+        .ok_or(ScriptRasterError::BufferBudget)?;
+    match filter {
+        ScriptFilter::Monochrome {
+            color,
+            strength,
+            preserve_luma,
+        } => {
+            let rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+            for p in image.data_mut().as_chunks_mut::<4>().0 {
+                let light = if preserve_luma {
+                    (77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) as f32
+                        / 256.0
+                } else {
+                    f32::from(p[3])
+                };
+                for c in 0..3 {
+                    let old = f32::from(p[c]);
+                    let target = light * f32::from(rgb[c]) / 255.0;
+                    p[c] = (old + strength * (target - old))
+                        .round()
+                        .clamp(0.0, p[3] as f32) as u8;
+                }
+            }
+        }
+        ScriptFilter::Invert {
+            flip_x,
+            flip_y,
+            luma,
+            chroma,
+            alpha,
+        } => {
+            let pixels = image.data_mut().as_chunks_mut::<4>().0;
+            // Reversing the whole array flips both axes, leaving at most
+            // one row-local reversal to perform. No extra image is needed.
+            if flip_y {
+                pixels.reverse();
+            }
+            if flip_x != flip_y {
+                for row in pixels.chunks_exact_mut(w as usize) {
+                    row.reverse();
+                }
+            }
+            if luma || chroma || alpha {
+                for pixel in pixels {
+                    let old = f32::from(pixel[3]);
+                    if alpha {
+                        pixel[3] = 255 - pixel[3];
+                    }
+                    let new = f32::from(pixel[3]);
+                    // Work in straight colour before applying the new opacity.
+                    // Fully transparent premultiplied pixels have no stored RGB.
+                    let rgb = [pixel[0], pixel[1], pixel[2]].map(|v| f32::from(v) / old.max(1.0));
+                    let y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                    let light = if luma { 1.0 - y } else { y };
+                    for (out, value) in pixel.iter_mut().zip(rgb) {
+                        let delta = if chroma { y - value } else { value - y };
+                        *out = ((light + delta).clamp(0.0, 1.0) * new).round() as u8;
+                    }
+                }
+            }
+        }
+        ScriptFilter::DiagonalClip {
+            center,
+            angle,
+            width,
+            blur,
+        } => {
+            let [nx, ny] = ScriptFilter::clip_normal(angle);
+            let x0 = 0.5 - w as f32 * 0.5 - center[0];
+            let y0 = 0.5 - h as f32 * 0.5 - center[1];
+            for (y, row) in image
+                .data_mut()
+                .chunks_exact_mut(4 * w as usize)
+                .enumerate()
+            {
+                let dy = (y0 + y as f32) * ny;
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let d = (x0 + x as f32) * nx + dy;
+                    let edge = if width == 0.0 {
+                        d
+                    } else {
+                        width.signum() * (width.abs() * 0.5 - d.abs())
+                    };
+                    let coverage = if blur > 0.0 {
+                        (0.5 + edge / blur).clamp(0.0, 1.0)
+                    } else {
+                        f32::from(edge >= 0.0)
+                    };
+                    for channel in pixel {
+                        *channel = (f32::from(*channel) * coverage).round() as u8;
+                    }
+                }
+            }
+        }
+        ScriptFilter::Clip { left, top, .. } => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            copy_rows(&image, &mut dest, (left, top), (0, 0), (w, h));
+            image = dest;
+        }
+        ScriptFilter::Mosaic { size } => {
+            let step = size.clamp(1, w.max(h));
+            for y in (0..h).step_by(step as usize) {
+                for x in (0..w).step_by(step as usize) {
+                    let right = (x + step).min(w);
+                    let bottom = (y + step).min(h);
+                    let count = u64::from((right - x) * (bottom - y));
+                    let mut sum = [0u64; 4];
+                    let row = |j| ((j * w + x) * 4) as usize..((j * w + right) * 4) as usize;
+                    for j in y..bottom {
+                        for pixel in image.data()[row(j)].as_chunks::<4>().0 {
+                            for c in 0..4 {
+                                sum[c] += u64::from(pixel[c]);
+                            }
+                        }
+                    }
+                    let average = sum.map(|v| ((v + count / 2) / count) as u8);
+                    for j in y..bottom {
+                        image.data_mut()[row(j)]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .fill(average);
+                    }
+                }
+            }
+        }
+        ScriptFilter::Blur {
+            radius,
+            aspect,
+            fixed,
+        } => {
+            let (rx, ry) = ScriptFilter::blur_radii(radius, aspect);
+            let mut dest = new_buffer(w, h, bytes)?;
+            let offset = if fixed { (0, 0) } else { (rx, ry) };
+            copy_rows(
+                &image,
+                &mut dest,
+                (0, 0),
+                offset,
+                (image.width(), image.height()),
+            );
+            let mut scratch = new_buffer(w, h, bytes)?;
+            box_pass(&dest, &mut scratch, rx as usize, false);
+            box_pass(&scratch, &mut dest, ry as usize, true);
+            image = dest;
+        }
+    }
+    Ok(Some(image))
+}
+
+fn copy_rows(
+    src: &Pixmap,
+    dst: &mut Pixmap,
+    (sx, sy): (u32, u32),
+    (dx, dy): (u32, u32),
+    (w, h): (u32, u32),
+) {
+    let len = w as usize * 4;
+    for y in 0..h {
+        let from = (((sy + y) * src.width() + sx) * 4) as usize;
+        let to = (((dy + y) * dst.width() + dx) * 4) as usize;
+        dst.data_mut()[to..to + len].copy_from_slice(&src.data()[from..from + len]);
+    }
+}
+
+/// Sliding sums with transparent padding: time is linear even for large radii.
+fn box_pass(src: &Pixmap, dst: &mut Pixmap, radius: usize, vertical: bool) {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let (lines, len, stride, line_step) = if vertical { (w, h, w, 1) } else { (h, w, 1, w) };
+    let divisor = (radius * 2 + 1) as u32;
+    for line in 0..lines {
+        let index = |i: usize| (line * line_step + i * stride) * 4;
+        let mut sum = [0u32; 4];
+        for i in 0..len + radius {
+            for (c, total) in sum.iter_mut().enumerate() {
+                if i < len {
+                    *total += u32::from(src.data()[index(i) + c]);
+                }
+                if i > radius * 2 {
+                    *total -= u32::from(src.data()[index(i - radius * 2 - 1) + c]);
+                }
+                if i >= radius {
+                    dst.data_mut()[index(i - radius) + c] =
+                        ((*total + divisor / 2) / divisor) as u8;
+                }
+            }
+        }
+    }
+}

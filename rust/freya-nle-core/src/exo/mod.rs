@@ -14,19 +14,22 @@
 
 mod draw;
 mod encoding;
+mod filter;
 pub mod mapping;
 mod motion;
 mod script;
 mod track;
 
+pub(crate) use draw::evaluate as evaluate_script_frame;
 pub use draw::{
     MAX_SCRIPT_BODY_BYTES, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
     ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,
     ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall,
     ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
-    evaluate_script_draw,
+    evaluate_script_animation, evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
+pub use filter::ScriptFilter;
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,

@@ -31,6 +31,7 @@
 
 use super::encoding::TextEncoding;
 use super::motion::{MODULE_LOADER, charge_source, read_module};
+use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
 use luna_core::version::LuaVersion;
@@ -46,8 +47,10 @@ const MEMORY_CAP: usize = 16 * 1024 * 1024;
 /// before it decides a script can run, so an oversized body is preserved as a
 /// placeholder instead of failing every frame.
 pub const MAX_SCRIPT_BODY_BYTES: usize = 256 * 1024;
-/// Draw calls one script may emit; more is a runaway loop, not a picture.
+/// Keep ordinary raster work bounded. Particle presets can stamp a shared
+/// filtered sprite many times without repeating its decode or filter work.
 const MAX_DRAWS: i64 = 1024;
+const MAX_SPRITE_DRAWS: i64 = 4096;
 /// Effect invocations one script may record.
 const MAX_EFFECTS: i64 = 128;
 /// Native strings retained by one output, independently of the VM heap.
@@ -596,13 +599,19 @@ pub enum ScriptBufferTransfer {
         destination: Arc<str>,
         resource: Option<ScriptResource>,
     },
+    /// Mutate the private object buffer once, between the surrounding draws.
+    FilterObject(ScriptFilter),
 }
 
-/// A request to continue the object’s own filter stack. Named effects are unsupported.
+impl LuaUserdata for ScriptFilter {}
+
+/// Requests for the layer stack. Filters on loaded images live in `buffer_ops` instead.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEffectCall {
     /// `obj.effect()` with no arguments: continue with the object's own filter stack.
     ContinueStack,
+    /// An animation's input layer has no CPU image at bake time.
+    LayerFilter(ScriptFilter),
 }
 
 /// An option value kept as the script wrote it.
@@ -651,6 +660,24 @@ pub fn evaluate_script_draw(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate(body, context, budget, None)
+}
+
+/// Unlike a custom object, an animation starts with the clip's existing image.
+pub fn evaluate_script_animation(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate(body, context, budget, Some((0, 0)))
+}
+
+pub(crate) fn evaluate(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+    layer_size: Option<(u32, u32)>,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
     if context.pixels.as_ref().is_some_and(|p| !p.valid())
         || body.len() > MAX_SCRIPT_BODY_BYTES
         || !context.fps.is_finite()
@@ -680,7 +707,14 @@ pub fn evaluate_script_draw(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(&mut vm, body, context, search, budget.image_decoder);
+    let output = run_frame(
+        &mut vm,
+        body,
+        context,
+        search,
+        budget.image_decoder,
+        layer_size,
+    );
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
     if left <= 0 {
@@ -697,6 +731,7 @@ fn run_frame(
     context: &ScriptDrawContext<'_>,
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
+    layer_size: Option<(u32, u32)>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     let search = search.map(|directory| {
         directory
@@ -714,7 +749,7 @@ fn run_frame(
     vm.eval_chunk(MODULE_LOADER, "ExEdit script setup")
         .map_err(|error| runtime_error(vm, &error))?;
 
-    let state = build_state_table(vm);
+    let state = build_state_table(vm, layer_size.is_some());
     let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
     set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
     if let Some(decoder) = decoder {
@@ -736,6 +771,12 @@ fn run_frame(
         }
     }
     let obj = build_obj_table(vm, context, state);
+    if let Some((width, height)) = layer_size {
+        set_table_field(vm, obj, "w", Value::Int(width.into()))
+            .map_err(|e| runtime_error(vm, &e))?;
+        set_table_field(vm, obj, "h", Value::Int(height.into()))
+            .map_err(|e| runtime_error(vm, &e))?;
+    }
     set_table_field(vm, state, "obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
     vm.set_global("obj", Value::Table(obj))
@@ -825,7 +866,7 @@ fn run_frame(
 
 /// Host state the natives share: `resource`, `font`, `blend`, `drawtarget`, `draws`,
 /// `effects`, `options`, and the `obj` table itself. Only the natives hold it.
-fn build_state_table(vm: &mut Vm) -> Gc<Table> {
+fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
     let empty_name = Value::Str(vm.intern_str(""));
     let font = vm
         .new_table()
@@ -842,6 +883,7 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
     let blend = Value::Str(vm.intern_str("normal"));
     let drawtarget = Value::Str(vm.intern_str("frame"));
     let draws = Value::Table(vm.new_table().build());
+    let effects = Value::Table(vm.new_table().build());
     let options = Value::Table(vm.new_table().build());
     let buffer_ops = Value::Table(vm.new_table().build());
     vm.new_table()
@@ -850,7 +892,8 @@ fn build_state_table(vm: &mut Vm) -> Gc<Table> {
         .with("blend", blend)
         .with("drawtarget", drawtarget)
         .with("draws", draws)
-        .with("effects", Value::Int(0))
+        .with("animation", Value::Bool(animation))
+        .with("effects", effects)
         .with("options", options)
         .with("buffer_ops", buffer_ops)
         .build()
@@ -1085,7 +1128,7 @@ fn collect_output(
         ..ScriptDrawOutput::default()
     };
     if let Value::Table(draws) = field(vm, state, "draws") {
-        for index in 1..=draws.len().min(MAX_DRAWS) {
+        for index in 1..=draws.len().min(MAX_SPRITE_DRAWS) {
             let Value::Table(record) = draws.get_int(index) else {
                 continue;
             };
@@ -1131,8 +1174,18 @@ fn collect_output(
             });
         }
     }
-    if let Value::Int(count) = field(vm, state, "effects") {
-        output.effects = vec![ScriptEffectCall::ContinueStack; count as usize];
+    if let Value::Table(effects) = field(vm, state, "effects") {
+        for index in 1..=effects.len().min(MAX_EFFECTS) {
+            output.effects.push(match effects.get_int(index) {
+                Value::Bool(true) => ScriptEffectCall::ContinueStack,
+                Value::Userdata(value) => ScriptEffectCall::LayerFilter(
+                    *value
+                        .downcast::<ScriptFilter>()
+                        .ok_or(ScriptDrawError::InvalidInput)?,
+                ),
+                _ => return Err(ScriptDrawError::InvalidInput),
+            });
+        }
     }
     if let Value::Table(ops) = field(vm, state, "buffer_ops") {
         for index in 1..=ops.len().min(MAX_BUFFER_OPS) {
@@ -1143,6 +1196,17 @@ fn collect_output(
                 Value::Int(count) => count.max(0) as usize,
                 _ => continue,
             };
+            if let Value::Userdata(value) = field(vm, record, "filter") {
+                let filter = value
+                    .downcast::<ScriptFilter>()
+                    .ok_or(ScriptDrawError::InvalidInput)?;
+                output.buffer_ops.push(ScriptBufferOp {
+                    after_draw,
+                    transfer: ScriptBufferTransfer::FilterObject(*filter),
+                    font: ScriptFont::default(),
+                });
+                continue;
+            }
             let destination = pool.string(field(vm, record, "destination"))?;
             if destination.is_empty() {
                 continue;
@@ -1221,6 +1285,8 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             let obj = obj_table(vm, state)?;
             let width = (size * 2.0 * (1.0 - aspect.max(0.0))).round() as i64;
             let height = (size * 2.0 * (1.0 + aspect.min(0.0))).round() as i64;
+            set_table_field(vm, resource, "width", Value::Int(width))?;
+            set_table_field(vm, resource, "height", Value::Int(height))?;
             set_table_field(vm, obj, "w", Value::Int(width))?;
             set_table_field(vm, obj, "h", Value::Int(height))?;
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
@@ -1332,8 +1398,19 @@ fn record_draw(
         Value::Table(draws) => draws,
         _ => return Err(host_error(vm, "script host state lost")),
     };
-    if draws.len() >= MAX_DRAWS {
+    let resource = field(vm, state, "resource");
+    let sprite = poly.is_nil()
+        && matches!(resource, Value::Table(r)
+        if matches!(field(vm, r, "sprite"), Value::Bool(true)));
+    if draws.len() >= MAX_SPRITE_DRAWS {
         return Err(host_error(vm, "script draw limit exceeded"));
+    }
+    if !sprite {
+        let ordinary = read_number(vm, state, "ordinary_draws").unwrap_or(0.0) as i64;
+        if ordinary >= MAX_DRAWS {
+            return Err(host_error(vm, "script draw limit exceeded"));
+        }
+        set_table_field(vm, state, "ordinary_draws", Value::Int(ordinary + 1))?;
     }
     let obj = obj_table(vm, state)?;
     let ox = arg_or_field(vm, function, arguments, 0, obj, "ox");
@@ -1350,7 +1427,6 @@ fn record_draw(
     let aspect = field(vm, obj, "aspect");
     let blend = field(vm, state, "blend");
     let drawtarget = field(vm, state, "drawtarget");
-    let resource = field(vm, state, "resource");
     let font = field(vm, state, "font");
     let record = vm
         .new_table()
@@ -1516,7 +1592,7 @@ fn record_transfer(
     state: Gc<Table>,
     destination: &str,
     resource: Value,
-) -> Result<(), LuaError> {
+) -> Result<Gc<Table>, LuaError> {
     let draws = match field(vm, state, "draws") {
         Value::Table(draws) => draws,
         _ => return Err(host_error(vm, "script host state lost")),
@@ -1539,7 +1615,8 @@ fn record_transfer(
     set_table_field(vm, record, "font", font_snapshot)?;
     set_table_field(vm, record, "resource", resource)?;
     let index = ops.len() + 1;
-    table_set(vm, ops, Value::Int(index), Value::Table(record))
+    table_set(vm, ops, Value::Int(index), Value::Table(record))?;
+    Ok(record)
 }
 
 /// A buffer resource table for `name`.
@@ -1698,11 +1775,14 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
 }
 
 fn pixel_resource(vm: &mut Vm, data: PixelData) -> Value {
+    let (width, height) = (data.image.width, data.image.height);
     let pixels = vm.create_userdata(data);
     let kind = Value::Str(vm.intern_str("pixels"));
     Value::Table(
         vm.new_table()
             .with("kind", kind)
+            .with("width", Value::Int(width))
+            .with("height", Value::Int(height))
             .with("pixels", pixels)
             .build(),
     )
@@ -1944,19 +2024,95 @@ fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaEr
 
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    if arguments != 0 {
-        let name = string_arg(vm, function, arguments, 0)
-            .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
-        return Err(unsupported_error(vm, &format!("obj.effect({name:?})")));
-    }
     let state = host_state(vm, function)?;
-    let Value::Int(count) = field(vm, state, "effects") else {
+    let Value::Table(effects) = field(vm, state, "effects") else {
         return Err(host_error(vm, "script host state lost"));
     };
-    if count >= MAX_EFFECTS {
+    let count = effects.len();
+    let named = match field(vm, state, "named_effects") {
+        Value::Int(n) => n,
+        _ => 0,
+    };
+    if count + named >= MAX_EFFECTS {
         return Err(host_error(vm, "script effect limit exceeded"));
     }
-    set_table_field(vm, state, "effects", Value::Int(count + 1))?;
+    if arguments == 0 {
+        table_set(vm, effects, Value::Int(count + 1), Value::Bool(true))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
+    let name = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
+    let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
+    let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
+    let mut filter = ScriptFilter::new(mapping.effect_id).ok_or_else(|| unsupported(vm))?;
+    if arguments.is_multiple_of(2) || arguments > 65 {
+        return Err(host_error(
+            vm,
+            "obj.effect expects up to 32 parameter pairs",
+        ));
+    }
+    for index in (1..arguments).step_by(2) {
+        let key = string_arg(vm, function, arguments, index)
+            .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
+        let value = match vm.nat_arg(function, arguments, index + 1) {
+            Value::Bool(b) => f64::from(b),
+            // Some classic scripts quote checkbox values, including flip flags.
+            Value::Str(s) if matches!(filter, ScriptFilter::Invert { .. }) => match s.as_bytes() {
+                b"0" => 0.0,
+                b"1" => 1.0,
+                _ => return Err(unsupported(vm)),
+            },
+            value => number_of(value).ok_or_else(|| unsupported(vm))?,
+        };
+        if !(value as f32).is_finite() || !filter.set(mapping, &key, value) {
+            return Err(unsupported_error(
+                vm,
+                &format!("obj.effect({name:?}, {key:?})"),
+            ));
+        }
+    }
+    let Value::Table(current) = field(vm, state, "resource") else {
+        // No sprite was loaded. Only an animation can target the underlying
+        // layer, and its visual pass cannot crop or blur one axis separately.
+        if !matches!(field(vm, state, "animation"), Value::Bool(true))
+            || matches!(filter, ScriptFilter::Clip { .. })
+            || matches!(filter, ScriptFilter::Blur { aspect, .. } if aspect != 0)
+        {
+            return Err(unsupported(vm));
+        }
+        let data = vm.create_userdata(filter);
+        table_set(vm, effects, Value::Int(count + 1), data)?;
+        return Ok(vm.nat_return(function, &[]));
+    };
+    // Only the initial filter materializes the current resource. Chained
+    // filters can reuse the private slot after earlier draws have consumed it.
+    if read_string(vm, current, "kind").as_deref() != Some("buffer")
+        || read_string(vm, current, "name").as_deref() != Some("obj")
+    {
+        record_transfer(vm, state, "obj", Value::Table(current))?;
+    }
+    let op = record_transfer(vm, state, "obj", Value::Nil)?;
+    let data = vm.create_userdata(filter);
+    set_table_field(vm, op, "filter", data)?;
+    let obj = obj_table(vm, state)?;
+    let w = read_number(vm, current, "width").unwrap_or_default() as u32;
+    let h = read_number(vm, current, "height").unwrap_or_default() as u32;
+    let resource = buffer_resource(vm, "obj")?;
+    if let Value::Table(buffer) = resource
+        && w > 0
+        && h > 0
+    {
+        let (width, height) = filter.dimensions(w, h);
+        set_table_field(vm, obj, "w", Value::Int(width.into()))?;
+        set_table_field(vm, obj, "h", Value::Int(height.into()))?;
+        set_table_field(vm, buffer, "width", Value::Int(width.into()))?;
+        set_table_field(vm, buffer, "height", Value::Int(height.into()))?;
+        if (1..=256).contains(&width) && (1..=256).contains(&height) {
+            set_table_field(vm, buffer, "sprite", Value::Bool(true))?;
+        }
+    }
+    set_table_field(vm, state, "resource", resource)?;
+    set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
     Ok(vm.nat_return(function, &[]))
 }
 
@@ -2692,11 +2848,38 @@ mod tests {
     }
 
     #[test]
-    fn named_effects_fail_instead_of_rendering_an_unfiltered_picture() {
+    fn named_filters_need_a_resource_and_valid_parameters() {
         let output = evaluate("obj.effect()").unwrap();
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
         assert!(matches!(evaluate("obj.effect('ぼかし','範囲',8); draw()"),
             Err(ScriptDrawError::Unsupported(name)) if name.contains("ぼかし")));
+        for call in [
+            "effect('missing')",
+            "effect('Blur','unknown',1)",
+            "effect('Blur','size')",
+            "effect('Blur','size',0/0)",
+            "effect('反转','上下翻转','yes')",
+            "effect('反转','unknown',1)",
+            "for i=1,129 do effect('モザイク') end",
+        ] {
+            assert!(
+                evaluate(&format!("load('figure','circle',0,8); {call}")).is_err(),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_particle_draws_reuse_the_small_image_with_a_hard_limit() {
+        let output = evaluate("load('figure','圆',0xffffff,15); effect('模糊','范围',5); effect(); assert(obj.w==40 and obj.h==40); for i=1,1500 do draw(i,0) end").unwrap();
+        assert_eq!(output.draws.len(), 1500);
+        assert_eq!(output.buffer_ops.len(), 2);
+        assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
+        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,1025 do draw() end").is_err());
+        assert!(
+            evaluate("load('figure','circle',0,5); effect('Blur'); for i=1,4097 do draw() end")
+                .is_err()
+        );
     }
 
     #[test]

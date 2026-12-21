@@ -342,6 +342,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let mut animation_entries = 0usize;
     let mut animation_mutations = 0usize;
     let mut animation_draw_free = 0usize;
+    let mut filtered_animations = 0usize;
     let neutral = freya_nle_core::api::EvaluatedTransform::default();
     let mut expected_mutations = BTreeMap::from([
         ("圆轨运动@动画效果1", 0),
@@ -436,7 +437,12 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 animation_entries += 1;
             }
             let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
-            match evaluate_script_draw(body, &context, &budget) {
+            let evaluate = if is_animation {
+                freya_nle_core::exo::evaluate_script_animation
+            } else {
+                evaluate_script_draw
+            };
+            match evaluate(body, &context, &budget) {
                 Ok(mut output) => {
                     evaluated += 1;
                     if !output.draws.is_empty() {
@@ -451,10 +457,11 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                     // end too, counting only changes the bake would actually apply.
                     let key = context.script_name.as_str();
                     let mut changed = false;
+                    let mut filtered = false;
                     for frame in [0, 15, 29] {
                         if frame != 0 {
                             context.frame = frame;
-                            output = match evaluate_script_draw(body, &context, &budget) {
+                            output = match evaluate(body, &context, &budget) {
                                 Ok(sample) => sample,
                                 Err(ScriptDrawError::Budget) => {
                                     budget_errors += 1;
@@ -463,17 +470,26 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                                 Err(_) => continue,
                             };
                         }
+                        filtered |= output.draws.is_empty()
+                            && output.buffer_ops.is_empty()
+                            && output.effects.iter().any(|call| {
+                                matches!(
+                                    call,
+                                    freya_nle_core::exo::ScriptEffectCall::LayerFilter(_)
+                                )
+                            });
                         if neutral.with_script_animation(&output) != neutral {
                             changed = true;
                             if expected_mutations.get(key) == Some(&frame) {
                                 expected_mutations.remove(key);
                             }
-                            if !expected_mutations.contains_key(key) {
+                            if filtered && !expected_mutations.contains_key(key) {
                                 break;
                             }
                         }
                     }
                     animation_mutations += usize::from(changed);
+                    filtered_animations += usize::from(filtered);
                 }
                 Err(ScriptDrawError::Unsupported(api)) => {
                     *unsupported.entry(api).or_default() += 1;
@@ -497,7 +513,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let unsupported_count = unsupported.values().sum::<usize>();
     eprintln!(
         "entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
-         (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}), \
+         (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}, filtered animations: {filtered_animations}), \
          runtime errors: {runtime_errors}, budget errors: {budget_errors}, pixel requests: {needs_pixels}, \
          invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
     );
@@ -525,10 +541,120 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 355 && animation_draw_free >= 188 && animation_mutations >= 39,
-            "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations"
+            evaluated >= 397
+                && animation_draw_free >= 204
+                && animation_mutations >= 43
+                && filtered_animations >= 13,
+            "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_blinds_emit_four_ordered_negative_width_cuts() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        freya_nle_core::exo::TextEncoding::from_legacy_code_page(936),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+        [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
+        [0.1]\n_name=动画效果\nname=中心百叶窗@动画效果2\ntrack0=8\ntrack1=10\ntrack2=5\n\
+        [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    assert_eq!(outcome.report.scripts, 1, "{:?}", outcome.report);
+    project.clips = outcome.clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(0);
+    let cuts = frame.layers[0]
+        .effects
+        .iter()
+        .filter(|e| e.id == "aviutl_diagonal_clip")
+        .map(|e| {
+            (
+                e.params["angle"].as_f64().unwrap(),
+                e.params["width"].as_f64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cuts,
+        [(5.0, -10.0), (50.0, -10.0), (95.0, -10.0), (140.0, -10.0)]
+    );
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_snow_imports_filters_one_sprite_and_renders_repeatable_frames() {
+    use freya_nle_core::exo::{ScriptBufferTransfer, TextEncoding};
+    use freya_nle_render::{TextRasterizer, evaluate_script_layer, rasterize_script_object};
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        TextEncoding::from_legacy_code_page(936),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+        [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=自定义物件\nname=雪@exedit\n\
+        [0.1]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    let outcome = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    );
+    assert_eq!(outcome.report.scripts, 1, "{:?}", outcome.report);
+    project.clips = outcome.clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let text = TextRasterizer::new();
+    let mut render = |frame| {
+        let scene = planner.evaluate(frame);
+        let script = scene.layers[0].script.as_ref().unwrap();
+        let output = evaluate_script_layer(script, Default::default(), &text).unwrap();
+        assert_eq!(output.draws.len(), 1500);
+        assert_eq!(
+            output
+                .buffer_ops
+                .iter()
+                .filter(|op| matches!(op.transfer, ScriptBufferTransfer::FilterObject(_)))
+                .count(),
+            1
+        );
+        rasterize_script_object(&output, (640, 360), &text, 0.0)
+            .unwrap()
+            .rgba
+    };
+    let first = render(0);
+    assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert!(first != render(15));
+    assert!(first == render(0));
 }
 
 #[test]

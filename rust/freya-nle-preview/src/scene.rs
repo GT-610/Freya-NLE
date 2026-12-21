@@ -820,6 +820,24 @@ fn layer_visual_effects(
                 strength: evaluated_effect_number(effect, "maskStrength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
             }),
+            "aviutl_invert" => Some(VisualEffect::ExEditInvert {
+                flip_x: evaluated_effect_bool(effect, "flipX", false),
+                flip_y: evaluated_effect_bool(effect, "flipY", false),
+                luma: evaluated_effect_bool(effect, "luma", false),
+                chroma: evaluated_effect_bool(effect, "chroma", false),
+                alpha: evaluated_effect_bool(effect, "alpha", false),
+            }),
+            "aviutl_diagonal_clip" => Some(VisualEffect::ExEditDiagonalClip {
+                center: [
+                    evaluated_effect_number(effect, "centerX", 0.0),
+                    evaluated_effect_number(effect, "centerY", 0.0),
+                ],
+                normal: freya_nle_core::exo::ScriptFilter::clip_normal(evaluated_effect_number(
+                    effect, "angle", 0.0,
+                )),
+                width: evaluated_effect_number(effect, "width", 0.0),
+                blur: evaluated_effect_number(effect, "blur", 0.0),
+            }),
             "diagonal_clipping" => Some(VisualEffect::DiagonalClipping {
                 center: [
                     evaluated_effect_number(effect, "centerX", 0.0),
@@ -1894,6 +1912,135 @@ mod tests {
             .evaluate(&freya_nle_core::exo::ScriptDrawBudget::default())
             .expect("script evaluates");
         assert_eq!(output.draws.len(), 1);
+    }
+
+    #[test]
+    fn animation_inversion_accepts_the_five_classic_flags() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,
+                "effects":[{"id":"rect"},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('反转','上下翻转',obj.frame%2,'左右翻转','1','亮度反转',1,'色相反转',0,'透明度反转',true)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for frame in [0, 1] {
+            let plan = planner.build(&document, 1, frame).unwrap();
+            assert_eq!(
+                plan.scene.layers[0].effects,
+                [VisualEffect::ExEditInvert {
+                    flip_x: true,
+                    flip_y: frame == 1,
+                    luma: true,
+                    chroma: false,
+                    alpha: true,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn diagonal_clip_uses_the_shapes_own_unscaled_dimensions() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,
+                "effects":[
+                    {"id":"rect","params":{"sizeW":80,"sizeH":40}},
+                    {"id":"transform","params":{"scale":150}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('斜向裁剪','中心X',obj.w/2-3,'中心Y',-obj.h/2,'角度',270,'宽',-5,'模糊',6)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let plan = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(
+            plan.scene.layers[0].effects,
+            [VisualEffect::ExEditDiagonalClip {
+                center: [37.0, -20.0],
+                normal: [-1.0, 0.0],
+                width: -5.0,
+                blur: 6.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn animation_filters_keep_stack_order_and_follow_the_frame() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"text","duration":30,"layer":0,
+                "effects":[
+                    {"id":"text","params":{"text":"M"}},
+                    {"id":"mosaic","params":{"size":3}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=7; obj.effect('单色化','color',0x00ff00,'strength',25,'亮度保持',false); effect('模糊','size',obj.frame+1)"}},
+                    {"id":"blur","params":{"size":8}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.effect('モザイク','size',12)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for frame in [0, 15, 0] {
+            let plan = planner.build(&document, 1, frame).unwrap();
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+            let layer = &plan.scene.layers[0];
+            assert_eq!(layer.transform.x, 7.0);
+            assert_eq!(
+                layer.effects,
+                [
+                    VisualEffect::Mosaic { size: 3.0 },
+                    VisualEffect::Monochrome {
+                        color: [0.0, 1.0, 0.0],
+                        strength: 0.25,
+                        preserve_luma: false
+                    },
+                    VisualEffect::Blur {
+                        size: (frame + 1) as f32,
+                        quality: 1.0
+                    },
+                    VisualEffect::Blur {
+                        size: 8.0,
+                        quality: 1.0
+                    },
+                    VisualEffect::Mosaic { size: 12.0 },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_animation_drops_its_filters_and_transform_but_not_its_neighbors() {
+        for tail in [
+            "error('broken')",
+            "obj.effect('unknown')",
+            "obj.draw()",
+            "obj.ox=0/0",
+            "obj.effect('模糊','aspect',23)",
+            "for i=1,128 do effect() end",
+        ] {
+            let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
+            let document = document(json!({
+                "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+                "scenes":[{"id":1,"duration":60}],
+                "clips":[{"id":1,"sceneId":1,"type":"text","duration":30,"layer":0,
+                    "effects":[{"id":"text","params":{"text":"M"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=4"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":body}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=2; effect('模糊','size',4)"}}]}]
+            }));
+            let mut planner = PreviewPlanner::new(&document, None);
+            let plan = planner.build(&document, 1, 0).unwrap();
+            let layer = &plan.scene.layers[0];
+            assert_eq!(layer.transform.x, 6.0, "{tail}");
+            assert_eq!(
+                layer.effects,
+                [VisualEffect::Blur {
+                    size: 4.0,
+                    quality: 1.0
+                }],
+                "{tail}"
+            );
+        }
     }
 
     #[test]

@@ -996,6 +996,106 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GPU-backed wgpu adapter and the FFmpeg libx264/AAC encoders"]
+    fn animation_filters_reach_preview_readback_and_encoded_video() {
+        use freya_nle_core::api::TimelineState;
+        use freya_nle_preview::PreviewPlanner;
+
+        let document = TimelineState::from_json(
+            br#"{
+                "version": 3,
+                "settings": {"width":64,"height":64,"fps":24,"sampleRate":48000},
+                "scenes": [{"id":1,"width":64,"height":64,"fps":24,"duration":4}],
+                "clips": [{"id":1,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":0,
+                    "effects":[
+                        {"id":"aviutl_script","params":{"scriptBody":"obj.load('figure','\u5186',0xffffff,48)"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false); effect('Diagonal clipping','centerY',8,'blur',4); effect('Invert','flipY',obj.frame>=2)"}}
+                    ]}]
+            }"#,
+        ).unwrap().snapshot();
+        let mut planner = PreviewPlanner::new(&document, None);
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut manager = ExportManager::new(device, queue, Arc::new(|| {}));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("animation.mp4");
+        let project = ExportProject {
+            width: 64,
+            height: 64,
+            fps: 24.0,
+            duration: 4,
+            sample_rate: 48000,
+        };
+        assert_eq!(
+            manager
+                .start(
+                    1,
+                    project,
+                    export_request(ExportMode::Video, path.clone()),
+                    Default::default()
+                )
+                .unwrap(),
+            4
+        );
+        let center = (32 * 64 + 32) * 4;
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "export timed out");
+            if let Some(request) = manager.next_frame_request() {
+                let plan = planner.build(&document, 1, request.frame).unwrap();
+                assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+                manager.submit_scene(plan.scene, Vec::new(), None);
+            }
+            if let Some(result) = manager.poll().into_iter().find_map(|event| match event {
+                ExportEvent::Finished(result) => Some(result),
+                ExportEvent::Progress(_) => None,
+            }) {
+                assert!(result.success, "{result:?}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let preview = manager.preview.read_rgba().unwrap();
+        assert_eq!(&preview[center..center + 4], &[0, 255, 0, 255]);
+        // The final frame flips the already feathered layer vertically.
+        let green = |y: usize| preview[((63 - y) * 64 + 32) * 4 + 1];
+        // Readback includes the opaque compositor background (green = 0.017).
+        for (row, coverage) in (37..=42).zip([1.0f32, 0.875, 0.625, 0.375, 0.125, 0.0]) {
+            let expected = (255.0 * (coverage + (1.0 - coverage) * 0.017)).round() as u8;
+            assert!(
+                green(row).abs_diff(expected) <= 1,
+                "row {row}: {}",
+                green(row)
+            );
+        }
+        let mut decoder = freya_nle_media::VideoDecoder::open(&path).unwrap();
+        for (frame, expected) in [(0, [255u8, 0, 0]), (3, [0, 255, 0])] {
+            let decoded = decoder.decode_at(f64::from(frame) / 24.0).unwrap();
+            let clipped_row = if frame == 0 { 48 } else { 15 };
+            let offset = (clipped_row * 64 + 32) * 4;
+            assert!(
+                decoded.rgba[offset..offset + 3].iter().all(|&v| v < 20),
+                "frame {frame}: clipped region"
+            );
+            let retained = ((63 - clipped_row) * 64 + 32) * 4;
+            assert!(
+                decoded.rgba[retained..retained + 3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) < 20),
+                "frame {frame}: retained region"
+            );
+            let rgb = &decoded.rgba[center..center + 3];
+            assert!(
+                rgb.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 20),
+                "frame {frame}: {rgb:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU-backed wgpu adapter and the FFmpeg libx264/AAC encoders"]
     fn visual_decode_failure_preserves_existing_video_and_cleans_partial_sequence() {
         use freya_nle_core::api::TimelineState;
         use freya_nle_preview::{PreviewContent, PreviewPlanner, PreviewSource};
