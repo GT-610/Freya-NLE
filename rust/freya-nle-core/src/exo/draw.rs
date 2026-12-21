@@ -67,10 +67,13 @@ const MEMORY_CAP: usize = 16 * 1024 * 1024;
 /// before it decides a script can run, so an oversized body is preserved as a
 /// placeholder instead of failing every frame.
 pub const MAX_SCRIPT_BODY_BYTES: usize = 256 * 1024;
-/// Keep ordinary raster work bounded. Particle presets can stamp a shared
-/// filtered sprite many times without repeating its decode or filter work.
-const MAX_DRAWS: i64 = 4096;
-const MAX_SPRITE_DRAWS: i64 = 4096;
+/// Keep ordinary raster work bounded. Procedural presets stamp thousands of
+/// figures per frame (a dense procedural preset: eight curves across the screen
+/// width, one figure each), so the cap sits above what one frame legitimately
+/// draws. Classic has no per-frame draw cap, and the raster allowance is what
+/// stops a loop that would never finish.
+const MAX_DRAWS: i64 = 16_384;
+const MAX_SPRITE_DRAWS: i64 = MAX_DRAWS;
 /// Effect invocations one script may record.
 const MAX_EFFECTS: i64 = 1024;
 /// Native strings retained by one output, independently of the VM heap.
@@ -797,9 +800,13 @@ pub struct ScriptDraw {
 /// One `obj.drawpoly` call: a quad in object coordinates with optional texture
 /// coordinates into the current resource.
 ///
-/// The z coordinates are recorded but a 2D raster maps the quad by its x and y; the
-/// corners are clockwise from vertex 0, the winding ExEdit documents as the front
-/// face.
+/// The argument order is the one classic ExEdit reads: four (x, y, z)
+/// triples, then eight texture coordinates, then a twelfth-bit transparency. The z
+/// coordinates are recorded verbatim, because ExEdit keeps them all the way to
+/// AviUtl's frame-buffer draw, which receives the object transform and the corners
+/// and projects them there. Freya's raster
+/// maps the quad by its x and y and only accepts faces at zero depth; the corners are
+/// clockwise from vertex 0, the winding ExEdit documents as the front face.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScriptQuad {
     /// x, y, z for each of the four corners.
@@ -938,8 +945,8 @@ pub fn evaluate_script_animation_with_size(
 }
 
 /// A bounded Lua environment for an ordered stack of animation effects on one
-/// object at one frame. Classic ExEdit reuses its VM (exedit.auf 0x10064660) and
-/// clears only the stack before a draw (0x10064300). Here we keep globals and
+/// object at one frame. Classic ExEdit reuses one VM for the frame and clears only
+/// the stack before each draw. Here we keep globals and
 /// loaded modules within one planning stack, not across seeks or worker jobs.
 /// Budget exhaustion and invalid input discard the environment. Pixel/audio
 /// requests leave a partial state: the renderer retries in a fresh batch after
@@ -1930,7 +1937,7 @@ fn collect_output(
 fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
     // A missing or non-string type is not an error: classic returns before it
-    // touches the image (exedit.auf 0x1005ef81), so the current resource stays.
+    // touches the image (classic ExEdit), so the current resource stays.
     let Some(kind) = string_arg(vm, function, arguments, 0) else {
         return Ok(0);
     };
@@ -2061,7 +2068,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
         b"image" | b"picture" => {
             // Classic reads the path with lua_tostring and clears the image when
-            // it is not a string (exedit.auf 0x1005f4aa); it does not raise.
+            // it is not a string (classic ExEdit); it does not raise.
             let path = string_arg(vm, function, arguments, 1).unwrap_or_default();
             // ExEdit resolves a script's image against the script's own directory and
             // then the package's script root; an absolute path passes through.
@@ -2168,9 +2175,9 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
 }
 
 /// A load that cannot supply an image leaves the object image empty: classic
-/// clears the image state and returns instead of raising (exedit.auf
-/// 0x1005f4aa). `image_cleared` records that the emptiness is known, so a
-/// later filter can do nothing rather than ask for pixels it will never get.
+/// clears the image state and returns instead of raising. `image_cleared`
+/// records that the emptiness is known, so a later filter can do nothing rather
+/// than ask for pixels it will never get.
 fn clear_resource(vm: &mut Vm, state: Gc<Table>) -> Result<(), LuaError> {
     set_table_field(vm, state, "resource", Value::Nil)?;
     let obj = obj_table(vm, state)?;
@@ -2306,13 +2313,11 @@ fn record_draw(
 }
 
 /// `obj.drawpoly(x0,y0,z0, …, x3,y3,z3[, u0,v0, …, u3,v3, alpha])`: maps the current
-/// resource onto a quadrilateral in object coordinates. The table forms record vertex
-/// lists the rasterizer does not carry yet and fail the evaluation instead of
-/// approximating them.
+/// resource onto a quadrilateral in object coordinates. Classic reads every argument
+/// with `lua_tonumber` (classic ExEdit), so a table or string is zero rather than
+/// an error: a script that passes a vertex list gets a degenerate quad that draws
+/// nothing, exactly as on the original.
 fn drawpoly(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    if matches!(vm.nat_arg(function, arguments, 0), Value::Table(_)) {
-        return Err(unsupported_error(vm, "obj.drawpoly(table) vertex lists"));
-    }
     let mut points = [[0.0; 3]; 4];
     for (index, slot) in points.iter_mut().flatten().enumerate() {
         let argument = u32::try_from(index).expect("bounded by 12");
@@ -2321,10 +2326,10 @@ fn drawpoly(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
     // Twelve corners, then optionally eight texture coordinates, then an alpha.
     // Classic multiplies each argument by 4096 for its 12.12 drawing units, so
     // the Lua values are plain pixels, and a partial texture list simply leaves
-    // the unnamed corners at zero (exedit.auf 0x1005e6ef).
+    // the unnamed corners at zero (classic ExEdit).
     let uv = (arguments >= 13).then(|| read_uv(vm, function, arguments, 12));
     // The last argument is a 12-bit transparency, not an opacity:
-    // `alpha = 0x1000 - trunc(v * 0x1000)` (exedit.auf 0x1005e9bc).
+    // `alpha = 0x1000 - trunc(v * 0x1000)` (classic ExEdit).
     let alpha = (arguments >= 21).then(|| {
         let transparency = (number_arg(vm, function, arguments, 20).unwrap_or_default() * 4096.0)
             .trunc()
@@ -3353,7 +3358,7 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
-    // CN 1.17b's noise mask calls this unregistered name. Classic returns
+    // the reference package's noise mask calls this unregistered name. Classic returns
     // before reading any pairs on a lookup miss; it does not run 扩散光.
     // Keep diagnosing other names, which may be real, unimplemented filters.
     if name == "放射光" {
@@ -3533,7 +3538,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     let value = vm.nat_arg(function, arguments, 1);
     match name.as_bytes() {
         b"blend" => {
-            // Classic (`exedit.auf` FUN_10060580) takes three shapes: fewer
+            // Classic (classic ExEdit) takes three shapes: fewer
             // than two arguments blends normally, a number (or numeric string)
             // is truncated to an integer and clamped to the four bits the
             // object stores, and a non-numeric string is looked up by name. A
@@ -3580,7 +3585,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             set_table_field_str(vm, state, "blend", &blend)?;
         }
         // Classic stores this as a flag: zero turns edge smoothing off and any
-        // other integer leaves it on (exedit.auf FUN_10060580, bit 0x1000).
+        // other integer leaves it on (classic ExEdit, bit 0x1000).
         b"antialias" => {
             // lua_tointeger reads nil, a boolean and a table as zero, which is
             // exactly the value that disables the flag.
@@ -3665,7 +3670,7 @@ fn setfont(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
         _ => return Err(host_error(vm, "script host state lost")),
     };
     // Classic returns without restyling anything when the name is not a string
-    // (exedit.auf 0x1005fedd), and reads a missing size as zero.
+    // (classic ExEdit), and reads a missing size as zero.
     let Some(name) = string_arg(vm, function, arguments, 0) else {
         return Ok(0);
     };
@@ -5606,9 +5611,9 @@ mod tests {
         assert_eq!(output.draws.len(), 1500);
         assert_eq!(output.buffer_ops.len(), 2);
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
-        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,4097 do draw() end").is_err());
+        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,16385 do draw() end").is_err());
         assert!(
-            evaluate("load('figure','circle',0,5); effect('Blur'); for i=1,4097 do draw() end")
+            evaluate("load('figure','circle',0,5); effect('Blur'); for i=1,16385 do draw() end")
                 .is_err()
         );
     }
@@ -5821,11 +5826,52 @@ mod tests {
     }
 
     #[test]
-    fn drawpoly_table_vertex_lists_fail_instead_of_approximating() {
-        let error = evaluate("obj.drawpoly({0,0,0, 1,0,0, 1,1,0, 0,1,0})").unwrap_err();
-        assert!(
-            matches!(error, ScriptDrawError::Unsupported(_)),
-            "{error:?}"
+    fn drawpoly_keeps_a_depth_per_corner_alongside_texture_and_alpha() {
+        // The full twenty-one argument form, in the order classic ExEdit
+        // reads it: four (x, y, z) triples, eight texture coordinates, then a
+        // twelfth-bit transparency.
+        let output = evaluate(
+            "obj.load('figure','円',0,10); \
+             obj.drawpoly(-10,-20,5, 30,-20,5, 30,20,-5, -10,20,-5, \
+                          0,0, 40,0, 40,40, 0,40, 0.25)",
+        )
+        .unwrap();
+        let quad = output.draws[0].quad.expect("quad recorded");
+        assert_eq!(
+            quad.points,
+            [
+                [-10.0, -20.0, 5.0],
+                [30.0, -20.0, 5.0],
+                [30.0, 20.0, -5.0],
+                [-10.0, 20.0, -5.0]
+            ]
+        );
+        assert_eq!(quad.uv, Some([0.0, 0.0, 40.0, 0.0, 40.0, 40.0, 0.0, 40.0]));
+        // A transparent value of 0.25 leaves three quarters opaque.
+        assert_eq!(output.draws[0].transform.alpha, 0.75);
+    }
+
+    #[test]
+    fn drawpoly_reads_a_table_argument_as_zero_like_classic() {
+        // Every argument goes through `lua_tonumber`, which yields zero for a
+        // table, so the call records a degenerate quad instead of failing.
+        let output = evaluate("obj.drawpoly({0,0,0, 1,0,0, 1,1,0, 0,1,0})").unwrap();
+        let quad = output.draws[0].quad.expect("quad recorded");
+        assert_eq!(quad.points, [[0.0; 3]; 4]);
+        assert!(quad.uv.is_none());
+        // A partial list mixes the numbers it can read with zeros for the rest.
+        let output =
+            evaluate("obj.load('figure','円',0,10); obj.drawpoly(5,6,0, {1}, 40,20,0, 40,60,0)")
+                .unwrap();
+        let quad = output.draws[0].quad.expect("quad recorded");
+        assert_eq!(
+            quad.points,
+            [
+                [5.0, 6.0, 0.0],
+                [0.0, 40.0, 20.0],
+                [0.0, 40.0, 60.0],
+                [0.0, 0.0, 0.0]
+            ]
         );
     }
 
@@ -6827,22 +6873,21 @@ mod tests {
         .unwrap();
         assert_eq!(output.effects.len(), 150);
         assert_eq!(output.draws.len(), 150);
-        for (script, message) in [
-            (
-                "for i=1,1025 do obj.effect() end",
-                "script effect limit exceeded",
-            ),
-            (
-                "obj.load('figure','square',0xffffff,1); for i=1,4097 do obj.draw() end",
-                "script draw limit exceeded",
-            ),
-        ] {
-            let budget = ScriptDrawBudget::new(4_000_000);
-            assert!(matches!(
-                evaluate_script_draw(script, &context(), &budget),
-                Err(ScriptDrawError::Runtime(error)) if error == message
-            ));
-        }
+        // A dense emitter stamps one loaded figure thousands of times per
+        // frame; classic has no per-frame draw cap, so the ceiling sits above
+        // a real procedural scene rather than at the old 4,096.
+        let dense = evaluate_script_draw(
+            "obj.load('figure','square',0xffffff,1); for i=1,8000 do obj.draw() end",
+            &context(),
+            &ScriptDrawBudget::new(50_000_000),
+        )
+        .unwrap();
+        assert_eq!(dense.draws.len(), 8000);
+        let budget = ScriptDrawBudget::new(4_000_000);
+        assert!(matches!(
+            evaluate_script_draw("for i=1,1025 do obj.effect() end", &context(), &budget),
+            Err(ScriptDrawError::Runtime(error)) if error == "script effect limit exceeded"
+        ));
     }
 
     #[test]

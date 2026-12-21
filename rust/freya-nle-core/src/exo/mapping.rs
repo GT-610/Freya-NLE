@@ -2,7 +2,7 @@
 //! Track scales and offsets apply to serialized fields, not Lua arguments.
 //!
 //! ExEdit identifies an object or filter by its localized display name (`_name`), because
-//! that name is a pointer into the running `exedit.auf`'s own table. The Chinese translation
+//! that name is a pointer into classic ExEdit's own table. The Chinese translation
 //! pack therefore rewrote every built-in name, while script-backed objects keep an ASCII
 //! `name=` identifier. A reader has to accept every localization that exists in the wild, so
 //! each table below lists the Chinese names of the pack this work targets, the original
@@ -194,7 +194,7 @@ pub const OBJECTS: &[ObjectMapping] = &[
 
 /// ExEdit's 図形 object and its built-in figure types.
 ///
-/// `FUN_10073470` turns the stored figure type into a vertex count:
+/// classic ExEdit turns the stored figure type into a vertex count:
 ///
 /// ```text
 /// if (type == 1) { fill the whole object rectangle }

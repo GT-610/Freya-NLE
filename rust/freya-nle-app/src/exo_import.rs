@@ -443,7 +443,7 @@ fn preserved_clip_extras(object: &ExoObject) -> BTreeMap<String, Value> {
 
 /// Translates ExEdit's 図形 object, which is a solid regular polygon.
 ///
-/// `FUN_10073470` hands the object's size to the rasteriser as the polygon's half-extent:
+/// Classic ExEdit hands the object's size to the rasteriser as the polygon's half-extent:
 /// the vertex loops run from `-size` to `+size`, so a figure is `2 * 大小` across. A positive
 /// `长宽比` shrinks the vertical axis by that percentage and a negative one shrinks the
 /// horizontal axis, which maps onto our width and height.

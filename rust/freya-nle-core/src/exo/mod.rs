@@ -8,7 +8,7 @@
 //! The reader exposes typed fields and retains unmodeled keys for import into Freya NLE.
 //! It does not serialize or export AviUtl object files.
 //!
-//! Facts taken from `exedit.auf` (see `notes/exo-format.md` outside the repository):
+//! Facts taken from classic ExEdit's own behavior:
 //! frames and layers are 1-based on disk, `duration = end - start + 1`, and the filter
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
@@ -626,7 +626,7 @@ fn parse_rate(value: &str) -> Option<(f64, bool)> {
 mod tests {
     use super::*;
 
-    /// The first two objects of `script/[Undofish]/exo/uf_easing_obj.exo`, byte for byte,
+    /// The first two objects of its own script, byte for byte,
     /// with the Chinese filter name kept as GBK.
     fn sample_gbk() -> Vec<u8> {
         let mut bytes = Vec::new();

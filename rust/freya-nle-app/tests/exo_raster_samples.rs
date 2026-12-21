@@ -36,10 +36,12 @@ mod common;
 /// direction is just as visible.
 const KNOWN_REFUSALS: [(&str, usize); 4] = [
     // Faces with a z coordinate need the camera and perspective texture
-    // mapping the 2D rasterizer does not have.
+    // mapping the 2D rasterizer does not have. Three outputs used to be counted
+    // here only because one of their quads had zero area, which now paints
+    // nothing and lets the rest of the object through.
     (
-        "obj.drawpoly requires a flat convex solid or an affine texture mapping at zero depth",
-        64,
+        "obj.drawpoly face has depth: its projection lives in AviUtl's frame-buffer draw, so only zero-depth faces rasterize",
+        61,
     ),
     // A script asked for buffers that do not fit the per-object budget.
     ("script buffers exceed the raster byte limit", 0),
@@ -53,8 +55,11 @@ const KNOWN_REFUSALS: [(&str, usize); 4] = [
     ("script frame buffer: no scene composite was supplied", 4),
 ];
 
-/// Draw lists in the reference corpus that rasterize successfully.
-const EXPECTED_RASTERIZED: usize = 223;
+/// Draw lists in the reference corpus that rasterize successfully. The draw cap
+/// sits above a preset that stamps thousands of figures per frame, so that one
+/// rasterizes instead of being cut off; the raster allowance still bounds a
+/// runaway loop.
+const EXPECTED_RASTERIZED: usize = 227;
 
 #[test]
 #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES to its root"]
@@ -140,7 +145,7 @@ fn corpus_scripts_rasterize_their_draw_lists() {
                 Err(error) => {
                     let reason = error.to_string();
                     *refusals.entry(reason.clone()).or_default() += 1;
-                    first_refusal.entry(reason).or_insert(path.clone());
+                    first_refusal.entry(reason.clone()).or_insert(path.clone());
                 }
             }
         }

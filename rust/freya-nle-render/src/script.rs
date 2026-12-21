@@ -76,7 +76,15 @@ impl Display for ScriptRasterError {
             Self::UnsupportedFigure(name) => {
                 return write!(formatter, "unsupported script figure: {name}");
             }
-            Self::UnsupportedQuad => "obj.drawpoly requires a flat convex solid or an affine texture mapping at zero depth",
+            // The quad's corners carry x, y and z (classic ExEdit copies twelve
+            // coordinates into its object), and the projection for a non-zero
+            // depth happens in AviUtl's frame-buffer draw, which receives the
+            // object transform plus the four corners. Freya rasters only the
+            // zero-depth case, so the message names the gap instead of implying
+            // a malformed call.
+            Self::UnsupportedQuad => {
+                "obj.drawpoly face has depth: its projection lives in AviUtl's frame-buffer draw, so only zero-depth faces rasterize"
+            },
             Self::UnsupportedText => "a script drew vertical text, which is not rasterized",
             Self::ImageDecode(path) => {
                 return write!(formatter, "could not decode script image: {path}");
@@ -227,6 +235,12 @@ fn stamp_draw(
         let points = quad
             .points
             .map(|p| Point::from_xy(p[0] as f32, p[1] as f32));
+        // A zero-area face covers no pixels. Classic's rasterizer simply leaves
+        // them untouched, which is what a script that passed a table argument
+        // to `obj.drawpoly` produces (every coordinate reads as zero).
+        if quad_area(&points) == 0.0 {
+            return Ok(());
+        }
         // Classic documents a clockwise vertex order as the front face and
         // `obj.setoption("culling", 1)` as dropping the other one.
         if draw.culling && !front_face(&points) {
@@ -1450,6 +1464,17 @@ fn texture_origin(draw: &ScriptDraw, source_width: f32, source_height: f32) -> (
 
 /// Object coordinates put y downwards, so the documented clockwise front face —
 /// the order that reads clockwise on screen — has a positive shoelace area.
+/// Twice the signed area of a convex quad, unclamped: zero means it covers nothing.
+fn quad_area(points: &[Point; 4]) -> f32 {
+    let mut area = 0.0;
+    for index in 0..4 {
+        let a = points[index];
+        let b = points[(index + 1) % 4];
+        area += (a.x * b.y) - (b.x * a.y);
+    }
+    area / 2.0
+}
+
 fn front_face(points: &[Point; 4]) -> bool {
     let area: f32 = (0..4)
         .map(|i| {
@@ -1796,6 +1821,52 @@ mod tests {
             figure_pixmap(&oversized, MAX_BUFFER_BYTES),
             Err(ScriptRasterError::InvalidDimensions)
         ));
+    }
+
+    #[test]
+    fn zero_area_drawpoly_covers_nothing_instead_of_failing_the_object() {
+        // A script that hands `obj.drawpoly` a table records a quad whose
+        // coordinates all read as zero. Classic paints no pixels for it; the
+        // rest of the object's draws still reach the frame.
+        let mut empty = draw(
+            Some(figure("circle", 2.0, None)),
+            ScriptTransform::default(),
+        );
+        empty.quad = Some(ScriptQuad {
+            points: [[0.0; 3]; 4],
+            uv: None,
+        });
+        let mut visible = draw(
+            Some(figure("circle", 2.0, None)),
+            ScriptTransform::default(),
+        );
+        visible.quad = Some(ScriptQuad {
+            points: [
+                [8.0, 8.0, 0.0],
+                [40.0, 8.0, 0.0],
+                [40.0, 40.0, 0.0],
+                [8.0, 40.0, 0.0],
+            ],
+            uv: None,
+        });
+        let frame =
+            rasterize_script_object(&output(vec![empty]), (64, 64), &text_rasterizer(), 0.0)
+                .unwrap();
+        assert_eq!(
+            pixel(&frame, 32, 32)[3],
+            0,
+            "the empty quad must paint nothing"
+        );
+        let frame =
+            rasterize_script_object(&output(vec![visible]), (64, 64), &text_rasterizer(), 0.0)
+                .unwrap();
+        assert_eq!(
+            (0..64u32 * 64)
+                .map(|i| frame.rgba[(i * 4 + 3) as usize])
+                .max(),
+            Some(255),
+            "a real quad still paints"
+        );
     }
 
     #[test]
