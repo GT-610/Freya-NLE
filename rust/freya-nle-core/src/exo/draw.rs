@@ -6,21 +6,26 @@
 //! and emits draws with `obj.draw`. This module runs such a script once, for one frame,
 //! and returns the draw list it produced instead of drawing anything itself.
 //!
-//! The evaluation follows the sandbox contract proven by the motion runtime: a fresh VM
-//! per call, an instruction budget shared across a batch, `require` restricted to the
-//! script's own directory and the package's script root (the two roots ExEdit's own
-//! `package.path` template searches). Only `pcall(require, name)` lookup probes are
-//! available: a script cannot catch budget exhaustion or compile arbitrary source.
-//! `io.open` always returns permission denied, so optional files can be skipped
-//! without exposing file handles, directory contents or writable host paths.
+//! An animation stack shares Lua globals and modules within an object frame.
+//! Standalone evaluations use a fresh VM. Every call gets
+//! fresh object state and an instruction allowance drawn from the batch budget.
+//! `require` is restricted to the script's own directory and the package's script root
+//! (two roots in ExEdit's own `package.path` template).
+//! Only `pcall(require, name)` lookup probes are available: a script cannot catch budget
+//! exhaustion or compile arbitrary source. `io.open` always returns permission denied,
+//! so optional files can be skipped without exposing file handles, directory contents or
+//! writable host paths.
 //!
 //! Fidelity notes, kept honest rather than silent:
 //!
-//! - `obj.load("text", …)` cannot report the text's pixel size: fonts are rasterized in
-//!   the render crate, not here, so `obj.w`/`obj.h` read as 0 after a text load. Figure
-//!   loads report the size ExEdit's figure dialog uses (`size` is the drawn half-extent,
-//!   so a figure of size 100 covers 200 px). Of the shipped package's scripts that load
-//!   text, three in eight read `obj.w`/`obj.h` afterwards; those position differently.
+//! - `obj.load("text", …)` reports the size of the renderer's text texture when the host
+//!   supplies a [`ScriptTextMeasure`]: the font stack, visible speed/time prefix, spacing,
+//!   outline, shadow and padding are measured without allocating pixels. The measurement
+//!   follows Freya's text layout rather than Windows GDI rounding, so values can differ by
+//!   a pixel from ExEdit. Vertical text (`align >= 9`) is unsupported by that renderer.
+//!   Plan-only hosts without a measurer still read `obj.w`/`obj.h` as 0. Figure loads
+//!   report the size ExEdit's figure dialog uses (`size` is the drawn half-extent, so a
+//!   figure of size 100 covers 200 px).
 //! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
 //!   so their sequences can differ from the original project's.
 //! - Single-pixel reads and writes independently target the object or screen.
@@ -32,7 +37,7 @@
 //! with positive squeezing horizontally, and `obj.frame`/`obj.time` are object-relative.
 
 use super::encoding::TextEncoding;
-use super::motion::{charge_source, install_module_loader};
+use super::motion::{charge_source, install_module_loader, module_reader};
 use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
@@ -60,15 +65,15 @@ const MEMORY_CAP: usize = 16 * 1024 * 1024;
 pub const MAX_SCRIPT_BODY_BYTES: usize = 256 * 1024;
 /// Keep ordinary raster work bounded. Particle presets can stamp a shared
 /// filtered sprite many times without repeating its decode or filter work.
-const MAX_DRAWS: i64 = 1024;
+const MAX_DRAWS: i64 = 4096;
 const MAX_SPRITE_DRAWS: i64 = 4096;
 /// Effect invocations one script may record.
-const MAX_EFFECTS: i64 = 128;
+const MAX_EFFECTS: i64 = 1024;
 /// Native strings retained by one output, independently of the VM heap.
 const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
 /// Extra `obj.setoption` pairs recorded for one evaluation.
 const MAX_OPTIONS: i64 = 64;
-/// Cumulative host-side pixel copies per evaluation. Lua's heap budget does
+/// Cumulative host-side pixel copies per VM. Lua's heap budget does
 /// not account for native byte vectors, including copy-on-write snapshots.
 const MAX_PIXEL_BYTES: usize = MAX_SCRIPT_DIMENSION as usize * MAX_SCRIPT_DIMENSION as usize * 4;
 pub const MAX_SCRIPT_DIMENSION: i64 = 8192;
@@ -94,6 +99,7 @@ const UNSUPPORTED_MARKER: &str = "unsupported:";
 pub struct ScriptDrawBudget {
     instructions: Cell<i64>,
     image_decoder: Option<ImageDecoder>,
+    text_measure: Option<TextMeasure>,
     audio: std::cell::OnceCell<audio::Block>,
     audio_files: Option<audio::Files>,
     movies: Option<movie::Files>,
@@ -116,6 +122,7 @@ impl ScriptDrawBudget {
         Self {
             instructions: Cell::new(instructions),
             image_decoder: None,
+            text_measure: None,
             audio: Default::default(),
             audio_files: None,
             movies: None,
@@ -152,6 +159,13 @@ impl ScriptDrawBudget {
         self
     }
 
+    /// Measure `obj.load("text", …)` with the renderer's font stack. A missing
+    /// measurer or an unsupported measurement leaves `obj.w`/`obj.h` at zero.
+    pub fn with_text_measure(mut self, measure: Rc<dyn ScriptTextMeasure>) -> Self {
+        self.text_measure = Some(TextMeasure(measure));
+        self
+    }
+
     fn remaining(&self) -> i64 {
         self.instructions.get()
     }
@@ -160,6 +174,37 @@ impl ScriptDrawBudget {
         self.instructions.set(self.remaining() - spent.max(0));
     }
 }
+
+/// Measures the text texture a `ScriptResource::Text` draws. The host owns the
+/// font stack; the core runtime only passes the current font and text settings.
+pub trait ScriptTextMeasure {
+    /// Returns `(width, height)` for the visible text at `speed`/`time`, or `None`
+    /// when the font stack cannot measure it.
+    fn measure(
+        &self,
+        font: &ScriptFont,
+        text: &str,
+        speed: f64,
+        time: f64,
+        align: i64,
+    ) -> Option<(i64, i64)>;
+}
+
+struct TextMeasure(Rc<dyn ScriptTextMeasure>);
+
+impl Clone for TextMeasure {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for TextMeasure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TextMeasure")
+    }
+}
+
+impl LuaUserdata for TextMeasure {}
 
 /// Why a custom-object script could not be evaluated.
 #[derive(Debug, Clone, PartialEq)]
@@ -852,11 +897,7 @@ pub struct ScriptDrawOutput {
     pub transform: ScriptTransform,
 }
 
-/// Runs one frame of one custom-object script.
-///
-/// A fresh VM is built per call: ExEdit scripts hold no state between frames either
-/// (`setfont`/`setoption` are documented as needing to be re-specified per call), and a
-/// throwaway VM bounds what one evaluation can leave behind.
+/// Runs one frame of one custom-object script in an independent Lua state.
 pub fn evaluate_script_draw(
     body: &str,
     context: &ScriptDrawContext<'_>,
@@ -884,6 +925,72 @@ pub fn evaluate_script_animation_with_size(
     size: (u32, u32),
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     evaluate(body, context, budget, Input::Animation(Some(size)))
+}
+
+/// A bounded Lua environment for an ordered stack of animation effects on one
+/// object at one frame. Classic ExEdit reuses its VM (exedit.auf 0x10064660) and
+/// clears only the stack before a draw (0x10064300). Here we keep globals and
+/// loaded modules within one planning stack, not across seeks or worker jobs.
+/// Budget exhaustion and invalid input discard the environment. Pixel/audio
+/// requests leave a partial state: the renderer retries in a fresh batch after
+/// replaying only completed entries with their original inputs.
+#[derive(Default)]
+pub struct ScriptAnimationBatch {
+    cached: Option<AnimationVm>,
+}
+
+struct AnimationVm {
+    scope: AnimationScope,
+    vm: Vm,
+    dispatch: Gc<Table>,
+}
+
+#[derive(PartialEq, Eq)]
+struct AnimationScope {
+    object: i64,
+    frame: i32,
+    duration: i32,
+}
+
+impl ScriptAnimationBatch {
+    pub fn evaluate(
+        &mut self,
+        body: &str,
+        context: &ScriptDrawContext<'_>,
+        budget: &ScriptDrawBudget,
+        size: Option<(u32, u32)>,
+    ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+        evaluate_inner(
+            body,
+            context,
+            budget,
+            Input::Animation(size),
+            RasterInputs::default(),
+            Some(self),
+        )
+    }
+
+    pub fn evaluate_with_image(
+        &mut self,
+        body: &str,
+        context: &ScriptDrawContext<'_>,
+        budget: &ScriptDrawBudget,
+        image: Arc<ScriptPixels>,
+        retry: Option<Arc<ScriptPixels>>,
+        frames: &[Arc<ScriptPixels>],
+    ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+        evaluate_inner(
+            body,
+            context,
+            budget,
+            Input::Decoded(image),
+            RasterInputs {
+                object: retry,
+                frames,
+            },
+            Some(self),
+        )
+    }
 }
 
 pub(crate) enum Input {
@@ -916,6 +1023,19 @@ pub(crate) fn evaluate_with_rasters(
     input: Input,
     rasters: RasterInputs<'_>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate_inner(body, context, budget, input, rasters, None)
+}
+
+fn evaluate_inner(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+    input: Input,
+    rasters: RasterInputs<'_>,
+    mut batch: Option<&mut ScriptAnimationBatch>,
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    // Take ownership before validation: every early return discards the VM.
+    let cached = batch.as_deref_mut().and_then(|b| b.cached.take());
     if matches!(&input, Input::Decoded(p) if !p.is_empty() && !p.valid())
         || rasters
             .object
@@ -937,11 +1057,6 @@ pub(crate) fn evaluate_with_rasters(
     {
         return Err(ScriptDrawError::InvalidInput);
     }
-    let directories = [context.module_dir, context.module_root]
-        .map(|directory| directory.and_then(|path| path.canonicalize().ok()));
-    let [local, root] = directories.each_ref().map(Option::as_deref);
-    let search = [local, root.filter(|&root| Some(root) != local)];
-
     let cap = if context.pixels.is_some()
         || rasters.object.is_some()
         || !rasters.frames.is_empty()
@@ -955,6 +1070,50 @@ pub(crate) fn evaluate_with_rasters(
     if allowance <= 0 {
         return Err(ScriptDrawError::Budget);
     }
+    let scope = AnimationScope {
+        object: context.object_id,
+        frame: context.frame,
+        duration: context.totalframe,
+    };
+    let (mut vm, dispatch) = match cached.filter(|cached| cached.scope == scope) {
+        Some(cached) => {
+            let mut vm = cached.vm;
+            vm.set_instr_budget(Some(allowance));
+            vm.set_memory_cap(Some(MEMORY_CAP));
+            (vm, Some(cached.dispatch))
+        }
+        None => (new_frame_vm(allowance), None),
+    };
+    let (output, active) = match setup_entry(&mut vm, context, dispatch, batch.is_some()) {
+        Ok(dispatch) => (
+            run_frame(&mut vm, body, context, budget, input, rasters, dispatch),
+            dispatch,
+        ),
+        Err(error) => (Err(runtime_error(&mut vm, &error)), None),
+    };
+    let left = vm.instr_budget_remaining().unwrap_or(0);
+    budget.charge(allowance - left.max(0));
+    if left <= 0 || vm.memory_used() > MEMORY_CAP {
+        // A spent budget is the dominant fact: even a script that "finished" right at
+        // the edge cannot be trusted to do so on the next frame.
+        return Err(ScriptDrawError::Budget);
+    }
+    if let (Some(batch), Some(dispatch)) = (batch, active)
+        && !matches!(
+            output,
+            Err(ScriptDrawError::InvalidInput | ScriptDrawError::Budget)
+        )
+    {
+        batch.cached = Some(AnimationVm {
+            scope,
+            vm,
+            dispatch,
+        });
+    }
+    output
+}
+
+fn new_frame_vm(allowance: i64) -> Vm {
     let mut vm = Vm::sandbox(LuaVersion::Lua51)
         .open_base()
         .open_math()
@@ -965,39 +1124,92 @@ pub(crate) fn evaluate_with_rasters(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(&mut vm, body, context, search, budget, input, rasters);
-    let left = vm.instr_budget_remaining().unwrap_or(0);
-    budget.charge(allowance - left.max(0));
-    if left <= 0 {
-        // A spent budget is the dominant fact: even a script that "finished" right at
-        // the edge cannot be trusted to do so on the next frame.
-        return Err(ScriptDrawError::Budget);
+    vm
+}
+
+fn setup_entry(
+    vm: &mut Vm,
+    context: &ScriptDrawContext<'_>,
+    dispatch: Option<Gc<Table>>,
+    shared: bool,
+) -> Result<Option<Gc<Table>>, LuaError> {
+    // Module files are canonicalized before the containment check in the native
+    // loader. Keep the roots canonical too: on macOS, for example, `temp_dir()`
+    // commonly yields `/tmp` while canonical paths resolve below `/private/tmp`.
+    let directories = [context.module_dir, context.module_root]
+        .map(|directory| directory.and_then(|path| path.canonicalize().ok()));
+    let [local, root] = directories.each_ref().map(Option::as_deref);
+    let reader = module_reader(
+        vm,
+        [local, root.filter(|&root| Some(root) != local)],
+        context.module_encoding,
+    );
+    if let Some(dispatch) = dispatch {
+        let reset = field(vm, dispatch, "reset_modules");
+        vm.call_value(reset, &[reader])?;
+        return Ok(Some(dispatch));
     }
-    output
+    super::globals::install(vm, context.frame, context.totalframe, Default::default())?;
+    let reset = install_module_loader(vm, reader, true)?;
+    Ok(shared.then(|| {
+        let dispatch = vm.new_table().with("reset_modules", reset).build();
+        vm.pin_host(Value::Table(dispatch));
+        dispatch
+    }))
 }
 
 fn run_frame(
     vm: &mut Vm,
     body: &str,
     context: &ScriptDrawContext<'_>,
-    search: [Option<&Path>; 2],
     host: &ScriptDrawBudget,
     input: Input,
     rasters: RasterInputs<'_>,
+    dispatch: Option<Gc<Table>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    super::globals::install(vm, context.frame, context.totalframe, Default::default())
-        .map_err(|error| runtime_error(vm, &error))?;
-    install_module_loader(vm, search, context.module_encoding, true)
-        .map_err(|error| runtime_error(vm, &error))?;
-
     let state = build_state_table(vm, !matches!(input, Input::Custom));
-    let budget = CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES)));
-    let copies = vm.create_userdata(budget.clone());
-    set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
+    // Stay rooted even if a script replaces the global obj table. Release all
+    // call-local bindings before the next script can run.
+    let root = vm.pin_host(Value::Table(state));
+    let output = run_frame_inner(vm, body, context, host, input, rasters, (state, dispatch));
+    let _ = vm.unpin(root);
+    if let Some(dispatch) = dispatch {
+        set_table_field(vm, dispatch, "active", Value::Nil)
+            .map_err(|error| runtime_error(vm, &error))?;
+    }
+    output
+}
+
+fn run_frame_inner(
+    vm: &mut Vm,
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    host: &ScriptDrawBudget,
+    input: Input,
+    rasters: RasterInputs<'_>,
+    (state, dispatch): (Gc<Table>, Option<Gc<Table>>),
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    // getpixeldata views can escape into a module/global for the lifetime of
+    // the batch. They must share one native allocation limit across entries.
+    let limits = dispatch.unwrap_or(state);
+    let copies = match field(vm, limits, "copy_budget") {
+        value @ Value::Userdata(_) => value,
+        _ => {
+            let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
+            set_table_field(vm, limits, "copy_budget", copies)
+                .map_err(|e| runtime_error(vm, &e))?;
+            copies
+        }
+    };
+    if let Some(dispatch) = dispatch {
+        set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
+        set_table_field(vm, state, "limits", Value::Table(dispatch))
+            .map_err(|e| runtime_error(vm, &e))?;
+    }
     let pixels = vm.create_userdata(frame::FramePixels::new(
         context.screen,
         rasters.frames,
-        budget,
+        CopyBudget::from_value(copies),
     ));
     set_table_field(vm, state, "frame_pixels", pixels).map_err(|e| runtime_error(vm, &e))?;
     if let Some(audio) = host.audio.get() {
@@ -1016,9 +1228,10 @@ fn run_frame(
         let value = vm.create_userdata(decoder);
         set_table_field(vm, state, "decoder", value).map_err(|e| runtime_error(vm, &e))?;
     }
-    // Keep the state alive even if a script overwrites the global obj table.
-    // The VM owns the root and is dropped at the end of this evaluation.
-    let _state_root = vm.pin_host(Value::Table(state));
+    if let Some(measure) = &host.text_measure {
+        let value = vm.create_userdata(measure.clone());
+        set_table_field(vm, state, "text_measure", value).map_err(|e| runtime_error(vm, &e))?;
+    }
     for (name, directory) in [
         ("module_dir", context.module_dir),
         ("module_root", context.module_root),
@@ -1064,10 +1277,11 @@ fn run_frame(
             .with("__index", index)
             .with("__metatable", false)
             .build();
-        let globals = vm.globals();
-        let set = field(vm, globals, "setmetatable");
-        vm.call_value(set, &[Value::Table(obj), Value::Table(meta)])
-            .map_err(|e| runtime_error(vm, &e))?;
+        // Install the host's metatable directly: a preceding entry might
+        // have replaced the Lua `setmetatable` global.
+        // SAFETY: the exclusive VM borrow prevents concurrent access and GC.
+        unsafe { obj.as_mut() }.set_metatable(Some(meta));
+        vm.heap.barrier_back(obj.as_ptr() as *mut GcHeader);
     }
     // The input object exists from instruction one. Keep the retry slot free
     // for reads after a filter, load, or buffer transfer.
@@ -1082,7 +1296,7 @@ fn run_frame(
     // documents "obj. can be omitted" for each one — and the corpus takes the offer:
     // load, draw, setoption, effect, copybuffer, and drawpoly all appear bare. The
     // globals share the host state with the prefixed forms.
-    for name in [
+    let bare = [
         "load",
         "draw",
         "setoption",
@@ -1102,10 +1316,17 @@ fn run_frame(
         "pixeloption",
         "getaudio",
         "rand",
-    ]
-    .into_iter()
-    .chain(STUBS)
-    {
+    ];
+    if let Some(dispatch) = dispatch {
+        bind_object_api(
+            vm,
+            dispatch,
+            obj,
+            bare.into_iter().chain(STUBS).chain(["interpolation"]),
+        )
+        .map_err(|error| runtime_error(vm, &error))?;
+    }
+    for name in bare.into_iter().chain(STUBS) {
         let api = obj.get(Value::Str(vm.intern_str(name)));
         vm.set_global(name, api)
             .map_err(|error| runtime_error(vm, &error))?;
@@ -1196,6 +1417,41 @@ fn run_frame(
         return Err(runtime_error(vm, &error));
     }
     collect_output(vm, state, obj, true)
+}
+
+/// An alias captured by a Lua module should use the current object, not keep
+/// the previous call's native drawing state alive. Only the host can replace
+/// the dispatch slot; Lua receives functions that look it up by name.
+fn bind_object_api(
+    vm: &mut Vm,
+    dispatch: Gc<Table>,
+    obj: Gc<Table>,
+    names: impl Iterator<Item = &'static str>,
+) -> Result<(), LuaError> {
+    let current = vm.new_table().build();
+    set_table_field(vm, dispatch, "active", Value::Table(current))?;
+    for name in names {
+        let key = Value::Str(vm.intern_str(name));
+        table_set(vm, current, key, obj.get(key))?;
+        let proxy = vm.native_with(call_active_api, Box::new([Value::Table(dispatch), key]));
+        table_set(vm, obj, key, proxy)?;
+    }
+    Ok(())
+}
+
+fn call_active_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let Value::Table(dispatch) = vm.nat_upval(function, 0) else {
+        unreachable!("object dispatch")
+    };
+    let Value::Table(active) = field(vm, dispatch, "active") else {
+        return Err(host_error(vm, "script object is not active"));
+    };
+    let api = active.get(vm.nat_upval(function, 1));
+    let args: Vec<_> = (0..arguments)
+        .map(|i| vm.nat_arg(function, arguments, i))
+        .collect();
+    let result = vm.call_value(api, &args)?;
+    Ok(vm.nat_return(function, &result))
 }
 
 /// Host state the natives share: `resource`, `font`, `blend`, `drawtarget`, `draws`,
@@ -1791,20 +2047,24 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             };
             let resource = if let Value::Userdata(loader) = field(vm, state, "decoder") {
                 let decoder = loader.downcast::<ImageDecoder>().expect("host decoder").0;
-                let remaining = read_number(vm, state, "image_bytes")
+                let limits = match field(vm, state, "limits") {
+                    Value::Table(table) => table,
+                    _ => state,
+                };
+                let remaining = read_number(vm, limits, "image_bytes")
                     .unwrap_or(MAX_PIXEL_BYTES as f64) as usize;
-                let loads = read_number(vm, state, "image_loads").unwrap_or(0.0) as i64;
+                let loads = read_number(vm, limits, "image_loads").unwrap_or(0.0) as i64;
                 if loads >= MAX_DRAWS || remaining == 0 {
                     return Err(host_error(vm, "image load budget exceeded"));
                 }
-                set_table_field(vm, state, "image_loads", Value::Int(loads + 1))?;
+                set_table_field(vm, limits, "image_loads", Value::Int(loads + 1))?;
                 let Some(image) = decoder(Path::new(&resolved)).filter(ScriptPixels::valid) else {
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 };
                 let left = remaining
                     .checked_sub(image.rgba.len())
                     .ok_or_else(|| host_error(vm, "image load budget exceeded"))?;
-                set_table_field(vm, state, "image_bytes", Value::Int(left as i64))?;
+                set_table_field(vm, limits, "image_bytes", Value::Int(left as i64))?;
                 set_table_field(vm, obj, "w", Value::Int(image.width))?;
                 set_table_field(vm, obj, "h", Value::Int(image.height))?;
                 let data = PixelData::new(vm, state, image);
@@ -1872,26 +2132,55 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 .unwrap_or(0.0)
                 .max(0.0);
             let align = number_arg(vm, function, arguments, 4).unwrap_or(4.0) as i64;
-            let kind = Value::Str(vm.intern_str("text"));
-            let text_value = Value::Str(vm.intern_str(&text));
-            let resource = vm
-                .new_table()
-                .with("kind", kind)
-                .with("text", text_value)
-                .with("speed", Value::Float(speed))
-                .with("time", Value::Float(time))
-                .with("align", Value::Int(align))
-                .build();
-            set_table_field(vm, state, "resource", Value::Table(resource))?;
-            // Text sizes need the font stack in the render crate; scripts that read
-            // obj.w/obj.h here get 0 until that measurement is wired through.
-            let obj = obj_table(vm, state)?;
-            set_table_field(vm, obj, "w", Value::Int(0))?;
-            set_table_field(vm, obj, "h", Value::Int(0))?;
-            Ok(vm.nat_return(function, &[Value::Bool(true)]))
+            set_text_resource(vm, state, function, text, speed, time, align)
         }
+        // With no explicit type, classic ExEdit auto-detects files and treats an
+        // otherwise unrecognised single string as text.  The latter is common in
+        // custom objects that display a computed label such as "40.0%".
+        _ if arguments == 1 => set_text_resource(vm, state, function, kind, 0.0, 0.0, 4),
         _ => Err(unsupported_error(vm, &format!("obj.load(\"{kind}\")"))),
     }
+}
+
+fn set_text_resource(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    function: u32,
+    text: String,
+    speed: f64,
+    time: f64,
+    align: i64,
+) -> Result<u32, LuaError> {
+    let kind = Value::Str(vm.intern_str("text"));
+    let text_value = Value::Str(vm.intern_str(&text));
+    let resource = vm
+        .new_table()
+        .with("kind", kind)
+        .with("text", text_value)
+        .with("speed", Value::Float(speed))
+        .with("time", Value::Float(time))
+        .with("align", Value::Int(align))
+        .build();
+    set_table_field(vm, state, "resource", Value::Table(resource))?;
+    let obj = obj_table(vm, state)?;
+    let measured = match field(vm, state, "text_measure") {
+        Value::Userdata(value) => {
+            let font = match field(vm, state, "font") {
+                Value::Table(font) => read_font(vm, font, &mut OutputPool::default()).ok(),
+                _ => None,
+            };
+            font.and_then(|font| {
+                value
+                    .downcast::<TextMeasure>()
+                    .and_then(|measure| measure.0.measure(&font, &text, speed, time, align))
+            })
+        }
+        _ => None,
+    };
+    let (width, height) = measured.unwrap_or((0, 0));
+    set_table_field(vm, obj, "w", Value::Int(width))?;
+    set_table_field(vm, obj, "h", Value::Int(height))?;
+    Ok(vm.nat_return(function, &[Value::Bool(true)]))
 }
 
 /// `obj.draw([ox, oy, oz, zoom, alpha, rx, ry, rz])`: snapshots the current state and
@@ -2608,6 +2897,13 @@ struct CopyBudget(Rc<Cell<usize>>);
 impl LuaUserdata for CopyBudget {}
 
 impl CopyBudget {
+    fn from_value(value: Value) -> Self {
+        let Value::Userdata(value) = value else {
+            unreachable!("host budget")
+        };
+        value.downcast::<Self>().expect("host budget").clone()
+    }
+
     fn charge(&self, vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
         let left = self
             .0
@@ -2624,15 +2920,9 @@ impl PixelData {
         Self::shared(vm, state, Arc::new(image))
     }
     fn shared(vm: &mut Vm, state: Gc<Table>, image: Arc<ScriptPixels>) -> Self {
-        let Value::Userdata(budget) = field(vm, state, "copy_budget") else {
-            unreachable!("host budget")
-        };
         Self {
             image,
-            budget: budget
-                .downcast::<CopyBudget>()
-                .expect("host budget")
-                .clone(),
+            budget: CopyBudget::from_value(field(vm, state, "copy_budget")),
         }
     }
     fn from_value(value: Value) -> Option<Self> {
@@ -3822,6 +4112,97 @@ mod tests {
     }
 
     #[test]
+    fn text_load_reports_the_host_measured_size_with_its_font_and_timing() {
+        use std::cell::RefCell;
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct Seen {
+            name: String,
+            size: f64,
+            deco: i64,
+            bold: bool,
+            text: String,
+            speed: f64,
+            time: f64,
+            align: i64,
+        }
+        struct Probe {
+            calls: RefCell<Vec<Seen>>,
+            answer: Option<(i64, i64)>,
+        }
+        impl ScriptTextMeasure for Probe {
+            fn measure(
+                &self,
+                font: &ScriptFont,
+                text: &str,
+                speed: f64,
+                time: f64,
+                align: i64,
+            ) -> Option<(i64, i64)> {
+                self.calls.borrow_mut().push(Seen {
+                    name: font.name.to_string(),
+                    size: font.size,
+                    deco: font.deco,
+                    bold: font.bold,
+                    text: text.to_owned(),
+                    speed,
+                    time,
+                    align,
+                });
+                self.answer
+            }
+        }
+
+        let probe = Rc::new(Probe {
+            calls: RefCell::new(Vec::new()),
+            answer: Some((137, 29)),
+        });
+        let budget = ScriptDrawBudget::default().with_text_measure(probe.clone());
+        let body = r#"
+            obj.setfont("Test Font", 42, 3, 0xff0000, 0x00ff00, true)
+            assert(obj.load("text", "alpha", 2, 1.5, 7))
+            assert(obj.w == 137 and obj.h == 29)
+            obj.ox = obj.w / 2
+            assert(obj.load("text", "beta"))
+            assert(obj.w == 137 and obj.h == 29)
+        "#;
+        evaluate_script_draw(body, &context(), &budget).expect("text loads measure");
+        let calls = probe.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            Seen {
+                name: "Test Font".into(),
+                size: 42.0,
+                deco: 3,
+                bold: true,
+                text: "alpha".into(),
+                speed: 2.0,
+                time: 1.5,
+                align: 7,
+            }
+        );
+        assert_eq!(calls[1].speed, 0.0);
+        assert_eq!(calls[1].text, "beta");
+        assert_eq!(calls[1].deco, 3, "setfont fields survive a second load");
+
+        let failing = ScriptDrawBudget::default().with_text_measure(Rc::new(Probe {
+            calls: RefCell::new(Vec::new()),
+            answer: None,
+        }));
+        let output = evaluate_script_draw(
+            "assert(obj.load('text', 'x')); obj.ox = obj.w + obj.h",
+            &context(),
+            &failing,
+        )
+        .unwrap();
+        assert_eq!(
+            output.transform.ox, 0.0,
+            "unsupported measurement keeps zero size"
+        );
+    }
+
+    #[test]
     fn interpolation_uses_all_point_components_and_allows_direction_lookahead() {
         let body = r#"
             local f = obj.interpolation
@@ -4233,7 +4614,7 @@ mod tests {
         .unwrap();
         assert_eq!(output, evaluate(&format!("{setup} {finish}")).unwrap());
         assert!(matches!(
-            evaluate("for i=1,129 do effect('放射光') end"),
+            evaluate("for i=1,1025 do effect('放射光') end"),
             Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit")
         ));
     }
@@ -4551,7 +4932,7 @@ mod tests {
         assert_eq!(xyz(1), [2095.0, -14474.0, 9227.0]);
         assert_eq!(xyz(2), [7606.0, -29354.0, 18767.0]);
         assert!(
-            matches!(evaluate("for i=1,129 do effect('振动') end"), Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit"))
+            matches!(evaluate("for i=1,1025 do effect('振动') end"), Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit"))
         );
     }
 
@@ -4912,7 +5293,7 @@ mod tests {
             "effect('亮度键','type',1.5)",
             "effect('RGB分离','type',6)",
             "effect('RGB分离','type',-1)",
-            "for i=1,129 do effect('モザイク') end",
+            "for i=1,1025 do effect('モザイク') end",
         ] {
             assert!(
                 evaluate(&format!("load('figure','circle',0,8); {call}")).is_err(),
@@ -4927,7 +5308,7 @@ mod tests {
         assert_eq!(output.draws.len(), 1500);
         assert_eq!(output.buffer_ops.len(), 2);
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
-        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,1025 do draw() end").is_err());
+        assert!(evaluate("load('figure','circle',0,256); obj.w=1; obj.h=1; effect('Blur'); for i=1,4097 do draw() end").is_err());
         assert!(
             evaluate("load('figure','circle',0,5); effect('Blur'); for i=1,4097 do draw() end")
                 .is_err()
@@ -4947,6 +5328,19 @@ mod tests {
         };
         let mut vm = Vm::sandbox(LuaVersion::Lua51).build();
         assert!(pool.string(Value::Str(vm.intern_str("x"))).is_err());
+    }
+
+    #[test]
+    fn omitted_load_type_falls_back_to_a_text_resource() {
+        let output = evaluate("assert(load('40.0%')); draw()").unwrap();
+        let Some(ScriptResource::Text {
+            text, speed, time, ..
+        }) = &output.draws[0].resource
+        else {
+            panic!("expected an implicitly typed text resource");
+        };
+        assert_eq!(text.as_ref(), "40.0%");
+        assert_eq!((*speed, *time), (0.0, 0.0));
     }
 
     #[test]
@@ -6008,6 +6402,38 @@ mod tests {
     }
 
     #[test]
+    fn dense_effect_and_draw_lists_keep_bounded_headroom() {
+        let budget = ScriptDrawBudget::new(4_000_000);
+        let output = evaluate_script_draw(
+            r#"
+                obj.load("figure","square",0xffffff,1)
+                for i=1,150 do obj.effect(); obj.draw() end
+            "#,
+            &context(),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(output.effects.len(), 150);
+        assert_eq!(output.draws.len(), 150);
+        for (script, message) in [
+            (
+                "for i=1,1025 do obj.effect() end",
+                "script effect limit exceeded",
+            ),
+            (
+                "obj.load('figure','square',0xffffff,1); for i=1,4097 do obj.draw() end",
+                "script draw limit exceeded",
+            ),
+        ] {
+            let budget = ScriptDrawBudget::new(4_000_000);
+            assert!(matches!(
+                evaluate_script_draw(script, &context(), &budget),
+                Err(ScriptDrawError::Runtime(error)) if error == message
+            ));
+        }
+    }
+
+    #[test]
     fn movie_loads_by_object_time_caches_frames_and_rejects_bad_arguments() {
         use std::sync::Mutex;
         static CALLS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
@@ -6264,17 +6690,14 @@ mod tests {
             evaluate("package.preload.a=function() getpixel() end; pcall(require,'a')"),
             Err(ScriptDrawError::NeedsPixels { .. })
         ));
-        // loadstring and the compiler half of `load` (a string argument compiles
-        // source) are the escape the sandbox must not offer: `load("while true")`
-        // fails because obj.load expects a resource kind, not source text.
-        let error = evaluate("load(\"while true do end\")").unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ScriptDrawError::Runtime(_) | ScriptDrawError::Unsupported(_)
-            ),
-            "{error:?}"
-        );
+        // The bare `load` name is ExEdit's resource loader, not Lua's compiler.
+        // An omitted type therefore produces a text resource and never executes
+        // the string as code.
+        let output = evaluate("assert(load(\"while true do end\")); draw()").unwrap();
+        assert!(matches!(
+            output.draws[0].resource,
+            Some(ScriptResource::Text { .. })
+        ));
     }
 
     #[test]
@@ -6351,5 +6774,186 @@ mod tests {
             &ScriptDrawBudget::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn animation_batch_keeps_one_random_stream_and_resets_on_scope_changes() {
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        let mut ctx = context();
+        let first = "assert(not saved and math.random(0,32766)==41); saved=package";
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+        batch
+            .evaluate(
+                "assert(math.random(0,32766)==18467 and package==saved); math.randomseed(0)",
+                &ctx,
+                &budget,
+                None,
+            )
+            .unwrap();
+        batch
+            .evaluate("assert(math.random(0,32766)==38)", &ctx, &budget, None)
+            .unwrap();
+        ctx.frame += 1;
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+        ctx.object_id += 1;
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+        ctx.totalframe += 1;
+        batch.evaluate(first, &ctx, &budget, None).unwrap();
+    }
+
+    #[test]
+    fn animation_batch_shares_native_copy_limits_with_escaped_pixel_views() {
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::for_raster();
+        let ctx = context();
+        let image = Arc::new(ScriptPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 20, 30, 255],
+        });
+        batch
+            .evaluate_with_image(
+                "saved=getpixeldata()",
+                &ctx,
+                &budget,
+                image.clone(),
+                None,
+                &[],
+            )
+            .unwrap();
+        // Leave room for just one 4-byte copy without allocating a full-sized frame.
+        let cached = batch.cached.as_mut().unwrap();
+        let limit = CopyBudget::from_value(field(&mut cached.vm, cached.dispatch, "copy_budget"));
+        limit.0.set(4);
+        let error = batch
+            .evaluate_with_image(
+                "saved[1]=42; assert(saved[1]==42 and getpixel(0,0,'rgb')==10); putpixel(0,0,0,1)",
+                &ctx,
+                &budget,
+                image.clone(),
+                None,
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ScriptDrawError::Runtime(ref reason) if reason.contains("pixel copy budget")),
+            "{error:?}"
+        );
+        assert_eq!(limit.0.get(), 0);
+        assert_eq!(image.rgba, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn animation_batch_discards_invalid_or_exhausted_state_but_clears_failed_imports() {
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        let ctx = context();
+        let failed = "package.preload.helper=function() error('broken') end; require('helper')";
+        assert!(matches!(
+            batch.evaluate(failed, &ctx, &budget, None),
+            Err(ScriptDrawError::Runtime(_))
+        ));
+        batch.evaluate("package.preload.helper=function() return 5 end; saved=require('helper'); assert(saved==5)", &ctx, &budget, None).unwrap();
+        let invalid = ScriptDrawContext {
+            fps: 0.,
+            ..context()
+        };
+        assert_eq!(
+            batch.evaluate("", &invalid, &budget, None),
+            Err(ScriptDrawError::InvalidInput)
+        );
+        let fresh = "assert(not saved and not package.loaded.helper); saved=1";
+        batch.evaluate(fresh, &ctx, &budget, None).unwrap();
+        assert_eq!(
+            batch.evaluate(
+                "while true do end",
+                &ctx,
+                &ScriptDrawBudget::new(1024),
+                None
+            ),
+            Err(ScriptDrawError::Budget)
+        );
+        batch.evaluate(fresh, &ctx, &budget, None).unwrap();
+    }
+
+    #[test]
+    fn animation_batch_uses_current_module_roots_even_for_cached_require() {
+        let dir = std::env::temp_dir().join(format!("freya-draw-roots-{}", std::process::id()));
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(dir.join("probe.lua"), b"return 1").unwrap();
+        std::fs::write(other.join("probe.lua"), b"return 2").unwrap();
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        let mut ctx = context();
+        ctx.module_dir = Some(&dir);
+        batch.evaluate(
+            "saved=require; assert(saved('probe')==1); package.preload.shared=function() return 9 end; \
+             for i=1,7 do assert(not pcall(require,'absent')) end",
+            &ctx, &budget, None,
+        ).unwrap();
+        ctx.module_dir = Some(&other);
+        batch
+            .evaluate(
+                "assert(require('probe')==1); package.loaded.probe=nil; \
+             assert(saved('probe')==2 and require('shared')==9); \
+             for i=1,6 do assert(not pcall(saved,'absent')) end",
+                &ctx,
+                &budget,
+                None,
+            )
+            .unwrap();
+        ctx.module_dir = None;
+        batch
+            .evaluate(
+                "package.loaded.probe=nil; assert(not pcall(saved,'probe'))",
+                &ctx,
+                &budget,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn animation_entries_share_globals_modules_and_current_host_apis() {
+        let dir = std::env::temp_dir().join(format!(
+            "freya-draw-persistent-module-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("probe.lua"),
+            b"load_count=(load_count or 0)+1; return {count=load_count, draw=obj.draw}",
+        )
+        .unwrap();
+        let context = ScriptDrawContext {
+            module_dir: Some(&dir),
+            ..context()
+        };
+        let budget = ScriptDrawBudget::default();
+        let mut batch = ScriptAnimationBatch::default();
+        let mut eval = |body| batch.evaluate(body, &context, &budget, Some((10, 10)));
+        eval("BatchShared={value=41}; obj.ox=99; assert(require('probe').count==1)").unwrap();
+        let output = eval(
+            "assert(BatchShared.value==41 and obj.ox==0); local m=require('probe'); \
+             assert(m.count==1); BatchShared.value=42; m.draw(5,6)",
+        )
+        .unwrap();
+        assert_eq!(output.draws[0].transform.ox, 5.0);
+        eval("assert(BatchShared.value==42 and require('probe').count==1)").unwrap();
+        assert!(matches!(
+            eval("BatchShared.value=99; obj.getpixel(0,0)"),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+        eval("assert(BatchShared.value==99 and require('probe').count==1)").unwrap();
+        ScriptAnimationBatch::default()
+            .evaluate(
+                "assert(BatchShared==nil and require('probe').count==1)",
+                &context,
+                &budget,
+                Some((10, 10)),
+            )
+            .unwrap();
     }
 }

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 const FRAME_BUCKET_SIZE: i32 = 120;
@@ -56,6 +57,11 @@ impl SceneRenderPlan {
     /// The same mode applies to animation evaluation and deferred object scripts.
     pub fn set_exporting(&mut self, saving: bool) {
         self.plan.saving = saving;
+    }
+
+    /// Lets planned animation scripts measure text with the renderer's font stack.
+    pub fn set_text_measure(&mut self, measure: Rc<dyn crate::exo::ScriptTextMeasure>) {
+        self.plan.text_measure = Some(measure);
     }
 
     /// Evaluates active render and audio layers at an absolute scene frame.
@@ -301,9 +307,24 @@ pub struct AnimationRasterPlan {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AnimationStateStep {
+    pub script: ScriptRenderPlan,
+    pub size: Option<(u32, u32)>,
+    /// A failed Lua entry may already have written globals. Its visual output
+    /// must still be ignored, just as it was during planning.
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnimationStep {
     pub script: ScriptRenderPlan,
+    /// Reproduce a planned visual pass without applying its transform twice.
     pub replay: bool,
+    /// Globals written since the previous visual step, in stack order. Their
+    /// transforms are already baked; replaying them needs no image copy.
+    pub state_prefix: Vec<AnimationStateStep>,
+    /// Discard any Lua state from before this prefix (invalid or exhausted entry).
+    pub reset_state: bool,
 }
 
 impl AnimationStep {
@@ -367,6 +388,17 @@ pub struct ScriptRenderPlan {
 }
 
 impl ScriptRenderPlan {
+    /// Rebuild a previously evaluated entry's Lua globals before animation
+    /// raster replay. Its visual output is already represented in the plan.
+    pub fn evaluate_animation_entry(
+        &self,
+        batch: &mut crate::exo::ScriptAnimationBatch,
+        budget: &crate::exo::ScriptDrawBudget,
+        size: Option<(u32, u32)>,
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        batch.evaluate(&self.body, &self.context(), budget, size)
+    }
+
     /// Worker replay: the initial animation, a later object read, and the
     /// composited screen at each frame read are distinct pixel sources.
     pub fn evaluate_raster(
@@ -389,6 +421,22 @@ impl ScriptRenderPlan {
             frames,
         };
         crate::exo::evaluate_with_rasters(&self.body, &context, budget, input, rasters)
+    }
+
+    /// Replay an animation entry inside the ordered Lua state used by its
+    /// animation prefix. `image` is the current object at this point in that
+    /// prefix; later pixel reads may also use the retry and frame snapshots.
+    pub fn evaluate_animation_batch(
+        &self,
+        batch: &mut crate::exo::ScriptAnimationBatch,
+        budget: &crate::exo::ScriptDrawBudget,
+        image: Arc<crate::exo::ScriptPixels>,
+        retry: Option<Arc<crate::exo::ScriptPixels>>,
+        frames: &[Arc<crate::exo::ScriptPixels>],
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        let mut context = self.context();
+        context.pixels = None;
+        batch.evaluate_with_image(&self.body, &context, budget, image, retry, frames)
     }
 
     /// A decoded animation starts with a live object, independently of the
@@ -1496,6 +1544,7 @@ struct BakePlan {
     unindexed_clips: Vec<usize>,
     effect_count: usize,
     timed_scene: std::sync::OnceLock<Arc<TimedScene>>,
+    text_measure: Option<Rc<dyn crate::exo::ScriptTextMeasure>>,
 }
 
 /// A layer setting reduced to what the frame evaluator needs.
@@ -1620,6 +1669,7 @@ impl BakePlan {
             unindexed_clips,
             effect_count,
             timed_scene: Default::default(),
+            text_measure: None,
         }
     }
 
@@ -1663,7 +1713,10 @@ impl BakePlan {
         let mut frame_audio = Vec::new();
         // One instruction allowance per frame for every animation script in it, so a
         // runaway script cannot eat the bake thread indefinitely.
-        let script_budget = crate::exo::ScriptDrawBudget::default();
+        let mut script_budget = crate::exo::ScriptDrawBudget::default();
+        if let Some(measure) = &self.text_measure {
+            script_budget = script_budget.with_text_measure(Rc::clone(measure));
+        }
 
         for &index in &selected {
             let clip = &mut self.clips[index];
@@ -2811,6 +2864,50 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
     (tracks, checks)
 }
 
+/// Only a direct filter call with literal arguments can stay on the GPU after
+/// an earlier Lua entry suspended. A computed argument (even `x or 0`) can
+/// depend on a global that doesn't exist until the worker has decoded the image.
+fn independent_filter(script: &ScriptRenderPlan) -> bool {
+    use luna_core::frontend::ast::{Expr, Stat};
+    if script.dialog.as_ref().is_some_and(|s| !s.is_empty()) || script.body.len() > 4096 {
+        return false;
+    }
+    let Ok(chunk) = luna_core::frontend::parse(
+        script.body.as_bytes(),
+        luna_core::version::LuaVersion::Lua51,
+    ) else {
+        return false;
+    };
+    chunk.block.stats.iter().all(|&id| {
+        let Stat::Call(call) = chunk.stat(id) else {
+            return false;
+        };
+        let Expr::Call { func, args, .. } = chunk.expr(*call) else {
+            return false;
+        };
+        let effect = match chunk.expr(*func) {
+            Expr::Name(n) => n.text.as_ref() == "effect",
+            Expr::Index { obj, key } => {
+                matches!(chunk.expr(*obj), Expr::Name(n) if n.text.as_ref() == "obj")
+                    && matches!(chunk.expr(*key), Expr::Str(k) if k == b"effect")
+            }
+            _ => false,
+        };
+        effect
+            && args.iter().all(|&id| {
+                matches!(
+                    chunk.expr(id),
+                    Expr::Int(_)
+                        | Expr::Float(_)
+                        | Expr::Str(_)
+                        | Expr::True
+                        | Expr::False
+                        | Expr::Nil
+                )
+            })
+    })
+}
+
 /// Runs every `aviutl_anm_script` effect in stack order and folds what each one
 /// mutated into the layer transform: `ox…rz` add, `zoom` and `alpha` multiply, in the
 /// units ExEdit's `obj` fields document.
@@ -2822,12 +2919,18 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
-    mut object_size: Option<(u32, u32)>,
+    object_size: Option<(u32, u32)>,
     make_script: impl Fn(&EvaluatedEffect) -> ScriptRenderPlan,
     budget: &crate::exo::ScriptDrawBudget,
 ) -> Option<Box<AnimationRasterPlan>> {
+    use crate::exo::ScriptDrawError as DrawError;
+    let mut batch = crate::exo::ScriptAnimationBatch::default();
     let mut scripts = Vec::new();
     let mut prefix = 0;
+    let mut state_prefix = Vec::new();
+    let mut reset_state = false;
+    let mut suspended = false;
+    let mut object_size = object_size;
     let original = std::mem::take(effects);
     effects.reserve(original.len());
     for effect in original {
@@ -2845,59 +2948,77 @@ fn apply_animation_scripts(
             continue;
         }
         let script = make_script(effect);
-        let output = match crate::exo::evaluate_script_frame(
-            &script.body,
-            &script.context(),
-            budget,
-            crate::exo::ScriptInput::Animation(object_size),
-        ) {
-            Ok(output) => output,
-            Err(
-                crate::exo::ScriptDrawError::NeedsPixels { .. }
-                | crate::exo::ScriptDrawError::NeedsAudio
-                | crate::exo::ScriptDrawError::NeedsMedia,
-            ) => {
-                // The decoded script may replace or resize the object.
+        let effect_index = effect.effect_index;
+        let input_size = object_size;
+        let defer = suspended
+            && script.body.len() <= crate::exo::MAX_SCRIPT_BODY_BYTES
+            && !independent_filter(&script);
+        let result =
+            (!defer).then(|| script.evaluate_animation_entry(&mut batch, budget, input_size));
+        let replay = match result {
+            None
+            | Some(Err(
+                DrawError::NeedsPixels { .. } | DrawError::NeedsAudio | DrawError::NeedsMedia,
+            )) => {
+                // Lua aborted mid-entry: its globals may be partial, so later
+                // planning must wait for the worker's ordered replay.
+                suspended = true;
                 object_size = None;
-                scripts.push(AnimationStep {
-                    script,
-                    replay: false,
-                });
-                prefix = scripts.len();
+                false
+            }
+            Some(Err(DrawError::Budget | DrawError::InvalidInput)) => {
+                state_prefix.clear();
+                reset_state = true;
+                suspended = false;
                 continue;
             }
-            Err(_) => continue,
+            Some(Err(_)) => {
+                state_prefix.push(AnimationStateStep {
+                    script,
+                    size: input_size,
+                    failed: true,
+                });
+                continue;
+            }
+            Some(Ok(output)) if !output.draws.is_empty() || !output.buffer_ops.is_empty() => {
+                object_size = None;
+                let passes = animation_draw_passes(effect_index, &output);
+                let replay = passes.is_some();
+                if let Some(passes) = passes {
+                    effects.extend(passes);
+                }
+                replay
+            }
+            Some(Ok(output)) => {
+                let before = effects.len();
+                if let Some(next) = transform.checked_script_animation(&output) {
+                    *transform = next;
+                    for call in output.effects {
+                        if let crate::exo::ScriptEffectCall::LayerFilter(filter) = call {
+                            object_size = object_size.map(|(w, h)| filter.dimensions(w, h));
+                            effects.push(animation_filter(effect_index, filter));
+                        }
+                    }
+                }
+                if effects.len() == before {
+                    state_prefix.push(AnimationStateStep {
+                        script,
+                        size: input_size,
+                        failed: false,
+                    });
+                    continue;
+                }
+                true
+            }
         };
-        if !output.draws.is_empty() || !output.buffer_ops.is_empty() {
-            object_size = None;
-            let passes = animation_draw_passes(effect.effect_index, &output);
-            let replay = passes.is_some();
-            if let Some(passes) = passes {
-                effects.extend(passes);
-            }
-            scripts.push(AnimationStep { script, replay });
-            if !replay {
-                prefix = scripts.len();
-            }
-            continue;
-        }
-        let Some(next) = transform.checked_script_animation(&output) else {
-            continue;
-        };
-        let effect_index = effect.effect_index;
-        *transform = next;
-        let before = effects.len();
-        for call in output.effects {
-            if let crate::exo::ScriptEffectCall::LayerFilter(filter) = call {
-                object_size = object_size.map(|(w, h)| filter.dimensions(w, h));
-                effects.push(animation_filter(effect_index, filter));
-            }
-        }
-        if effects.len() != before {
-            scripts.push(AnimationStep {
-                script,
-                replay: true,
-            });
+        scripts.push(AnimationStep {
+            script,
+            replay,
+            state_prefix: std::mem::take(&mut state_prefix),
+            reset_state: std::mem::take(&mut reset_state),
+        });
+        if !replay {
+            prefix = scripts.len();
         }
     }
     scripts.truncate(prefix);

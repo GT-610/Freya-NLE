@@ -1,13 +1,14 @@
 //! Execute the visual prefix that needs the decoded object, in stack order.
 
 use super::{
-    MAX_BUFFER_BYTES, ScriptFrameBuffer, evaluate_with_frame, render_sequence, resource_pixmap,
+    MAX_BUFFER_BYTES, RetryInputs, ScriptFrameBuffer, render_sequence, resource_pixmap,
     straight_alpha_rgba, with_media,
 };
 use crate::TextRasterizer;
-use freya_nle_core::api::{AnimationRasterPlan, EvaluatedTransform};
+use freya_nle_core::api::{AnimationRasterPlan, AnimationStep, EvaluatedTransform};
 use freya_nle_core::exo::{
-    ScriptBufferTransfer, ScriptDrawBudget, ScriptDrawOutput, ScriptPixels, ScriptResource,
+    ScriptAnimationBatch, ScriptBufferTransfer, ScriptDrawBudget, ScriptDrawError,
+    ScriptDrawOutput, ScriptPixels, ScriptResource,
 };
 use freya_nle_media::VideoFrame;
 use std::sync::Arc;
@@ -42,6 +43,49 @@ pub fn rasterize_animation_with_frame(
         backdrop.overlay = previous;
     }
     result
+}
+
+/// Retain only the inputs of completed entries. Replaying their Lua (never
+/// their render passes) restores tables, closures and random streams on retry.
+struct ReplayEntry<'a> {
+    step: &'a AnimationStep,
+    image: Arc<ScriptPixels>,
+    inputs: RetryInputs,
+}
+
+impl ReplayEntry<'_> {
+    fn seed(
+        &self,
+        batch: &mut ScriptAnimationBatch,
+        budget: &ScriptDrawBudget,
+    ) -> Result<(), String> {
+        for seed in &self.step.state_prefix {
+            match seed
+                .script
+                .evaluate_animation_entry(batch, budget, seed.size)
+            {
+                Ok(_) => {}
+                Err(ScriptDrawError::Runtime(_) | ScriptDrawError::Unsupported(_))
+                    if seed.failed => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(
+        &self,
+        batch: &mut ScriptAnimationBatch,
+        budget: &ScriptDrawBudget,
+    ) -> Result<ScriptDrawOutput, ScriptDrawError> {
+        self.step.script.evaluate_animation_batch(
+            batch,
+            budget,
+            self.image.clone(),
+            self.inputs.object.clone(),
+            &self.inputs.frames,
+        )
+    }
 }
 
 fn run_animation(
@@ -81,7 +125,9 @@ fn run_animation(
         height: h.into(),
         rgba,
     });
-    let budget = with_media(ScriptDrawBudget::for_raster());
+    let budget = with_media(ScriptDrawBudget::for_raster(), text);
+    let mut batch = ScriptAnimationBatch::default();
+    let mut history: Vec<ReplayEntry<'_>> = Vec::new();
     let mut remaining = MAX_BUFFER_BYTES;
     let mut delta = EvaluatedTransform::default();
     for step in &plan.scripts {
@@ -89,7 +135,36 @@ fn run_animation(
             .checked_sub(image.rgba.len())
             .ok_or("animation pixel budget exceeded")?;
         let script = &step.script;
-        let mut output = evaluate_with_frame(script, &budget, Some(image), text, backdrop)?;
+        if step.reset_state {
+            history.clear();
+            batch = ScriptAnimationBatch::default();
+        }
+        let mut entry = ReplayEntry {
+            step,
+            image,
+            inputs: RetryInputs::default(),
+        };
+        let mut output = loop {
+            entry.seed(&mut batch, &budget)?;
+            match entry.evaluate(&mut batch, &budget) {
+                Ok(output) => break output,
+                Err(error) => {
+                    entry
+                        .inputs
+                        .resolve(error, script, &budget, text, backdrop, &mut remaining)?
+                }
+            }
+            // Pixel/audio requests abort Lua mid-entry. Never resume from its
+            // partial mutations or read the backdrop again for earlier steps.
+            batch = ScriptAnimationBatch::default();
+            for previous in &history {
+                previous.seed(&mut batch, &budget)?;
+                previous
+                    .evaluate(&mut batch, &budget)
+                    .map_err(|e| e.to_string())?;
+            }
+        };
+        history.push(entry);
         let screen = (script.screen.0 as u32, script.screen.1 as u32);
         let implicit = output.implicit_draw.then(|| output.draws.pop()).flatten();
         if implicit.is_some() && !step.replay {
@@ -196,6 +271,8 @@ fn run_animation(
             rgba: straight_alpha_rgba(map.data()),
         });
     }
+    drop(history);
+    drop(batch);
     let image = Arc::unwrap_or_clone(image);
     if image.is_empty() {
         return Ok(None);

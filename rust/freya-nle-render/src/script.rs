@@ -18,7 +18,7 @@ use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
     ScriptAudio, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
     ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptMovie, ScriptPixels,
-    ScriptQuad, ScriptResource, ScriptTransform,
+    ScriptQuad, ScriptResource, ScriptTextMeasure, ScriptTransform,
 };
 use freya_nle_media::VideoFrame;
 use std::collections::BTreeMap;
@@ -690,11 +690,40 @@ fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovi
     })
 }
 
-fn with_media(budget: ScriptDrawBudget) -> ScriptDrawBudget {
+/// Lets `obj.load("text", …)` report the same dimensions its text raster will use.
+pub fn script_text_measure(text: TextRasterizer) -> std::rc::Rc<dyn ScriptTextMeasure> {
+    std::rc::Rc::new(ScriptTextMeasurer(text))
+}
+
+struct ScriptTextMeasurer(TextRasterizer);
+
+impl ScriptTextMeasure for ScriptTextMeasurer {
+    fn measure(
+        &self,
+        font: &ScriptFont,
+        text: &str,
+        speed: f64,
+        time: f64,
+        align: i64,
+    ) -> Option<(i64, i64)> {
+        if align >= 9 {
+            return None;
+        }
+        let content = visible_text(text, speed, time);
+        let plan = script_text_plan(font, align, &content);
+        self.0
+            .measure(&plan)
+            .ok()
+            .map(|(width, height)| (i64::from(width), i64::from(height)))
+    }
+}
+
+fn with_media(budget: ScriptDrawBudget, text: &TextRasterizer) -> ScriptDrawBudget {
     budget
         .with_image_decoder(decode_script_image)
         .with_audio_decoder(decode_script_audio)
         .with_movie_decoder(decode_script_movie)
+        .with_text_measure(script_text_measure(text.clone()))
 }
 
 /// Resolve object pixel requests within the original layer's instruction budget.
@@ -705,8 +734,7 @@ pub fn evaluate_script_layer(
 ) -> Result<ScriptDrawOutput, String> {
     evaluate_with_frame(
         plan,
-        &with_media(budget),
-        None,
+        &with_media(budget, text),
         text,
         &mut ScriptFrameBuffer::default(),
     )
@@ -715,17 +743,37 @@ pub fn evaluate_script_layer(
 fn evaluate_with_frame(
     plan: &ScriptRenderPlan,
     budget: &ScriptDrawBudget,
-    image: Option<Arc<ScriptPixels>>,
     text: &TextRasterizer,
     frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<ScriptDrawOutput, String> {
-    let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
-    let mut object = None;
-    let mut frames = Vec::new();
+    let mut inputs = RetryInputs::default();
     let mut remaining = MAX_BUFFER_BYTES;
     loop {
-        let error = match plan.evaluate_raster(budget, image.clone(), object.clone(), &frames) {
-            Err(ScriptDrawError::NeedsAudio) => {
+        match plan.evaluate_raster(budget, None, inputs.object.clone(), &inputs.frames) {
+            Ok(output) => return Ok(output),
+            Err(error) => inputs.resolve(error, plan, budget, text, frame, &mut remaining)?,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RetryInputs {
+    object: Option<Arc<ScriptPixels>>,
+    frames: Vec<Arc<ScriptPixels>>,
+}
+
+impl RetryInputs {
+    fn resolve(
+        &mut self,
+        error: ScriptDrawError,
+        plan: &ScriptRenderPlan,
+        budget: &ScriptDrawBudget,
+        text: &TextRasterizer,
+        frame: &mut ScriptFrameBuffer<'_>,
+        remaining: &mut usize,
+    ) -> Result<(), String> {
+        match &error {
+            ScriptDrawError::NeedsAudio => {
                 let read = frame
                     .audio
                     .as_mut()
@@ -733,34 +781,36 @@ fn evaluate_with_frame(
                 if !budget.supply_audio(read()?) {
                     return Err("script requested timeline audio twice".into());
                 }
-                continue;
+                return Ok(());
             }
-            Err(error @ ScriptDrawError::NeedsPixels { .. }) => error,
-            result => return result.map_err(|e| e.to_string()),
-        };
+            ScriptDrawError::NeedsPixels { .. } => {}
+            _ => return Err(error.to_string()),
+        }
+        let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
         // Reads separated by a frame draw need a fresh snapshot of that
         // prefix. Bound both replay count and the bytes retained across VMs.
         let screen_read = matches!(&error,
             ScriptDrawError::NeedsPixels { buffer: Some(b), .. } if b.name.as_ref() == "frm"
         );
         if screen_read {
-            if frames.len() >= 8
-                || u64::from(screen.0) * u64::from(screen.1) > (remaining / 4) as u64
+            if self.frames.len() >= 8
+                || u64::from(screen.0) * u64::from(screen.1) > (*remaining / 4) as u64
             {
                 return Err("frame pixel replay budget exceeded".into());
             }
-        } else if object.is_some() {
+        } else if self.object.is_some() {
             return Err(error.to_string());
         }
         let pixels = request_pixels(&error, text, 0.0, screen, frame)?;
-        remaining = remaining
+        *remaining = remaining
             .checked_sub(pixels.rgba.len())
             .ok_or("pixel replay budget exceeded")?;
         if screen_read {
-            frames.push(Arc::new(pixels));
+            self.frames.push(Arc::new(pixels));
         } else {
-            object = Some(Arc::new(pixels));
+            self.object = Some(Arc::new(pixels));
         }
+        Ok(())
     }
 }
 
@@ -855,8 +905,8 @@ pub fn rasterize_script_layer(
     text: &TextRasterizer,
     frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<VideoFrame, String> {
-    let budget = with_media(ScriptDrawBudget::for_raster());
-    let output = evaluate_with_frame(plan, &budget, None, text, frame)?;
+    let budget = with_media(ScriptDrawBudget::for_raster(), text);
+    let output = evaluate_with_frame(plan, &budget, text, frame)?;
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     let previous = frame.overlay.clone();
     let result = rasterize_with_frame(&output, screen, text, 0.0, frame);
@@ -1331,15 +1381,19 @@ fn text_frame(
     if *align >= 9 {
         return Err(ScriptRasterError::UnsupportedText);
     }
-    let content = if *speed > 0.0 {
-        let characters = (*speed * time.max(0.0)).floor().max(0.0) as usize;
-        content.chars().take(characters).collect::<String>()
-    } else {
-        content.to_string()
-    };
+    let content = visible_text(content, *speed, *time);
     let plan = text_plan(draw, &content);
     text.rasterize(&plan, timestamp_seconds)
         .map_err(|error| ScriptRasterError::TextRaster(error.to_string()))
+}
+
+fn visible_text(content: &str, speed: f64, time: f64) -> String {
+    if speed > 0.0 {
+        let characters = (speed * time.max(0.0)).floor().max(0.0) as usize;
+        content.chars().take(characters).collect()
+    } else {
+        content.to_owned()
+    }
 }
 
 /// Converts a rasterized frame into a premultiplied source pixmap.
@@ -1487,7 +1541,14 @@ fn stamp_pixmap(
 /// straight from `obj.setfont`; decorations 1–6 (shadow and outline weights) are the
 /// documented approximation of ExEdit's decorated text.
 fn text_plan(draw: &ScriptDraw, content: &str) -> TextRenderPlan {
-    let font = &draw.font;
+    let alignment = match &draw.resource {
+        Some(ScriptResource::Text { align, .. }) => *align,
+        _ => 4,
+    };
+    script_text_plan(&draw.font, alignment, content)
+}
+
+fn script_text_plan(font: &ScriptFont, align: i64, content: &str) -> TextRenderPlan {
     let color = rgb_color(font.color.unwrap_or(0xffffff));
     let (outline, shadow) = match font.deco {
         1 | 2 => (
@@ -1517,12 +1578,9 @@ fn text_plan(draw: &ScriptDraw, content: &str) -> TextRenderPlan {
         ),
         _ => ((false, 0.0, color), (false, 0.0, color)),
     };
-    let alignment = match &draw.resource {
-        Some(ScriptResource::Text { align, .. }) => match align % 3 {
-            0 => freya_nle_core::api::TextAlignment::Left,
-            2 => freya_nle_core::api::TextAlignment::Right,
-            _ => freya_nle_core::api::TextAlignment::Center,
-        },
+    let alignment = match align % 3 {
+        0 => freya_nle_core::api::TextAlignment::Left,
+        2 => freya_nle_core::api::TextAlignment::Right,
         _ => freya_nle_core::api::TextAlignment::Center,
     };
     TextRenderPlan {
@@ -1645,6 +1703,36 @@ mod tests {
 
     fn text_rasterizer() -> TextRasterizer {
         TextRasterizer::new()
+    }
+
+    #[test]
+    fn text_load_measures_the_same_visible_texture_it_draws() {
+        let text = text_rasterizer();
+        let plan = script_plan(
+            r#"
+            obj.setfont("Test", 48, 3)
+            assert(obj.load("text", "First\nSecond", 2, 3))
+            local w,h=obj.w,obj.h
+            assert(w>0 and h>0)
+            obj.ox=w/2
+            obj.oy=h/2
+            draw()
+            "#,
+        );
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        let drawn = output.draws.last().unwrap();
+        let frame = text_frame(drawn, &text, 0.0).unwrap();
+        assert_eq!(
+            (output.transform.ox as u32, output.transform.oy as u32),
+            (frame.width / 2, frame.height / 2)
+        );
+
+        let speed_plan = script_plan(
+            r#"obj.setfont("Test", 48); obj.load("text", "abcdef", 2, 2); assert(obj.w>0); obj.ox=obj.w; draw()"#,
+        );
+        let partial = evaluate_script_layer(&speed_plan, Default::default(), &text).unwrap();
+        let partial_frame = text_frame(partial.draws.last().unwrap(), &text, 0.0).unwrap();
+        assert_eq!(partial.transform.ox as u32, partial_frame.width);
     }
 
     #[test]

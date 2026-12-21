@@ -11,7 +11,7 @@ pub use procedural::{ProceduralRasterError, rasterize_procedural_object};
 pub use script::{
     ScriptFrameBuffer, ScriptRasterError, evaluate_script_layer, pixels_for_plan,
     rasterize_animation, rasterize_animation_with_frame, rasterize_script_layer,
-    rasterize_script_object,
+    rasterize_script_object, script_text_measure,
 };
 pub use shape::{ShapeRasterError, rasterize_shape};
 pub use text::{TextRasterError, TextRasterizer, set_emoji_directories};

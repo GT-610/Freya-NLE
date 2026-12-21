@@ -14,6 +14,14 @@ All notable changes to Freya NLE are documented in this file.
   stack.
   - Imported controls keep declared defaults and editable keyframe ranges. Nonzero
     integer checkboxes, including `100`, also work in older saved projects.
+  - Declared `nil` dialog defaults remain nil rather than becoming the string
+    `"nil"`, and `obj.load` with an omitted type treats a single non-keyword
+    string as text, so computed labels and message strings can be drawn.
+    After a text load, `obj.w`/`obj.h` report the measured text texture size in
+    the renderer and preview planning paths, using the current font, speed/time
+    prefix, spacing and decorations. Vertical text (`align >= 9`) still leaves
+    these fields at zero; the size follows Freya's font layout rather than
+    Windows GDI rounding.
   - Scripts can read base coordinates, camera parameters, current trackbars
     and time-sampled transforms including expressions. Supported drawing calls work with or without
     the `obj.` prefix. Preview reports image load success to Lua and accepts
@@ -39,6 +47,16 @@ All notable changes to Freya NLE are documented in this file.
   - Animation effects can change the transform, filter the input, draw or
     edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
+  - Animation effects on one object share Lua globals, loaded modules and a
+    random stream within each frame. Mobject's receiver can read its point,
+    and later scripts can use values computed from pixels or audio. Retrying
+    a read does not advance script counters or random numbers twice.
+    Cached `require` calls look for new modules in the current script's
+    directories. Invalid input or an exhausted Lua budget resets the stack's
+    shared state.
+  - A script can produce up to 4,096 draws and 1,024 effect calls per layer
+    evaluation, leaving room for dense procedural meshes and colour ramps
+    while the instruction budget still bounds each frame.
   - Classic `rand` returns integers including both endpoints. Negative seeds
     share the classic sequence; other seeds use Freya clip IDs.
   - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
     Color, FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
@@ -59,11 +60,12 @@ impl Error for TextRasterError {}
 /// One face's bytes plus the index inside those bytes.
 type FaceBytes = (Arc<[u8]>, u32);
 
+#[derive(Clone)]
 pub struct TextRasterizer {
-    database: Database,
+    database: Rc<Database>,
     /// Bytes of every face a run asked for, so a styled run does not re-read
     /// the same font file for each glyph batch.
-    face_bytes: RefCell<HashMap<ID, FaceBytes>>,
+    face_bytes: Rc<RefCell<HashMap<ID, FaceBytes>>>,
 }
 
 impl TextRasterizer {
@@ -76,9 +78,31 @@ impl TextRasterizer {
         let mut database = Database::new();
         database.load_system_fonts();
         Self {
-            database,
-            face_bytes: RefCell::new(HashMap::new()),
+            database: Rc::new(database),
+            face_bytes: Rc::new(RefCell::new(HashMap::new())),
         }
+    }
+
+    /// Measures the text texture without allocating a pixmap. The dimensions match
+    /// [`Self::rasterize`] for a plain text plan. Styled-run plans are not measured here.
+    pub fn measure(&self, plan: &TextRenderPlan) -> Result<(u32, u32), TextRasterError> {
+        validate_plan(plan)?;
+        if plan.runs_authoritative || plan.runs.len() > 1 {
+            return Err(TextRasterError::InvalidParameters);
+        }
+        let face_id = self
+            .select_face_for(
+                plan.font_family.trim(),
+                plan.bold,
+                plan.italic,
+                &plan.content,
+            )
+            .ok_or(TextRasterError::FontNotFound)?;
+        self.database
+            .with_face_data(face_id, |data, face_index| {
+                plain_text_geometry(plan, data, face_index).map(|geometry| geometry.dimensions)
+            })
+            .ok_or(TextRasterError::InvalidFont)?
     }
 
     /// Rasterizes one evaluated built-in text object into straight-alpha RGBA pixels.
@@ -313,12 +337,22 @@ struct LineLayout {
     spaces: Vec<usize>,
 }
 
-fn rasterize_with_face(
+struct PlainTextGeometry {
+    dimensions: (u32, u32),
+    path: Option<Path>,
+    translate_x: f32,
+    translate_y: f32,
+    shadow_left: f32,
+    shadow_top: f32,
+    base_width: f32,
+    base_height: f32,
+}
+
+fn plain_text_geometry(
     plan: &TextRenderPlan,
-    timestamp_seconds: f64,
     data: &[u8],
     face_index: u32,
-) -> Result<VideoFrame, TextRasterError> {
+) -> Result<PlainTextGeometry, TextRasterError> {
     let face = Face::from_slice(data, face_index).ok_or(TextRasterError::InvalidFont)?;
     // Styled runs take the `rasterize_runs` path in `rasterize`; this stays in
     // charge of plain text so its layout, justification and metrics do not
@@ -464,13 +498,35 @@ fn rasterize_with_face(
 
     let width = raster_width as u32;
     let height = raster_height as u32;
+    let translate_x = shadow_left + outline_padding + background_padding_x - visual_left;
+    let translate_y = shadow_top + outline_padding + background_padding_y - visual_top;
+    Ok(PlainTextGeometry {
+        dimensions: (width, height),
+        path,
+        translate_x,
+        translate_y,
+        shadow_left,
+        shadow_top,
+        base_width,
+        base_height,
+    })
+}
+
+fn rasterize_with_face(
+    plan: &TextRenderPlan,
+    timestamp_seconds: f64,
+    data: &[u8],
+    face_index: u32,
+) -> Result<VideoFrame, TextRasterError> {
+    let geometry = plain_text_geometry(plan, data, face_index)?;
+    let (width, height) = geometry.dimensions;
     let mut pixmap = Pixmap::new(width, height).ok_or(TextRasterError::AllocationFailed)?;
     if plan.background_enabled {
         let background = rounded_rect_path(
-            shadow_left,
-            shadow_top,
-            base_width,
-            base_height,
+            geometry.shadow_left,
+            geometry.shadow_top,
+            geometry.base_width,
+            geometry.base_height,
             plan.background_radius,
         )
         .ok_or(TextRasterError::InvalidPath)?;
@@ -482,9 +538,9 @@ fn rasterize_with_face(
         );
     }
 
-    if let Some(path) = path.as_ref() {
-        let translate_x = shadow_left + outline_padding + background_padding_x - visual_left;
-        let translate_y = shadow_top + outline_padding + background_padding_y - visual_top;
+    if let Some(path) = geometry.path.as_ref() {
+        let translate_x = geometry.translate_x;
+        let translate_y = geometry.translate_y;
         if plan.shadow_enabled {
             let transform = Transform::from_translate(
                 translate_x + plan.shadow_offset_x,
@@ -2120,9 +2176,37 @@ mod tests {
         let mut database = Database::new();
         database.load_font_data(include_bytes!("../../../assets/remixicon.ttf").to_vec());
         TextRasterizer {
-            database,
-            face_bytes: RefCell::new(HashMap::new()),
+            database: Rc::new(database),
+            face_bytes: Rc::new(RefCell::new(HashMap::new())),
         }
+    }
+
+    #[test]
+    fn measure_matches_the_raster_frame_with_padding_shadow_and_empty_text() {
+        let rasterizer = test_rasterizer();
+        let mut plan = plan();
+        for content in ["\u{ea01}\n\u{ea02}", "\u{ea01}\u{ea02}", "", "   "] {
+            plan.content = content.to_owned();
+            match rasterizer.rasterize(&plan, 0.0) {
+                Ok(frame) => {
+                    let measured = rasterizer.measure(&plan).expect("measured");
+                    assert_eq!(measured, (frame.width, frame.height), "{content:?}");
+                }
+                Err(error) => assert_eq!(rasterizer.measure(&plan), Err(error), "{content:?}"),
+            }
+        }
+        let mut styled = plan.clone();
+        styled.runs_authoritative = true;
+        assert_eq!(
+            rasterizer.measure(&styled),
+            Err(TextRasterError::InvalidParameters)
+        );
+        let mut invalid = plan;
+        invalid.font_size = f32::NAN;
+        assert_eq!(
+            rasterizer.measure(&invalid),
+            Err(TextRasterError::InvalidParameters)
+        );
     }
 
     #[test]

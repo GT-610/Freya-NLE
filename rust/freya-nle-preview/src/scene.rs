@@ -7,7 +7,8 @@ use freya_nle_core::api::{
     RenderLayerPlan, SceneRenderPlan,
 };
 use freya_nle_render::{
-    BlendMode, LayerCrop, LayerTransform, NativeRenderDefinition, VisualEffect,
+    BlendMode, LayerCrop, LayerTransform, NativeRenderDefinition, TextRasterizer, VisualEffect,
+    script_text_measure,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +43,8 @@ pub struct PreviewPlanner {
     /// export that plans every frame does not repeat one broken reference
     /// hundreds of times and push the earlier records out of the log window.
     warned_scene_problems: BTreeSet<String>,
+    /// Shared with each scene plan so animation scripts can measure text.
+    text: TextRasterizer,
 }
 
 impl PreviewPlanner {
@@ -67,6 +70,7 @@ impl PreviewPlanner {
             warned_effects: BTreeSet::new(),
             warned_objects: BTreeSet::new(),
             warned_scene_problems: BTreeSet::new(),
+            text: TextRasterizer::new(),
         }
     }
 
@@ -127,6 +131,7 @@ impl PreviewPlanner {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let mut plan = SceneRenderPlan::from_document(document, scene_id).ok()?;
                 plan.set_exporting(self.saving);
+                plan.set_text_measure(script_text_measure(self.text.clone()));
                 Some(entry.insert(plan))
             }
         }
@@ -2216,7 +2221,7 @@ mod tests {
             "obj.draw()",
             "obj.ox=0/0",
             "obj.effect('模糊','aspect',0/0)",
-            "for i=1,128 do effect() end",
+            "for i=1,1025 do effect() end",
         ] {
             let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
             let document = document(json!({
@@ -2298,6 +2303,36 @@ mod tests {
         assert_eq!(transform.x, 34.0);
         assert!((transform.scale_percent - 200.0).abs() < 1e-6);
         assert!((transform.opacity - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_planned_animation_text_load_measures_before_positioning() {
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30.0, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 1,
+                "sceneId": 1,
+                "type": "rect",
+                "start": 0,
+                "duration": 30,
+                "layer": 0,
+                "effects": [
+                    {"id": "rect", "params": {"sizeW": 20, "sizeH": 20}},
+                    {"id": "aviutl_anm_script", "params": {
+                        "scriptBody": "local ok=obj.load('text', 'MM'); assert(ok); assert(obj.w>0, 'w='..obj.w); obj.ox=obj.w; obj.oy=obj.h"
+                    }}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+        // The loaded text becomes an implicit draw, so its position is applied by
+        // the CPU animation pass. Its presence proves the script's asserts saw
+        // measured dimensions during planning.
+        assert!(planned.scene.layers[0].animation.is_some());
     }
 
     #[test]
