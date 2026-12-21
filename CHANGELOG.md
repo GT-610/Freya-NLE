@@ -54,9 +54,12 @@ All notable changes to Freya NLE are documented in this file.
     Cached `require` calls look for new modules in the current script's
     directories. Invalid input or an exhausted Lua budget resets the stack's
     shared state.
-  - A script can produce up to 4,096 draws and 1,024 effect calls per layer
+  - A script can produce up to 16,384 draws and 1,024 effect calls per layer
     evaluation, leaving room for dense procedural meshes and colour ramps
-    while the instruction budget still bounds each frame.
+    while the instruction budget still bounds each frame. Classic has no
+    per-frame draw cap, and a preset that stamps thousands of figures across
+    the scene width (a dense procedural preset draws eight curves) was cut off
+    at the old 4,096 limit and rendered nothing.
   - Classic `rand` returns integers including both endpoints. Negative seeds
     share the classic sequence; other seeds use Freya clip IDs.
   - Classic `发光`/`発光`/`Emission` is the thresholded diffusion filter, with
@@ -83,14 +86,18 @@ All notable changes to Freya NLE are documented in this file.
   - `obj.drawpoly` reads its trailing argument as ExEdit does: a 12-bit
     transparency, so `0` is opaque and `1` is clear. A partial texture
     coordinate list is accepted and leaves the unnamed corners at zero, where
-    it used to fail the evaluation.
+    it used to fail the evaluation. Every argument is read like `lua_tonumber`,
+    so a table or string counts as zero instead of erroring: a script that
+    passes a vertex list records a degenerate quad, and a face with no area
+    paints nothing rather than failing the object's other draws. Classic's
+    rasterizer leaves those pixels untouched for the same reason.
   - Custom objects can apply object-space filters to a loaded image before
     drawing or copying it: blur, mask, noise, edge detection, bevel, sharpen,
     border and border blur, polar transform, raster, resize, expand, image
     loop, mirror, radial blur, clipping, mosaic, inversion, colour correction
     and gradients.
-    These CPU approximations run once per call; small filtered sprites allow up
-    to 4,096 draws per frame. Filters outside that set, non-affine or
+    These CPU approximations run once per call, and the filtered image is reused
+    across the frame's draws. Filters outside that set, non-affine or
     nonzero-depth textured quads and native DLL calls remain unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
@@ -109,6 +116,41 @@ All notable changes to Freya NLE are documented in this file.
   unsupported context (such as a midpoint chain), or exhausted budget falls
   back to native interpolation and preserves the original motion data.
   No AviUtl files are written.
+
+### Known issues
+
+Measured against a reference AviUtl package: 1,034 script entries, 549 evaluate, 311
+report a runtime error and 3 exhaust the instruction allowance. Of the 292
+entries that emit draws, 227 rasterize; the rest are the limits below, each
+verified against the original binaries rather than left as a guess.
+
+- A `obj.drawpoly` face with a non-zero z is refused, so that object keeps only
+  its zero-depth draws (61 entries). ExEdit copies the four (x, y, z) corners
+  into its object and hands them to AviUtl's frame-buffer draw, and the
+  projection happens inside AviUtl. That dispatch is resolved at run time, so
+  the formula is not available statically; Freya's raster has no camera and no
+  perspective texture mapping yet.
+- Lua globals do not span a script file's entries. Classic runs every object
+  that uses one script file in a single Lua state, which is why sections share
+  helpers (`Tools`, `ap21Objects`, `GVA`, the `Bezier_flow` table) and reset
+  them with `if obj.index==0 then ... end`. Freya evaluates each entry on its
+  own, so a section that only uses another section's setup reports nil. This is
+  most of the remaining runtime errors.
+- Native DLL modules are unavailable. `package.loadlib` and the native modules
+  that ship with the corpus cannot be loaded, so scripts that draw only through
+  them produce nothing.
+- Mobject point reads are missing from draw scripts: `obj.getpoint` answers in
+  `.tra` motions but is nil here, so the multi-point presets (Mobject,
+  多锚点贝塞尔) cannot query their points.
+- Some object options are recorded but do not change the 2D picture:
+  `billboard`, `shadow`, `focus_mode` and `setoption("camera_param")` writes,
+  and blend modes 10-15 have no drawing mode to map onto.
+- These entry points are accepted but do nothing: `obj.filter` (a whole-screen
+  effect object), `obj.getfont`, `obj.setcolor`, `obj.setregion`,
+  `obj.multiobject` and `obj.mes`. A filter outside the implemented set is
+  reported as unsupported instead of being approximated.
+- ExEdit2 scripts, Scene and NativeCanvas animations, and animations after a
+  GPU effect stay placeholders.
 
 ## [0.8.3] - 2026-12-07
 

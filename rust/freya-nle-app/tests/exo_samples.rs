@@ -7,7 +7,7 @@
 //!
 //! It is ignored by default because it needs an AviUtl package that is not part of the
 //! repository. Point `AVIUTL_SAMPLES` at the package root (the directory holding
-//! `exedit.auf`) and run:
+//! the ExEdit plugin) and run:
 //!
 //! ```sh
 //! AVIUTL_SAMPLES=/path/to/AviUtl cargo test -p freya-nle-app --test exo_samples \
@@ -15,8 +15,8 @@
 //! ```
 //!
 //! Run the script registration check separately against a package with scripts. The
-//! formula check requires the extended `uf_easing` scripts from the AviUtl CN pack.
-//! Set `AVIUTL_REFERENCE_CN=1` only for the unmodified CN 1.17b corpus to check
+//! formula check requires the extended `uf_easing` scripts from the AviUtl package.
+//! Set `AVIUTL_REFERENCE_CN=1` only for the unmodified reference corpus to check
 //! its named animations and absolute evaluation floors in addition to percentages.
 
 use freya_nle_app::effect_catalog::EffectCatalog;
@@ -297,11 +297,11 @@ fn script_files_parse_and_register_their_entries() {
 
 /// The real Lua exponential formula differs from the native interpolation with the same name.
 #[test]
-#[ignore = "needs the AviUtl_CN package with the extended uf_easing modules"]
+#[ignore = "needs the AviUtl package with the extended uf_easing modules"]
 fn uf_easing_exponential_uses_the_package_module_formula() {
     let root = std::env::var("AVIUTL_SAMPLES")
         .map(PathBuf::from)
-        .expect("set AVIUTL_SAMPLES to the AviUtl_CN package root");
+        .expect("set AVIUTL_SAMPLES to the AviUtl package root");
     assert!(root.join("script/[Undofish]/@uf_easing.tra").is_file());
     let scripts = ScriptCatalog::scan(&root);
     let input = "[exedit]\nrate=20\nscale=1\n[0]\nstart=1\nend=4\nlayer=1\n[0.0]\n_name=図形\n[0.1]\n_name=標準描画\nX=0,100,15@easing_普通@uf_easing,22\n";
@@ -846,7 +846,7 @@ fn frame_animation_plan(name: &str) -> freya_nle_core::api::SceneRenderPlan {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_waveform_uses_pcm_to_move_the_drawn_line() {
     use freya_nle_core::exo::ScriptAudio;
     use freya_nle_media::VideoFrame;
@@ -895,7 +895,7 @@ fn classic_waveform_uses_pcm_to_move_the_drawn_line() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_sand_writes_only_the_screen_and_blends_against_the_backdrop() {
     use freya_nle_core::exo::ScriptPixels;
     use freya_nle_media::VideoFrame;
@@ -952,7 +952,7 @@ fn classic_sand_writes_only_the_screen_and_blends_against_the_backdrop() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
     use freya_nle_core::exo::ScriptPixels;
     use freya_nle_media::VideoFrame;
@@ -997,7 +997,7 @@ fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_depth_effect_uses_the_default_view_without_enabling_a_camera() {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
@@ -1046,7 +1046,7 @@ fn classic_depth_effect_uses_the_default_view_without_enabling_a_camera() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_radial_fade_expands_midway_and_stops_after_the_entrance() {
     use freya_nle_media::VideoFrame;
     use freya_nle_render::{TextRasterizer, rasterize_animation};
@@ -1099,7 +1099,7 @@ fn classic_radial_fade_expands_midway_and_stops_after_the_entrance() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_ta_easing_uses_the_builtin_curve_without_a_settings_file() {
     use freya_nle_media::VideoFrame;
     use freya_nle_render::{TextRasterizer, rasterize_animation};
@@ -1151,7 +1151,7 @@ fn classic_ta_easing_uses_the_builtin_curve_without_a_settings_file() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_fill_uses_the_default_or_saved_color() {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
@@ -1198,7 +1198,7 @@ fn classic_fill_uses_the_default_or_saved_color() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_flare_preserves_three_draws_and_two_distinct_blur_passes() {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
@@ -1312,7 +1312,7 @@ fn mobject_stack(middle: Option<&str>) -> freya_nle_core::api::SceneRenderPlan {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_mobject_entries_share_coordinates_in_a_stack() {
     let mut planner = mobject_stack(None);
     // The installed receiver reads the point entry's global coordinate. At
@@ -1321,7 +1321,7 @@ fn classic_mobject_entries_share_coordinates_in_a_stack() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_mobject_receiver_reads_its_point_across_a_waveform_retry() {
     use freya_nle_core::exo::ScriptAudio;
     use freya_nle_media::VideoFrame;
@@ -1358,7 +1358,7 @@ fn classic_mobject_receiver_reads_its_point_across_a_waveform_retry() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_blinds_emit_four_ordered_negative_width_cuts() {
     let root = std::env::var("AVIUTL_SAMPLES").unwrap();
     let scripts = ScriptCatalog::scan_with_classic_encoding(
@@ -1408,7 +1408,7 @@ fn classic_blinds_emit_four_ordered_negative_width_cuts() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_convex_polygon_cuts_each_edge_at_the_object_section_vertices() {
     use freya_nle_core::exo::{ScriptBufferTransfer, ScriptFilter, TextEncoding};
     use freya_nle_render::{TextRasterizer, rasterize_script_object};
@@ -1514,7 +1514,7 @@ fn classic_convex_polygon_cuts_each_edge_at_the_object_section_vertices() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_rounded_line_writes_a_sized_temp_canvas_and_presents_it() {
     use freya_nle_core::exo::{ScriptDrawTarget, TextEncoding};
     use freya_nle_render::{TextRasterizer, evaluate_script_layer, rasterize_script_object};
@@ -1571,7 +1571,7 @@ fn classic_rounded_line_writes_a_sized_temp_canvas_and_presents_it() {
 }
 
 #[test]
-#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+#[ignore = "needs the classic reference package; set AVIUTL_SAMPLES to its root"]
 fn classic_snow_imports_filters_one_sprite_and_renders_repeatable_frames() {
     use freya_nle_core::exo::{ScriptBufferTransfer, TextEncoding};
     use freya_nle_render::{TextRasterizer, evaluate_script_layer, rasterize_script_object};
