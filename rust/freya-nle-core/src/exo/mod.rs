@@ -30,8 +30,9 @@ pub use draw::{
     ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest, ScriptBufferTransfer,
     ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget, ScriptDrawContext, ScriptDrawError,
     ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall, ScriptEffectValue, ScriptFont,
-    ScriptOptions, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform, Yc as ScriptYc,
-    evaluate_script_animation, evaluate_script_animation_with_size, evaluate_script_draw,
+    ScriptMovie, ScriptOptions, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
+    Yc as ScriptYc, evaluate_script_animation, evaluate_script_animation_with_size,
+    evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
 pub use filter::{

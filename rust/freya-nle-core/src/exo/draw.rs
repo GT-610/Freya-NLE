@@ -46,9 +46,11 @@ use std::sync::Arc;
 
 mod audio;
 mod frame;
+mod movie;
 mod pixel;
 mod vibration;
 pub use audio::ScriptAudio;
+pub use movie::ScriptMovie;
 pub use pixel::{Pixel, Yc};
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
@@ -94,6 +96,7 @@ pub struct ScriptDrawBudget {
     image_decoder: Option<ImageDecoder>,
     audio: std::cell::OnceCell<audio::Block>,
     audio_files: Option<audio::Files>,
+    movies: Option<movie::Files>,
 }
 
 impl Default for ScriptDrawBudget {
@@ -115,6 +118,7 @@ impl ScriptDrawBudget {
             image_decoder: None,
             audio: Default::default(),
             audio_files: None,
+            movies: None,
         }
     }
 
@@ -129,6 +133,15 @@ impl ScriptDrawBudget {
         decoder: fn(&Path, i32, f64) -> Option<ScriptAudio>,
     ) -> Self {
         self.audio_files = Some(audio::Files::new(decoder));
+        self
+    }
+
+    /// Supply frames for `obj.load("movie", …)` from the raster worker.
+    pub fn with_movie_decoder(
+        mut self,
+        decoder: fn(&Path, f64, bool) -> Option<ScriptMovie>,
+    ) -> Self {
+        self.movies = Some(movie::Files::new(decoder));
         self
     }
 
@@ -995,6 +1008,10 @@ fn run_frame(
         let value = vm.create_userdata(files.clone());
         set_table_field(vm, state, "audio_files", value).map_err(|e| runtime_error(vm, &e))?;
     }
+    if let Some(movies) = &host.movies {
+        let value = vm.create_userdata(movies.clone());
+        set_table_field(vm, state, "movie_files", value).map_err(|e| runtime_error(vm, &e))?;
+    }
     if let Some(decoder) = host.image_decoder {
         let value = vm.create_userdata(decoder);
         set_table_field(vm, state, "decoder", value).map_err(|e| runtime_error(vm, &e))?;
@@ -1240,6 +1257,7 @@ fn build_obj_table(
             state_arg,
             Value::Int(context.screen.0.into()),
             Value::Int(context.screen.1.into()),
+            Value::Float(context.time()),
         ]),
     );
     let draw = vm.native_with(draw, Box::new([state_arg]));
@@ -1798,6 +1816,51 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             };
             set_table_field(vm, state, "resource", resource)?;
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
+        }
+        b"movie" => {
+            let obj = obj_table(vm, state)?;
+            set_table_field(vm, state, "resource", Value::Nil)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            let Value::Str(raw) = vm.nat_arg(function, arguments, 1) else {
+                return Ok(0);
+            };
+            let Some(path) = local_media_path(vm, state, raw.as_bytes())? else {
+                return Ok(0);
+            };
+            let time = if arguments > 2 {
+                number_arg(vm, function, arguments, 2).unwrap_or(0.0)
+            } else {
+                match vm.nat_upval(function, 3) {
+                    Value::Float(time) => time,
+                    _ => 0.0,
+                }
+            };
+            let alpha = if arguments > 3 {
+                match vm.nat_arg(function, arguments, 3) {
+                    Value::Bool(value) => value,
+                    Value::Int(value) => value != 0,
+                    Value::Float(value) => value != 0.0,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let Value::Userdata(files) = field(vm, state, "movie_files") else {
+                return Err(need_media(vm, state));
+            };
+            let files = files
+                .downcast::<movie::Files>()
+                .expect("host movie decoder");
+            let Some(movie) = files.clone().read(vm, path, time, alpha)? else {
+                return Ok(0);
+            };
+            let data = PixelData::shared(vm, state, Arc::clone(&movie.pixels));
+            let resource = pixel_resource(vm, data);
+            set_table_field(vm, state, "resource", resource)?;
+            set_table_field(vm, obj, "w", Value::Int(movie.pixels.width))?;
+            set_table_field(vm, obj, "h", Value::Int(movie.pixels.height))?;
+            Ok(vm.nat_return(function, &[Value::Float(movie.duration)]))
         }
         b"text" => {
             let text = string_arg(vm, function, arguments, 1)
@@ -5942,6 +6005,76 @@ mod tests {
         assert!(budget.supply_audio(audio.clone()));
         assert!(!budget.supply_audio(audio));
         evaluate_script_draw(body, &context(), &budget).unwrap();
+    }
+
+    #[test]
+    fn movie_loads_by_object_time_caches_frames_and_rejects_bad_arguments() {
+        use std::sync::Mutex;
+        static CALLS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+        CALLS.lock().unwrap().clear();
+        let mut ctx = context();
+        ctx.frame = 6;
+        ctx.fps = 30.0;
+        ctx.module_dir = Some(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let body = r#"
+            assert(obj.w==0 and obj.h==0, "initial dimensions")
+            local duration=obj.load("movie","Cargo.toml")
+            assert(duration==1.25 and obj.w==2 and obj.h==1, "duration and dimensions")
+            assert(getpixel(0,0)==0x0a141e, "first frame color")
+            local data=getpixeldata(); assert(data[4]==255 and data[8]==255, "opaque default")
+            data[1]=99; assert(getpixel(0,0)==0x0a141e, "view does not mutate object")
+            putpixeldata(data); assert(getpixel(0,0)==0x63141e, "placed pixels")
+            assert(obj.load("movie","Cargo.toml")==1.25, "cached duration")
+            assert(getpixel(0,0)==0x0a141e, "cache keeps original pixels")
+            assert(obj.load("movie","Cargo.toml",0.55,1)==1.25, "explicit time")
+            local view=getpixeldata(); assert(view[4]==77, "alpha flag true")
+            assert(obj.load("movie","Cargo.toml",0.55,1)==1.25, "repeat time alpha")
+            assert(obj.load("movie","Cargo.toml",0.55,0)==1.25, "alpha toggled")
+            local view=getpixeldata(); assert(view[4]==255, "alpha flag false")
+            assert(select('#',obj.load("movie","src/lib.rs",0.55))==0, "failed decode")
+            assert(obj.w==0 and obj.h==0, "failure clears image")
+            local old=obj.w
+            assert(select('#',obj.load("movie","absent.avi"))==0 and obj.w==old, "absent path")
+            assert(select('#',obj.load("movie",nil))==0 and obj.w==0, "missing path")
+        "#;
+        assert_eq!(
+            evaluate_script_draw(body, &ctx, &ScriptDrawBudget::default()),
+            Err(ScriptDrawError::NeedsMedia)
+        );
+        let budget = ScriptDrawBudget::default().with_movie_decoder(|path, time, alpha| {
+            if path.ends_with("lib.rs") {
+                return None;
+            }
+            assert!(path.ends_with("Cargo.toml"));
+            CALLS.lock().unwrap().push((time.to_bits(), alpha));
+            let alpha = if alpha { 77 } else { 255 };
+            Some(ScriptMovie {
+                pixels: Arc::new(ScriptPixels {
+                    width: 2,
+                    height: 1,
+                    rgba: vec![10, 20, 30, alpha, 40, 50, 60, alpha],
+                }),
+                duration: 1.25,
+            })
+        });
+        evaluate_script_draw(body, &ctx, &budget).unwrap();
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [
+                (0.2_f64.to_bits(), false),
+                (0.55_f64.to_bits(), true),
+                (0.55_f64.to_bits(), false)
+            ]
+        );
+        // Omitting the time argument selects the object's time.
+        ctx.frame = 12;
+        evaluate_script_draw(
+            "assert(obj.load('movie','Cargo.toml')==1.25)",
+            &ctx,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(CALLS.lock().unwrap().last().unwrap().0, 0.4_f64.to_bits());
     }
 
     #[test]

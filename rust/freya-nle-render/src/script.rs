@@ -17,8 +17,8 @@ use freya_nle_core::api::ScriptRenderPlan;
 use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
     ScriptAudio, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
-    ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptPixels, ScriptQuad,
-    ScriptResource, ScriptTransform,
+    ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptMovie, ScriptPixels,
+    ScriptQuad, ScriptResource, ScriptTransform,
 };
 use freya_nle_media::VideoFrame;
 use std::collections::BTreeMap;
@@ -652,10 +652,49 @@ fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio>
     ScriptAudio::from_stereo(rate, &block.samples)
 }
 
+fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovie> {
+    let mut decoder = freya_nle_media::VideoDecoder::open_local(path).ok()?;
+    let (width, height) = decoder.dimensions();
+    let bytes = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    let bytes = bytes.checked_mul(4)?;
+    if width == 0
+        || height == 0
+        || i64::from(width) > freya_nle_core::exo::MAX_SCRIPT_DIMENSION
+        || i64::from(height) > freya_nle_core::exo::MAX_SCRIPT_DIMENSION
+        || bytes > ScriptMovie::MAX_BYTES
+    {
+        return None;
+    }
+    let duration = decoder.duration_seconds()?;
+    let frame = decoder.decode_nearest(time).ok()?;
+    if (frame.width, frame.height) != (width, height) || frame.rgba.len() != bytes {
+        return None;
+    }
+    let mut rgba = frame.rgba;
+    if !alpha {
+        // The default classic mode returns an opaque picture even for a
+        // source that carries transparency. With alpha, keep decoded RGBA.
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+    }
+    Some(ScriptMovie {
+        pixels: Arc::new(ScriptPixels {
+            width: width.into(),
+            height: height.into(),
+            rgba,
+        }),
+        duration,
+    })
+}
+
 fn with_media(budget: ScriptDrawBudget) -> ScriptDrawBudget {
     budget
         .with_image_decoder(decode_script_image)
         .with_audio_decoder(decode_script_audio)
+        .with_movie_decoder(decode_script_movie)
 }
 
 /// Resolve object pixel requests within the original layer's instruction budget.
