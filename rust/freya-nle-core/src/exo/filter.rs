@@ -1,6 +1,7 @@
 //! Named filters applied to the current script image. Lua uses display units,
 //! not the fixed-point integers found in serialized trackbars.
 
+use super::globals::lua_integer;
 use super::mapping::{FilterMapping, filter_mapping};
 
 // Script-only operations have no editable catalogue entry. Do not advertise
@@ -211,6 +212,88 @@ impl ScriptRgbSplit {
     }
 }
 
+/// Object glow uses tenths of a percent for intensity and threshold, but
+/// whole pixels for diffusion. The colour and its enable flag are independent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptGlow {
+    pub intensity: u32,
+    pub radius: u32,
+    pub threshold: u32,
+    pub speed: u32,
+    pub color: u32,
+    pub no_color: bool,
+    pub fixed: bool,
+}
+
+impl Default for ScriptGlow {
+    fn default() -> Self {
+        Self {
+            intensity: 1000,
+            radius: 250,
+            threshold: 800,
+            speed: 0,
+            color: 0xffffff,
+            no_color: true,
+            fixed: false,
+        }
+    }
+}
+
+impl ScriptGlow {
+    fn set(&mut self, param: &str, value: f64) -> bool {
+        let percent = || (value.clamp(0.0, 200.0) * 10.0) as u32;
+        let integer = value.round_ties_even();
+        match param {
+            "intensity" | "強度" | "strength" => self.intensity = percent(),
+            "threshold" | "閾値" => self.threshold = percent(),
+            "radius" | "扩散" | "拡散度" => self.radius = integer.clamp(10.0, 2000.0) as u32,
+            "扩散速度" | "拡散速度" | "speed" => {
+                self.speed = integer.clamp(0.0, 60.0) as u32
+            }
+            "固定大小" | "サイズ固定" | "fixed" => self.fixed = integer != 0.0,
+            "color" => self.color = integer as i64 as u32 & 0xffffff,
+            "no_color" => self.no_color = (integer as i64 & 1) != 0,
+            // The colour picker is a button, not the packed RGB value.
+            "光线颜色" | "光色" => (),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The object filter extends each side along rays from an integer centre.
+/// Keep the host screen dimensions here so layout and rasterization apply
+/// the same limits even when the script overwrites obj.screen_w/h.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptRadialBlur {
+    /// Tenths of a percent, 0..=750.
+    pub strength: u32,
+    pub center: [i32; 2],
+    pub fixed: bool,
+    pub screen: [u32; 2],
+}
+
+impl ScriptRadialBlur {
+    /// Margins before and after the original image on each axis. Classic
+    /// trims the larger margin first, breaking ties on the trailing side.
+    pub fn margins(self, width: u32, height: u32) -> [(u32, u32); 2] {
+        let max = super::MAX_SCRIPT_DIMENSION as u32;
+        if self.fixed || width == 0 || height == 0 || width.max(height) > max {
+            return [(0, 0); 2];
+        }
+        let strength = self.strength.min(750);
+        let extend = |distance: i32| distance.max(0) as u32 * strength / (1000 - strength);
+        std::array::from_fn(|axis| {
+            let size = [width, height][axis];
+            let c = (size / 2) as i32 + self.center[axis].clamp(-2000, 2000);
+            let (before, after) = (extend(c), extend(size as i32 - c));
+            let room = (max - size).min(size.saturating_add(self.screen[axis]));
+            let before = before.min(room.div_ceil(2).max(room.saturating_sub(after)));
+            (before, after.min(room - before))
+        })
+    }
+}
+
 /// Script gradients use offsets in pixels, not normalized catalogue positions.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptGradient {
@@ -322,6 +405,8 @@ pub enum ScriptFilter {
         nearest: bool,
     },
     RgbSplit(ScriptRgbSplit),
+    Glow(ScriptGlow),
+    RadialBlur(ScriptRadialBlur),
     DirectionalBlur {
         radius: u32,
         angle: f32,
@@ -385,6 +470,7 @@ pub enum ScriptFilter {
     },
     Mosaic {
         size: u32,
+        tile: bool,
     },
     Invert {
         flip_x: bool,
@@ -402,7 +488,7 @@ pub enum ScriptFilter {
 }
 
 impl ScriptFilter {
-    pub(super) fn new(id: &str, time: f64) -> Option<Self> {
+    pub(super) fn new(id: &str, time: f64, screen: [u32; 2]) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
             "aviutl_mask" => Self::Mask(ScriptMask::default()),
@@ -471,6 +557,13 @@ impl ScriptFilter {
                 angle: 50.0,
                 fixed: false,
             },
+            "glow" => Self::Glow(ScriptGlow::default()),
+            "radial_blur" => Self::RadialBlur(ScriptRadialBlur {
+                strength: 200,
+                center: [0; 2],
+                fixed: false,
+                screen,
+            }),
             "luminance_key" => Self::LumaKey {
                 threshold: 2048,
                 feather: 512,
@@ -521,7 +614,10 @@ impl ScriptFilter {
                 right: 0,
                 bottom: 0,
             },
-            "mosaic" => Self::Mosaic { size: 10 },
+            "mosaic" => Self::Mosaic {
+                size: 12,
+                tile: false,
+            },
             "aviutl_invert" => Self::Invert {
                 flip_x: false,
                 flip_y: false,
@@ -533,7 +629,7 @@ impl ScriptFilter {
                 center: [0.0; 2],
                 angle: 0.0,
                 width: 0.0,
-                blur: 0.0,
+                blur: 1.0,
             },
             _ => return None,
         })
@@ -566,11 +662,20 @@ impl ScriptFilter {
                     .map(|(_, name)| *name)
             })
             .unwrap_or(key);
+        // Only accept non-finite parameters on tracks whose classic integer
+        // conversions are modelled below, never on flags or unrelated filters.
+        if !(value as f32).is_finite()
+            && !matches!(self, Self::DiagonalClip { .. })
+            && !matches!((&*self, param), (Self::Mosaic { .. }, "size"))
+        {
+            return false;
+        }
         match (self, param) {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
             (Self::Noise(n), name) => return n.set(name, value, frame),
+            (Self::Glow(g), name) => return g.set(name, value),
             (Self::EdgeDetection { gain, .. }, "strength") => {
                 *gain = (value.clamp(0.0, 1000.0) * 10.0) as i32 * 4096 / 1000
             }
@@ -718,6 +823,16 @@ impl ScriptFilter {
             (Self::DirectionalBlur { angle, .. }, "angle") => {
                 *angle = ((value.clamp(-3600.0, 3600.0) * 10.0).round() / 10.0) as f32
             }
+            (Self::RadialBlur(r), "strength" | "range") => {
+                r.strength = (value.clamp(0.0, 75.0) * 10.0) as u32
+            }
+            (Self::RadialBlur(r), "x" | "y") => {
+                r.center[usize::from(param == "y")] =
+                    value.round_ties_even().clamp(-2000.0, 2000.0) as i32
+            }
+            (Self::RadialBlur(r), "固定大小" | "サイズ固定" | "fixed") => {
+                r.fixed = value.round_ties_even() != 0.0
+            }
             (Self::LumaKey { threshold, .. }, "threshold") => {
                 *threshold = value.clamp(-4096.0, 8192.0) as i32
             }
@@ -799,17 +914,36 @@ impl ScriptFilter {
             (Self::Clip { top, .. }, "top") => *top = value as u32,
             (Self::Clip { right, .. }, "right") => *right = value as u32,
             (Self::Clip { bottom, .. }, "bottom") => *bottom = value as u32,
-            (Self::Mosaic { size }, "size") => *size = (value as u32).max(1),
+            (Self::Mosaic { size, .. }, "size") => *size = lua_integer(value).clamp(1, 2000) as u32,
+            (Self::Mosaic { tile, .. }, "瓷砖风格" | "タイル風" | "tile") => {
+                *tile = value.round_ties_even() != 0.0
+            }
             (Self::Invert { flip_x, .. }, "flipX") => *flip_x = value != 0.0,
             (Self::Invert { flip_y, .. }, "flipY") => *flip_y = value != 0.0,
             (Self::Invert { luma, .. }, "luma") => *luma = value != 0.0,
             (Self::Invert { chroma, .. }, "chroma") => *chroma = value != 0.0,
             (Self::Invert { alpha, .. }, "alpha") => *alpha = value != 0.0,
-            (Self::DiagonalClip { center, .. }, "centerX") => center[0] = value as f32,
-            (Self::DiagonalClip { center, .. }, "centerY") => center[1] = value as f32,
-            (Self::DiagonalClip { angle, .. }, "angle") => *angle = (value % 360.0) as f32,
-            (Self::DiagonalClip { width, .. }, "width") => *width = value as f32,
-            (Self::DiagonalClip { blur, .. }, "blur") => *blur = value.max(0.0) as f32,
+            (Self::DiagonalClip { center, .. }, "centerX" | "centerY") => {
+                center[usize::from(param == "centerY")] =
+                    lua_integer(value).clamp(-2000, 2000) as f32
+            }
+            (Self::DiagonalClip { angle, .. }, "angle") => {
+                // Scaled tracks use a truncating 64-bit FISTP and retain its
+                // low 32 bits (zero for the indefinite result), not lua_tointeger.
+                let scaled = value * 10.0;
+                let tenths = if (i64::MIN as f64..-(i64::MIN as f64)).contains(&scaled) {
+                    scaled as i64 as i32
+                } else {
+                    0
+                };
+                *angle = tenths.clamp(-36000, 36000) as f32 / 10.0;
+            }
+            (Self::DiagonalClip { width, .. }, "width") => {
+                *width = lua_integer(value).clamp(-2000, 2000) as f32
+            }
+            (Self::DiagonalClip { blur, .. }, "blur") => {
+                *blur = lua_integer(value).clamp(0, 2000) as f32
+            }
             _ => return false,
         }
         true
@@ -862,6 +996,7 @@ impl ScriptFilter {
         }
         let diff = |a: u32, b: u32| (f64::from(a) - f64::from(b)) * 0.5;
         match self {
+            Self::RadialBlur(r) => r.margins(width, height).map(|(a, b)| diff(a, b)),
             Self::Mirror {
                 direction,
                 move_center: false,
@@ -1030,6 +1165,10 @@ impl ScriptFilter {
             Self::RgbSplit(split) => {
                 let [x, y] = split.displacement().map(i32::unsigned_abs);
                 (width.saturating_add(2 * x), height.saturating_add(2 * y))
+            }
+            Self::RadialBlur(r) => {
+                let [(l, right), (t, bottom)] = r.margins(width, height);
+                (width + l + right, height + t + bottom)
             }
             Self::DirectionalBlur {
                 radius,

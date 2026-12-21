@@ -110,14 +110,16 @@ pub(super) fn number(
 /// The bundled Lua 5.1 `luaL_checkinteger` uses a signed 32-bit x87 FISTP,
 /// not a truncating C cast.
 fn integer(vm: &mut Vm, function: u32, arguments: u32, index: u32) -> Result<i32, LuaError> {
-    let n = number(vm, function, arguments, index)?.round_ties_even();
-    Ok(
-        if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
-            n as i32
-        } else {
-            i32::MIN
-        },
-    )
+    number(vm, function, arguments, index).map(lua_integer)
+}
+
+pub(super) fn lua_integer(value: f64) -> i32 {
+    let n = value.round_ties_even();
+    if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
+        n as i32
+    } else {
+        i32::MIN
+    }
 }
 
 fn bitwise(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {

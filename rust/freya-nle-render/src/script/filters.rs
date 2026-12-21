@@ -6,9 +6,12 @@ use freya_nle_core::exo::{ScriptFilter, ScriptPixel, ScriptYc};
 
 mod bevel;
 mod edges;
+mod glow;
 mod mask;
+mod mosaic;
 mod noise;
 mod polar;
+mod radial;
 mod raster;
 mod sharpen;
 
@@ -34,7 +37,12 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
+        ScriptFilter::Mosaic { size: 0..=1, .. } => return Ok(Some(image)),
         ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::Glow(g) if g.intensity == 0 => return Ok(Some(image)),
+        ScriptFilter::Glow(_) => glow::scratch_bytes(w as usize, h as usize),
+        ScriptFilter::RadialBlur(r) if r.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::RadialBlur(_) => bytes + image.data().len() / 4 * size_of::<ScriptYc>(),
         ScriptFilter::EdgeDetection { gain: 0, .. } => 0,
         ScriptFilter::EdgeDetection { .. } => edges::scratch_bytes(w, h),
         ScriptFilter::Bevel { width, height, .. } if width == 0 || height == 0 || w.min(h) < 2 => {
@@ -94,8 +102,14 @@ pub(super) fn apply(
     if image.data().len() + extra > available {
         return Err(ScriptRasterError::BufferBudget);
     }
+    // Glow revisits both axes for all six levels, reusing the same planes.
+    let cost = if matches!(filter, ScriptFilter::Glow(_)) {
+        bytes * 12
+    } else {
+        bytes
+    };
     *work = work
-        .checked_sub(extra.max(bytes))
+        .checked_sub(extra.max(cost))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
         ScriptFilter::QuarterTurns(turns @ (1 | 3)) => {
@@ -149,6 +163,12 @@ pub(super) fn apply(
         } => {
             let mut dest = new_buffer(w, h, bytes)?;
             polar::project(&image, &mut dest, inner.min(2000), angle, spiral, work)?;
+            image = dest;
+        }
+        ScriptFilter::Glow(g) => glow::apply(&mut image, g),
+        ScriptFilter::RadialBlur(r) => {
+            let mut dest = new_buffer(w, h, bytes)?;
+            radial::apply(&image, &mut dest, r, work)?;
             image = dest;
         }
         ScriptFilter::ImageLoop { offset: [x, y], .. } => {
@@ -410,29 +430,29 @@ pub(super) fn apply(
             width,
             blur,
         } => {
-            let [nx, ny] = ScriptFilter::clip_normal(angle);
-            let x0 = 0.5 - w as f32 * 0.5 - center[0];
-            let y0 = 0.5 - h as f32 * 0.5 - center[1];
-            for (y, row) in image
-                .data_mut()
-                .chunks_exact_mut(4 * w as usize)
-                .enumerate()
-            {
-                let dy = (y0 + y as f32) * ny;
-                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let d = (x0 + x as f32) * nx + dy;
-                    let edge = if width == 0.0 {
-                        d
-                    } else {
-                        width.signum() * (width.abs() * 0.5 - d.abs())
+            let ([nx, ny], span) = crate::effects::diagonal_kernel(angle, blur);
+            let divisor = (span + 255) >> 8;
+            let [cx, cy] = center.map(|v| v.clamp(-2000.0, 2000.0) as i32);
+            let x0 = (w / 2) as i32 + cx;
+            let y0 = (h / 2) as i32 + cy;
+            let half = (width.clamp(-2000.0, 2000.0) as i32) << 15;
+            let pixels = image.data_mut().as_chunks_mut::<4>().0;
+            for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
+                let dy = (y as i32 - y0) * ny;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let d = (x as i32 - x0) * nx + dy;
+                    // Only the half-plane centres its feather on the line.
+                    // Both band modes fade inward from the retained side.
+                    let edge = match half {
+                        0 => d + span / 2,
+                        1.. => half - d.abs(),
+                        _ => d.abs() + half,
                     };
-                    let coverage = if blur > 0.0 {
-                        (0.5 + edge / blur).clamp(0.0, 1.0)
-                    } else {
-                        f32::from(edge >= 0.0)
-                    };
-                    for channel in pixel {
-                        *channel = (f32::from(*channel) * coverage).round() as u8;
+                    if edge <= 0 {
+                        *pixel = [0; 4];
+                    } else if edge < span {
+                        let phase = (edge * 16 / divisor) as usize;
+                        reduce_alpha(pixel, (alpha12(pixel) * FEATHER[phase]) >> 12);
                     }
                 }
             }
@@ -471,32 +491,7 @@ pub(super) fn apply(
             copy_rows(&image, &mut dest, (left, top), (0, 0), (w, h));
             image = dest;
         }
-        ScriptFilter::Mosaic { size } => {
-            let step = size.clamp(1, w.max(h));
-            for y in (0..h).step_by(step as usize) {
-                for x in (0..w).step_by(step as usize) {
-                    let right = (x + step).min(w);
-                    let bottom = (y + step).min(h);
-                    let count = u64::from((right - x) * (bottom - y));
-                    let mut sum = [0u64; 4];
-                    let row = |j| ((j * w + x) * 4) as usize..((j * w + right) * 4) as usize;
-                    for j in y..bottom {
-                        for pixel in image.data()[row(j)].as_chunks::<4>().0 {
-                            for c in 0..4 {
-                                sum[c] += u64::from(pixel[c]);
-                            }
-                        }
-                    }
-                    let average = sum.map(|v| ((v + count / 2) / count) as u8);
-                    for j in y..bottom {
-                        image.data_mut()[row(j)]
-                            .as_chunks_mut::<4>()
-                            .0
-                            .fill(average);
-                    }
-                }
-            }
-        }
+        ScriptFilter::Mosaic { size, tile } => mosaic::apply(&mut image, size, tile),
         ScriptFilter::BorderBlur {
             radius,
             aspect,
@@ -550,6 +545,12 @@ fn straight_yc([r, g, b, a]: [u8; 4]) -> ScriptYc {
 fn weighted_yc([y, cb, cr, a]: ScriptYc) -> ScriptYc {
     let [y, cb, cr] = [y, cb, cr].map(|v| ((i32::from(v) * i32::from(a)) >> 12) as i16);
     [y, cb, cr, a]
+}
+
+fn premultiplied_yc(yc: ScriptYc) -> [u8; 4] {
+    let [r, g, b, a] = ScriptPixel::Yc(yc).rgba();
+    let [r, g, b] = [r, g, b].map(|v| ((u32::from(v) * u32::from(a) + 127) / 255) as u8);
+    [r, g, b, a]
 }
 
 fn replace_color(p: &mut [u8; 4], yc: ScriptYc) {
@@ -617,6 +618,13 @@ fn reduce_alpha(p: &mut [u8; 4], coverage: u32) {
     }
 }
 
+static FEATHER: std::sync::LazyLock<[u32; 4097]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|phase| {
+        let angle = phase as f64 * std::f64::consts::PI / 4096.0;
+        (2048.0 * (1.0 - angle.cos())) as u32
+    })
+});
+
 fn feather_rectangle(pixels: &mut [[u8; 4]], w: usize, rx: usize, ry: usize) {
     // ExEdit tabulates a half cosine in 12-bit steps. Combine the horizontal
     // and vertical losses as a distance, not a product of two opacities.
@@ -625,8 +633,7 @@ fn feather_rectangle(pixels: &mut [[u8; 4]], w: usize, rx: usize, ry: usize) {
             return 0;
         }
         let phase = 4096 - (r + 1 + d) * 4096 / (2 * r + 1);
-        let angle = phase as f64 * std::f64::consts::PI / 4096.0;
-        (2048.0 * (1.0 - angle.cos())) as u32
+        FEATHER[phase]
     };
     let horizontal: Vec<_> = (0..rx).map(|x| loss(rx, x)).collect();
     let h = pixels.len() / w;

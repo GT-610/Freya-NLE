@@ -1065,9 +1065,9 @@ mod tests {
         assert!(preview[hole..hole + 3].iter().all(|&v| v < 20));
         // The final frame flips the already feathered layer vertically.
         let green = |y: usize| preview[((63 - y) * 64 + 32) * 4 + 1];
-        // Readback includes the opaque compositor background (green = 0.017).
-        for (row, coverage) in (37..=42).zip([1.0f32, 0.875, 0.625, 0.375, 0.125, 0.0]) {
-            let expected = (255.0 * (coverage + (1.0 - coverage) * 0.017)).round() as u8;
+        // Blur 4 spans five rows centred on y=40. The half-cosine table
+        // yields alpha bytes 249,202,127,52,6 over the opaque green=0.017.
+        for (row, expected) in (37..=43).zip([255, 249, 203, 129, 55, 10, 4]) {
             assert!(
                 green(row).abs_diff(expected) <= 1,
                 "row {row}: {}",

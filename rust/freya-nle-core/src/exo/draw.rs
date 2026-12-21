@@ -45,6 +45,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod pixel;
+mod vibration;
 pub use pixel::{Pixel, Yc};
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
@@ -410,13 +411,15 @@ impl ScriptCamera {
     }
 }
 
-/// Immutable filter list shared by the object's scripts, before any of them
-/// expand to render passes. Enabled indices address the same list.
+/// Immutable object metadata shared by the scripts before any filters expand
+/// to render passes. Enabled indices address the same list.
 #[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct ScriptStack {
     pub names: Vec<String>,
     pub enabled: Vec<usize>,
     pub positions: Vec<usize>,
+    /// Clip-relative section starts, excluding frame zero and the end sentinel.
+    pub midpoints: Arc<[i32]>,
 }
 
 /// A standalone script has no neighbouring filters.
@@ -738,6 +741,8 @@ pub enum ScriptBufferTransfer {
         destination: Arc<str>,
         resource: Option<ScriptResource>,
     },
+    /// Draw into a transparent screen-sized object, not the composited frame.
+    ProjectObject(ScriptTransform),
     /// Mutate the private object buffer once, between the surrounding draws.
     FilterObject(ScriptFilter),
 }
@@ -802,26 +807,43 @@ pub fn evaluate_script_draw(
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, None, None)
+    evaluate(body, context, budget, Input::Custom)
 }
 
-/// Unlike a custom object, an animation starts with the clip's existing image.
+/// Plan an animation before the clip's image dimensions are known. A script
+/// that reads them requests the decoded object, just like a pixel read.
 pub fn evaluate_script_animation(
     body: &str,
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    evaluate(body, context, budget, Some((0, 0)), None)
+    evaluate(body, context, budget, Input::Animation(None))
+}
+
+/// Plan against the logical object size, excluding transparent raster padding.
+/// An explicit (0, 0) represents an empty object, not an unmeasured one.
+pub fn evaluate_script_animation_with_size(
+    body: &str,
+    context: &ScriptDrawContext<'_>,
+    budget: &ScriptDrawBudget,
+    size: (u32, u32),
+) -> Result<ScriptDrawOutput, ScriptDrawError> {
+    evaluate(body, context, budget, Input::Animation(Some(size)))
+}
+
+pub(crate) enum Input {
+    Custom,
+    Animation(Option<(u32, u32)>),
+    Decoded(Arc<ScriptPixels>),
 }
 
 pub(crate) fn evaluate(
     body: &str,
     context: &ScriptDrawContext<'_>,
     budget: &ScriptDrawBudget,
-    layer_size: Option<(u32, u32)>,
-    image: Option<Arc<ScriptPixels>>,
+    input: Input,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    if image.as_ref().is_some_and(|p| !p.is_empty() && !p.valid())
+    if matches!(&input, Input::Decoded(p) if !p.is_empty() && !p.valid())
         || context
             .pixels
             .as_ref()
@@ -840,7 +862,7 @@ pub(crate) fn evaluate(
     let [local, root] = directories.each_ref().map(Option::as_deref);
     let search = [local, root.filter(|&root| Some(root) != local)];
 
-    let cap = if context.pixels.is_some() || image.is_some() {
+    let cap = if context.pixels.is_some() || matches!(input, Input::Decoded(_)) {
         RASTER_INSTRUCTION_BUDGET
     } else {
         DEFAULT_INSTRUCTION_BUDGET
@@ -859,15 +881,7 @@ pub(crate) fn evaluate(
         .build();
     vm.set_jit_enabled(false);
     vm.set_loader_input_budget(2 * MAX_SCRIPT_BODY_BYTES);
-    let output = run_frame(
-        &mut vm,
-        body,
-        context,
-        search,
-        budget.image_decoder,
-        layer_size,
-        image,
-    );
+    let output = run_frame(&mut vm, body, context, search, budget.image_decoder, input);
     let left = vm.instr_budget_remaining().unwrap_or(0);
     budget.charge(allowance - left.max(0));
     if left <= 0 {
@@ -884,15 +898,14 @@ fn run_frame(
     context: &ScriptDrawContext<'_>,
     search: [Option<&Path>; 2],
     decoder: Option<ImageDecoder>,
-    layer_size: Option<(u32, u32)>,
-    image: Option<Arc<ScriptPixels>>,
+    input: Input,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
     super::globals::install(vm, context.frame, context.totalframe, Default::default())
         .map_err(|error| runtime_error(vm, &error))?;
     install_module_loader(vm, search, context.module_encoding, true)
         .map_err(|error| runtime_error(vm, &error))?;
 
-    let state = build_state_table(vm, layer_size.is_some());
+    let state = build_state_table(vm, !matches!(input, Input::Custom));
     let copies = vm.create_userdata(CopyBudget(Rc::new(Cell::new(MAX_PIXEL_BYTES))));
     set_table_field(vm, state, "copy_budget", copies).map_err(|e| runtime_error(vm, &e))?;
     if let Some(decoder) = decoder {
@@ -914,21 +927,51 @@ fn run_frame(
         }
     }
     let obj = build_obj_table(vm, context, state);
-    // The input object exists from instruction one. Keep the retry slot free
-    // for reads after a filter, load, or buffer transfer.
-    if let Some(image) = image {
-        let data = PixelData::shared(vm, state, image);
-        let resource = pixel_resource(vm, data);
-        set_table_field(vm, state, "resource", resource).map_err(|e| runtime_error(vm, &e))?;
+    set_table_field(vm, state, "obj", Value::Table(obj))
+        .map_err(|error| runtime_error(vm, &error))?;
+    let bounds = match &input {
+        Input::Custom => Some((0, 0)),
+        Input::Animation(size) => *size,
+        Input::Decoded(image) => Some((image.width as u32, image.height as u32)),
+    };
+    if bounds.is_none_or(|(w, h)| w != 0 && h != 0) {
+        set_table_field(vm, state, "has_input", Value::Bool(true))
+            .map_err(|e| runtime_error(vm, &e))?;
     }
-    if let Some((width, height)) = layer_size {
+    if let Some((width, height)) = bounds {
         set_table_field(vm, obj, "w", Value::Int(width.into()))
             .map_err(|e| runtime_error(vm, &e))?;
         set_table_field(vm, obj, "h", Value::Int(height.into()))
             .map_err(|e| runtime_error(vm, &e))?;
+    } else {
+        // Trigger only on a real Lua read, including indexed accesses from a
+        // helper module. A load or an explicit assignment supplies a raw field
+        // and bypasses __index. Host-side planning uses raw reads throughout.
+        let index = vm.native(|vm, function, arguments| {
+            if let Value::Str(key) = vm.nat_arg(function, arguments, 1)
+                && matches!(key.as_bytes(), b"w" | b"h")
+            {
+                return Err(host_error(vm, PIXEL_REQUEST_MARKER));
+            }
+            Ok(vm.nat_return(function, &[Value::Nil]))
+        });
+        let meta = vm
+            .new_table()
+            .with("__index", index)
+            .with("__metatable", false)
+            .build();
+        let globals = vm.globals();
+        let set = field(vm, globals, "setmetatable");
+        vm.call_value(set, &[Value::Table(obj), Value::Table(meta)])
+            .map_err(|e| runtime_error(vm, &e))?;
     }
-    set_table_field(vm, state, "obj", Value::Table(obj))
-        .map_err(|error| runtime_error(vm, &error))?;
+    // The input object exists from instruction one. Keep the retry slot free
+    // for reads after a filter, load, or buffer transfer.
+    if let Input::Decoded(image) = input {
+        let data = PixelData::shared(vm, state, image);
+        let resource = pixel_resource(vm, data);
+        set_table_field(vm, state, "resource", resource).map_err(|e| runtime_error(vm, &e))?;
+    }
     vm.set_global("obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
     // ExEdit registers every drawing API both on `obj` and as a bare global — lua.txt
@@ -1081,6 +1124,8 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
             state_arg,
             Value::Int(context.frame.into()),
             Value::Float(context.time()),
+            Value::Int(context.screen.0.into()),
+            Value::Int(context.screen.1.into()),
         ]),
     );
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
@@ -1212,8 +1257,6 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("x", Value::Float(context.base.map_or(0.0, |b| b.x)))
         .with("y", Value::Float(context.base.map_or(0.0, |b| b.y)))
         .with("z", Value::Float(context.base.map_or(0.0, |b| b.z)))
-        .with("w", Value::Int(0))
-        .with("h", Value::Int(0))
         .with("index", Value::Int(0))
         .with("num", Value::Int(1))
         .with("layer", Value::Int(i64::from(context.layer)))
@@ -1385,7 +1428,7 @@ fn collect_output(
                 Value::Int(count) => count.max(0) as usize,
                 _ => continue,
             };
-            if let Value::Userdata(value) = field(vm, record, "temp_op") {
+            if let Value::Userdata(value) = field(vm, record, "operation") {
                 let transfer = value
                     .downcast::<ScriptBufferTransfer>()
                     .ok_or(ScriptDrawError::InvalidInput)?
@@ -1393,17 +1436,6 @@ fn collect_output(
                 output.buffer_ops.push(ScriptBufferOp {
                     after_draw,
                     transfer,
-                    font: ScriptFont::default(),
-                });
-                continue;
-            }
-            if let Value::Userdata(value) = field(vm, record, "filter") {
-                let filter = value
-                    .downcast::<ScriptFilter>()
-                    .ok_or(ScriptDrawError::InvalidInput)?;
-                output.buffer_ops.push(ScriptBufferOp {
-                    after_draw,
-                    transfer: ScriptBufferTransfer::FilterObject(*filter),
                     font: ScriptFont::default(),
                 });
                 continue;
@@ -1450,6 +1482,9 @@ fn collect_output(
 /// `obj.load([type], …)`: selects the resource subsequent draws place.
 fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
+    // A failed load leaves the object empty, not backed by the input layer.
+    set_table_field(vm, state, "has_input", Value::Bool(false))?;
+    set_table_field(vm, state, "projected", Value::Bool(false))?;
     let kind = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.load expects a resource kind"))?;
     match kind.as_bytes() {
@@ -1543,7 +1578,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                     set_table_field(vm, obj, "h", Value::Int(0))?;
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 }
-                record_temp_op(
+                record_operation(
                     vm,
                     state,
                     ScriptBufferTransfer::LoadTempRegion {
@@ -1806,6 +1841,7 @@ fn copybuffer(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaErro
             // when the renderer reaches this transfer, so one private slot suffices.
             let source_resource = buffer_resource(vm, &name)?;
             record_transfer(vm, state, "obj", source_resource)?;
+            set_table_field(vm, state, "projected", Value::Bool(false))?;
             let (w, h) = if name == "tmp" {
                 temp_dimensions(vm, state).unwrap_or_default()
             } else {
@@ -1877,10 +1913,14 @@ fn select_object_buffer(vm: &mut Vm, state: Gc<Table>, w: i64, h: i64) -> Result
     set_table_field(vm, obj, "h", Value::Int(h))
 }
 
-fn record_temp_op(vm: &mut Vm, state: Gc<Table>, op: ScriptBufferTransfer) -> Result<(), LuaError> {
-    let record = record_transfer(vm, state, "tmp", Value::Nil)?;
+fn record_operation(
+    vm: &mut Vm,
+    state: Gc<Table>,
+    op: ScriptBufferTransfer,
+) -> Result<(), LuaError> {
+    let record = record_transfer(vm, state, "", Value::Nil)?;
     let data = vm.create_userdata(op);
-    set_table_field(vm, record, "temp_op", data)
+    set_table_field(vm, record, "operation", data)
 }
 
 /// Records one transfer at the current point in the draw sequence.
@@ -2344,10 +2384,10 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             };
             Ok(vm.nat_return(function, &[script]))
         }
-        "section_num" => {
-            // Two points, start and end: no midpoints were imported.
-            Ok(vm.nat_return(function, &[Value::Int(1)]))
-        }
+        "section_num" => Ok(vm.nat_return(
+            function,
+            &[Value::Int(options.stack.midpoints.len() as i64 + 1)],
+        )),
         other => Err(unsupported_error(
             vm,
             &format!("obj.getoption(\"{other}\")"),
@@ -2379,9 +2419,15 @@ fn getinfo(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
     Ok(vm.nat_return(function, &[value]))
 }
 
-/// Query stored inputs rather than mutable Lua fields. A section is one
-/// imported clip; absent midpoints resolve to its inclusive end in ExEdit.
+/// Query stored inputs rather than mutable Lua fields. The optional time
+/// offset starts at section zero, a midpoint, or the inclusive end (-1).
 fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let Value::Userdata(data) = vm.nat_upval(function, 5) else {
+        return Err(host_error(vm, "script options lost"));
+    };
+    let options = data.downcast::<ScriptOptions>().expect("host options");
+    let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
+    let end_time = number_of(vm.nat_upval(function, 4)).unwrap_or_default();
     let time = match vm.nat_arg(function, arguments, 1) {
         Value::Nil => None,
         value => {
@@ -2391,7 +2437,12 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
                 Value::Nil => 0.0,
                 v => match number_of(v).filter(|n| n.fract() == 0.0) {
                     Some(0.0) => 0.0,
-                    Some(_) => number_of(vm.nat_upval(function, 4)).unwrap_or_default(),
+                    Some(section) if section > 0.0 => options
+                        .stack
+                        .midpoints
+                        .get(section as usize - 1)
+                        .map_or(end_time, |&frame| f64::from(frame) / fps),
+                    Some(_) => end_time,
                     None => {
                         return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
                     }
@@ -2427,12 +2478,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         let seconds = time
             .or_else(|| number_of(vm.nat_upval(function, 3)))
             .unwrap_or_default();
-        let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
         let offset = (seconds * fps).round() as i32;
-        let Value::Userdata(data) = vm.nat_upval(function, 5) else {
-            return Err(host_error(vm, "script options lost"));
-        };
-        let options = data.downcast::<ScriptOptions>().expect("host options");
         if let Some(layers) = &options.layers {
             let remaining = Cell::new(vm.instr_budget_remaining().unwrap_or(0));
             let sampled = layers.sample(layer, key, offset, seconds, &remaining);
@@ -2445,8 +2491,7 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         // In a standalone invocation the caller is the only known object.
         if number_of(vm.nat_upval(function, 7)) != Some(f64::from(layer))
             || offset < 0
-            || offset
-                > (number_of(vm.nat_upval(function, 4)).unwrap_or_default() * fps).round() as i32
+            || offset > (end_time * fps).round() as i32
         {
             return Ok(0);
         }
@@ -2548,6 +2593,73 @@ fn setanchor(_vm: &mut Vm, _function: u32, _arguments: u32) -> Result<u32, LuaEr
     Ok(0)
 }
 
+fn effect_parameters(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    name: &str,
+    mut set: impl FnMut(&str, f64) -> bool,
+) -> Result<(), LuaError> {
+    if arguments.is_multiple_of(2) || arguments > 65 {
+        return Err(host_error(
+            vm,
+            "obj.effect expects up to 32 parameter pairs",
+        ));
+    }
+    for index in (1..arguments).step_by(2) {
+        let key = string_arg(vm, function, arguments, index)
+            .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
+        // Generic effect controllers pass an empty name for unused slots.
+        // Classic skips those pairs without even reading their values.
+        if key.is_empty() {
+            continue;
+        }
+        let value = match vm.nat_arg(function, arguments, index + 1) {
+            Value::Bool(b) => f64::from(b),
+            Value::Float(v) => v,
+            // Lua's numeric conversions also accept quoted track values,
+            // checkbox flags and packed colours such as "0xffffff".
+            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
+            value => number_of(value)
+                .ok_or_else(|| unsupported_error(vm, &format!("obj.effect({name:?})")))?,
+        };
+        if !set(&key, value) {
+            return Err(unsupported_error(
+                vm,
+                &format!("obj.effect({name:?}, {key:?})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Non-fixed light filters first consume the current draw transform. Later
+/// light filters on the same object reuse the canvas without a second draw.
+fn project_object(vm: &mut Vm, state: Gc<Table>, obj: Gc<Table>) -> Result<(), LuaError> {
+    let transform = ScriptTransform::read(vm, obj);
+    record_operation(vm, state, ScriptBufferTransfer::ProjectObject(transform))?;
+    for key in [
+        "ox", "oy", "oz", "rx", "ry", "rz", "cx", "cy", "cz", "aspect",
+    ] {
+        set_table_field(vm, obj, key, Value::Float(0.0))?;
+    }
+    for key in ["alpha", "zoom"] {
+        set_table_field(vm, obj, key, Value::Float(1.0))?;
+    }
+    set_table_field(vm, state, "projected", Value::Bool(true))
+}
+
+// Unknown dimensions (including text and cache buffers) aren't an empty object.
+fn empty_object(vm: &mut Vm, state: Gc<Table>) -> bool {
+    match field(vm, state, "resource") {
+        Value::Table(r) if read_string(vm, r, "kind").as_deref() == Some("buffer") => false,
+        Value::Table(r) => ["width", "height"]
+            .iter()
+            .any(|k| read_number(vm, r, k) == Some(0.0)),
+        _ => !matches!(field(vm, state, "has_input"), Value::Bool(true)),
+    }
+}
+
 /// `obj.effect([name, param, value, …])`.
 fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
@@ -2568,45 +2680,55 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.effect expects an effect name"))?;
+    // CN 1.17b's noise mask calls this unregistered name. Classic returns
+    // before reading any pairs on a lookup miss; it does not run 扩散光.
+    // Keep diagnosing other names, which may be real, unimplemented filters.
+    if name == "放射光" {
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
+    // Classic returns before inspecting any tracks on an empty image. In
+    // particular, a diagonal computed from 0/0 never gets applied to a layer.
+    if mapping.effect_id == "diagonal_clipping" && empty_object(vm, state) {
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
     let (Value::Int(frame), Value::Float(time)) =
         (vm.nat_upval(function, 1), vm.nat_upval(function, 2))
     else {
         return Err(host_error(vm, "script frame lost"));
     };
-    let mut filter = ScriptFilter::new(mapping.effect_id, time).ok_or_else(|| unsupported(vm))?;
-    if arguments.is_multiple_of(2) || arguments > 65 {
-        return Err(host_error(
-            vm,
-            "obj.effect expects up to 32 parameter pairs",
-        ));
-    }
-    for index in (1..arguments).step_by(2) {
-        let key = string_arg(vm, function, arguments, index)
-            .ok_or_else(|| host_error(vm, "obj.effect expects a parameter name"))?;
-        // Generic effect controllers pass an empty name for unused slots.
-        // Classic skips those pairs without even reading their values.
-        if key.is_empty() {
-            continue;
+    if mapping.effect_id == "vibration" {
+        let mut vibration = vibration::Vibration::default();
+        effect_parameters(vm, function, arguments, &name, |k, v| {
+            (v as f32).is_finite() && vibration.set(k, v)
+        })?;
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        let obj = obj_table(vm, state)?;
+        if !empty_object(vm, state) {
+            for (key, delta) in ["ox", "oy", "oz"]
+                .into_iter()
+                .zip(vibration.offsets(frame as i32))
+            {
+                let base = (read_number(vm, obj, key).unwrap_or_default() * 4096.0) as i64 as i32;
+                let value = f64::from(base.wrapping_add(delta)) / 4096.0;
+                set_table_field(vm, obj, key, Value::Float(value))?;
+            }
         }
-        let value = match vm.nat_arg(function, arguments, index + 1) {
-            Value::Bool(b) => f64::from(b),
-            // Lua's numeric conversions also accept quoted track values,
-            // checkbox flags and packed colours such as "0xffffff".
-            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
-            value => number_of(value).ok_or_else(|| unsupported(vm))?,
-        };
-        if !(value as f32).is_finite() || !filter.set(mapping, &key, value, frame as i32) {
-            return Err(unsupported_error(
-                vm,
-                &format!("obj.effect({name:?}, {key:?})"),
-            ));
-        }
+        return Ok(vm.nat_return(function, &[]));
     }
+    let screen = [3, 4].map(|i| number_of(vm.nat_upval(function, i)).expect("host screen") as u32);
+    let mut filter =
+        ScriptFilter::new(mapping.effect_id, time, screen).ok_or_else(|| unsupported(vm))?;
+    effect_parameters(vm, function, arguments, &name, |key, value| {
+        filter.set(mapping, key, value, frame as i32)
+    })?;
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Mosaic { size: 1, .. }
             | ScriptFilter::Bevel { width: 0, .. }
             | ScriptFilter::Sharpen { strength: 0, .. }
             | ScriptFilter::Sharpen { radius: 0, .. }
@@ -2614,7 +2736,9 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
-    ) || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
+    ) || matches!(filter, ScriptFilter::RadialBlur(r) if r.strength == 0)
+        || matches!(filter, ScriptFilter::Glow(g) if g.intensity == 0)
+        || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
         || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
     {
         // A no-op does not swap buffers or invalidate a live pixel view.
@@ -2638,6 +2762,8 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
+                | ScriptFilter::Glow(_)
+                | ScriptFilter::RadialBlur(_)
                 | ScriptFilter::Raster { .. }
                 | ScriptFilter::Resize { .. }
                 | ScriptFilter::Expand { .. }
@@ -2679,12 +2805,16 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     {
         record_transfer(vm, state, "obj", Value::Table(current))?;
     }
-    let op = record_transfer(vm, state, "obj", Value::Nil)?;
-    let data = vm.create_userdata(filter);
-    set_table_field(vm, op, "filter", data)?;
     let obj = obj_table(vm, state)?;
-    let w = read_number(vm, current, "width").unwrap_or_default() as u32;
-    let h = read_number(vm, current, "height").unwrap_or_default() as u32;
+    let [w, h] = if matches!(filter, ScriptFilter::Glow(g) if !g.fixed)
+        && !matches!(field(vm, state, "projected"), Value::Bool(true))
+    {
+        project_object(vm, state, obj)?;
+        screen
+    } else {
+        ["width", "height"].map(|k| read_number(vm, current, k).unwrap_or_default() as u32)
+    };
+    record_operation(vm, state, ScriptBufferTransfer::FilterObject(filter))?;
     let resource = buffer_resource(vm, "obj")?;
     if let Value::Table(buffer) = resource
         && w > 0
@@ -2790,7 +2920,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 if w == 0 || h == 0 {
                     return Ok(0);
                 }
-                record_temp_op(
+                record_operation(
                     vm,
                     state,
                     ScriptBufferTransfer::ClearTemp {
@@ -3688,14 +3818,9 @@ mod tests {
     #[test]
     fn blur_uses_tenths_of_percent_and_updates_both_script_sizes() {
         let body = "effect('模糊','范围',1500,'长宽比',-45.6,'发光强度',100); effect('Blur','fixed',true); obj.ox=obj.w; obj.oy=obj.h";
-        let output = super::evaluate(
-            body,
-            &context(),
-            &ScriptDrawBudget::default(),
-            Some((10, 15)),
-            None,
-        )
-        .unwrap();
+        let output =
+            evaluate_script_animation_with_size(body, &context(), &Default::default(), (10, 15))
+                .unwrap();
         assert_eq!((output.transform.ox, output.transform.oy), (1098.0, 2015.0));
         let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
@@ -3703,16 +3828,139 @@ mod tests {
     }
 
     #[test]
+    fn mosaic_uses_integer_sizes_and_skips_degenerate_blocks() {
+        let script = "effect('马赛克'); effect('モザイク','サイズ',2.5,'タイル風',1); \
+                      effect('Mosaic','size',2001,'tile',0.5); \
+                      effect('马赛克','大小',3.5,'瓷砖风格',true)";
+        let output = evaluate_script_animation(script, &context(), &Default::default()).unwrap();
+        assert_eq!(
+            output.effects,
+            [(12, false), (2, true), (2000, false), (4, true)].map(|(size, tile)| {
+                ScriptEffectCall::LayerFilter(ScriptFilter::Mosaic { size, tile })
+            })
+        );
+        let output = evaluate("load('figure','square',0,8); effect('马赛克','大小',0/0); \
+            effect('Mosaic','size',1/0); effect('モザイク','サイズ',-1); effect('Mosaic','size',1,'tile',1)").unwrap();
+        assert!(output.buffer_ops.is_empty());
+        assert!(evaluate("load('figure','square',0,8); effect('Mosaic','tile',0/0)").is_err());
+    }
+
+    #[test]
+    fn unregistered_cn_light_leaves_the_object_and_effect_stack_untouched() {
+        let setup = "load('figure','square',0xffffff,8); obj.ox=3; effect('反转','色相反转',1);";
+        let finish = "effect('模糊','范围',2); draw()";
+        let output = evaluate(&format!(
+            "{setup} effect('放射光','强度',200); effect('放射光','ignored',nil); {finish}"
+        ))
+        .unwrap();
+        assert_eq!(output, evaluate(&format!("{setup} {finish}")).unwrap());
+        assert!(matches!(
+            evaluate("for i=1,129 do effect('放射光') end"),
+            Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit")
+        ));
+    }
+
+    #[test]
+    fn glow_projects_once_per_object_and_keeps_fixed_transforms_live() {
+        let output = evaluate("load('figure','square',0xffffff,8); obj.ox=3; obj.cy=-1; obj.zoom=2; obj.alpha=0.5; \
+            effect('发光','强度',0.09); assert(obj.w==16 and obj.ox==3); \
+            effect('グロー','サイズ固定',1,'強さ',69.79,'拡散',554.5,'しきい値',44.09,'拡散速度',5.5,'color',0xaabbcc,'no_color',0); \
+            assert(obj.w==16 and obj.h==16 and obj.alpha==0.5 and obj.zoom==2); \
+            effect('Glow'); assert(obj.w==1920 and obj.h==1080 and obj.ox==0 and obj.cy==0 and obj.alpha==1 and obj.zoom==1); \
+            obj.ox=5; effect('发光','扩散',0,'强度',999,'阈值',-1,'扩散速度',99); assert(obj.ox==5); \
+            load('figure','square',0,2); effect('Glow'); assert(obj.w==1920 and obj.ox==0)").unwrap();
+        let mut lights = Vec::new();
+        let mut projections = Vec::new();
+        for op in output.buffer_ops {
+            match op.transfer {
+                ScriptBufferTransfer::ProjectObject(t) => projections.push(t),
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Glow(g)) => lights.push(g),
+                _ => (),
+            }
+        }
+        assert_eq!(projections.len(), 2);
+        assert_eq!(
+            projections[0],
+            ScriptTransform {
+                ox: 3.0,
+                cy: -1.0,
+                zoom: 2.0,
+                alpha: 0.5,
+                ..Default::default()
+            }
+        );
+        assert_eq!(projections[1].ox, 5.0);
+        use crate::exo::ScriptGlow;
+        assert_eq!(
+            lights,
+            [
+                ScriptGlow {
+                    intensity: 697,
+                    radius: 554,
+                    threshold: 440,
+                    speed: 6,
+                    color: 0xaabbcc,
+                    no_color: false,
+                    fixed: true
+                },
+                ScriptGlow::default(),
+                ScriptGlow {
+                    radius: 10,
+                    intensity: 2000,
+                    threshold: 0,
+                    speed: 60,
+                    ..Default::default()
+                },
+                ScriptGlow::default(),
+            ]
+        );
+        assert!(matches!(
+            evaluate_script_animation("effect('发光')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+    }
+
+    #[test]
+    fn radial_blur_grows_away_from_the_centre_and_trims_larger_margins_first() {
+        let body = "load('figure','square',0,8); obj.screen_w=100; obj.cx=2; obj.cy=-1; \
+             effect('放射模糊','范围',0.09); assert(obj.w==16 and obj.h==16); \
+             effect('放射ブラー','範囲',50.09,'X',3.5,'Y',-2.5); \
+             assert(obj.w==32 and obj.h==32 and obj.cx==6 and obj.cy==-3); \
+             effect('Radial blur','strength',99,'x',-3000,'y',3000,'fixed',true); \
+             assert(obj.w==32 and obj.h==32 and obj.cx==6 and obj.cy==-3)";
+        let out = evaluate(body).unwrap();
+        assert_eq!(out.buffer_ops.len(), 3);
+        let ScriptBufferTransfer::FilterObject(ScriptFilter::RadialBlur(r)) =
+            out.buffer_ops[2].transfer
+        else {
+            panic!("missing radial blur")
+        };
+        assert_eq!(
+            (r.strength, r.center, r.screen),
+            (750, [-2000, 2000], [1920, 1080])
+        );
+        let mut r = crate::exo::ScriptRadialBlur {
+            fixed: false,
+            screen: [3, 4],
+            ..r
+        };
+        assert_eq!(r.margins(16, 12), [(0, 19), (16, 0)]);
+        r.center = [0, 0];
+        assert_eq!(r.margins(16, 12), [(10, 9), (8, 8)]);
+        assert_eq!(r.margins(8189, 8192), [(2, 1), (0, 0)]);
+        assert_eq!(r.margins(0, 12), [(0, 0); 2]);
+        assert!(matches!(
+            evaluate_script_animation("effect('放射模糊')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+    }
+
+    #[test]
     fn directional_blur_expands_both_axes_unless_fixed() {
         let body = "effect('方向模糊','范围',3,'角度',90); effect('方向ブラー','サイズ固定',1); obj.ox=obj.w; obj.oy=obj.h";
-        let output = super::evaluate(
-            body,
-            &context(),
-            &ScriptDrawBudget::default(),
-            Some((10, 15)),
-            None,
-        )
-        .unwrap();
+        let output =
+            evaluate_script_animation_with_size(body, &context(), &Default::default(), (10, 15))
+                .unwrap();
         assert_eq!((output.transform.ox, output.transform.oy), (16.0, 21.0));
         let output = evaluate(&format!("load('figure','circle',0,10); {body}; draw()")).unwrap();
         let t = &output.draws[0].transform;
@@ -3788,6 +4036,79 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_clip_converts_integer_and_scaled_tracks_before_clamping() {
+        let script = "effect('斜向裁剪'); \
+            effect('斜めクリッピング','中心X',2.5,'中心Y',-3.5,'角度',-36.89,'幅',-1.5,'ぼかし',0.5); \
+            effect('Diagonal clipping','centerX',0/0,'centerY',1/0,'angle',0/0,'width',1/0,'blur',-1/0); \
+            effect('斜向裁剪','中心X',2001,'中心Y',-2001,'角度',3601,'宽',2001,'模糊',2001)";
+        let output = evaluate_script_animation(script, &context(), &Default::default()).unwrap();
+        assert_eq!(
+            output.effects,
+            [
+                ([0.0, 0.0], 0.0, 0.0, 1.0),
+                ([2.0, -4.0], -36.8, -2.0, 0.0),
+                ([-2000.0; 2], 0.0, -2000.0, 0.0),
+                ([2000.0, -2000.0], 3600.0, 2000.0, 2000.0),
+            ]
+            .map(
+                |(center, angle, width, blur)| ScriptEffectCall::LayerFilter(
+                    ScriptFilter::DiagonalClip {
+                        center,
+                        angle,
+                        width,
+                        blur
+                    }
+                )
+            )
+        );
+        for bad in ["effect('斜向裁剪','unknown',0/0)", "effect('振动','X',0/0)"] {
+            assert!(evaluate_script_animation(bad, &context(), &Default::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_reads_of_unknown_animation_bounds_request_the_decoded_object() {
+        let ctx = context();
+        let plan = |body| evaluate_script_animation(body, &ctx, &Default::default());
+        let diagonal =
+            "effect('斜向裁剪','角度',math.deg(math.atan(obj.h/obj.w)),'宽',0,'中心X',0,'中心Y',0)";
+        for body in [
+            diagonal,
+            "local k='w'; obj.ox=obj[k]",
+            "effect('Blur','size',2); obj.oy=obj.h",
+        ] {
+            assert!(
+                matches!(
+                    plan(body),
+                    Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+                ),
+                "{body}"
+            );
+        }
+        plan("assert(obj.missing==nil); if false then obj.ox=obj.w end; effect('Blur','size',2)")
+            .unwrap();
+        plan(
+            "obj.w=5; assert(obj.w==5); load('figure','square',0,2); assert(obj.w==4 and obj.h==4)",
+        )
+        .unwrap();
+        evaluate("assert(obj.w==0 and obj.h==0)").unwrap();
+        let empty =
+            evaluate_script_animation_with_size(diagonal, &ctx, &Default::default(), (0, 0))
+                .unwrap();
+        assert!(empty.effects.is_empty() && empty.buffer_ops.is_empty());
+        let known =
+            evaluate_script_animation_with_size(diagonal, &ctx, &Default::default(), (8, 6))
+                .unwrap();
+        assert!(matches!(
+            known.effects.as_slice(),
+            [ScriptEffectCall::LayerFilter(ScriptFilter::DiagonalClip {
+                angle: 36.8,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
     fn resize_rounds_each_percentage_and_truncates_pixel_tracks() {
         let output = evaluate(
             "load('figure','circle',0,5); effect('尺寸调整','缩放率',50); assert(obj.w==5 and obj.h==5); \
@@ -3808,6 +4129,52 @@ mod tests {
                 Err(ScriptDrawError::NeedsPixels { resource: None, .. })
             ));
         }
+    }
+
+    #[test]
+    fn vibration_moves_draws_and_animation_offsets_without_filtering_pixels() {
+        let ctx = ScriptDrawContext {
+            frame: 3,
+            ..context()
+        };
+        let body = "obj.ox=-0.1; obj.oz=2; obj.index=9; obj.frame=9; obj.time=1; obj.w=0; \
+                    effect('振动','X',3.5,'Y',-2.5,'Z','600','周期',6,'强度随机变化',0)";
+        let output = evaluate_script_animation(body, &ctx, &Default::default()).unwrap();
+        let t = output.transform;
+        assert_eq!([t.ox, t.oy, t.oz], [4.0 - 409.0 / 4096.0, -2.0, 502.0]);
+        assert!(
+            output.effects.is_empty() && output.buffer_ops.is_empty() && output.draws.is_empty()
+        );
+        let empty =
+            evaluate_script_animation_with_size(body, &ctx, &Default::default(), (0, 0)).unwrap();
+        assert_eq!(empty.transform.ox, -0.1);
+        let failed =
+            "assert(not load('figure','background',0,0)); obj.w=1; obj.h=1; effect('振动')";
+        assert_eq!(
+            evaluate_script_animation(failed, &context(), &Default::default())
+                .unwrap()
+                .transform,
+            ScriptTransform::default()
+        );
+        let output = evaluate_script_draw(
+            "load('figure','square',0,4); draw(); \
+             effect('振動','X',11,'Y',-5,'Z',3,'周期',6,'复杂振动',true); draw(); \
+             effect('Vibration','x',11,'y',-5,'z',3,'period',6,'反复振动',1); draw()",
+            &ctx,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(output.effects.is_empty() && output.buffer_ops.is_empty());
+        let xyz = |i: usize| {
+            let t = output.draws[i].transform;
+            [t.ox, t.oy, t.oz].map(|v| v * 4096.0)
+        };
+        assert_eq!(xyz(0), [0.0; 3]);
+        assert_eq!(xyz(1), [2095.0, -14474.0, 9227.0]);
+        assert_eq!(xyz(2), [7606.0, -29354.0, 18767.0]);
+        assert!(
+            matches!(evaluate("for i=1,129 do effect('振动') end"), Err(ScriptDrawError::Runtime(message)) if message.contains("effect limit"))
+        );
     }
 
     #[test]

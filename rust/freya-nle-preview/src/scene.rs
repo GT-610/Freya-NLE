@@ -927,11 +927,9 @@ fn layer_visual_effects(
                     evaluated_effect_number(effect, "centerX", 0.0),
                     evaluated_effect_number(effect, "centerY", 0.0),
                 ],
-                normal: freya_nle_core::exo::ScriptFilter::clip_normal(evaluated_effect_number(
-                    effect, "angle", 0.0,
-                )),
+                angle: evaluated_effect_number(effect, "angle", 0.0),
                 width: evaluated_effect_number(effect, "width", 0.0),
-                blur: evaluated_effect_number(effect, "blur", 0.0),
+                blur: evaluated_effect_number(effect, "blur", 1.0),
             }),
             "diagonal_clipping" => Some(VisualEffect::DiagonalClipping {
                 center: [
@@ -1095,6 +1093,10 @@ fn layer_visual_effects(
                 decay: evaluated_effect_number(effect, "decay", 0.0) / 100.0,
                 direction: evaluated_effect_number(effect, "direction", 0.0) as i32,
                 center_offset: evaluated_effect_number(effect, "centerOffset", 0.0) / 100.0,
+            }),
+            "aviutl_mosaic" => Some(VisualEffect::ExEditMosaic {
+                size: evaluated_effect_number(effect, "size", 12.0).clamp(1.0, 2000.0) as u32,
+                tile: evaluated_effect_bool(effect, "tile", false),
             }),
             "mosaic" => Some(VisualEffect::Mosaic {
                 size: evaluated_effect_number(effect, "size", 10.0).max(1.0),
@@ -2124,7 +2126,7 @@ mod tests {
             plan.scene.layers[0].effects,
             [VisualEffect::ExEditDiagonalClip {
                 center: [37.0, -20.0],
-                normal: [-1.0, 0.0],
+                angle: 270.0,
                 width: -5.0,
                 blur: 6.0,
             }]
@@ -2142,7 +2144,7 @@ mod tests {
                     {"id":"mosaic","params":{"size":3}},
                     {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=7; obj.effect('单色化','color',0x00ff00,'strength',25,'亮度保持',false); effect('模糊','size',obj.frame+1)"}},
                     {"id":"blur","params":{"size":8}},
-                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.effect('モザイク','size',12)"}}
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.effect('モザイク','タイル風',1)"}}
                 ]}]
         }));
         let mut planner = PreviewPlanner::new(&document, None);
@@ -2169,7 +2171,10 @@ mod tests {
                         size: 8.0,
                         quality: 1.0
                     },
-                    VisualEffect::Mosaic { size: 12.0 },
+                    VisualEffect::ExEditMosaic {
+                        size: 12,
+                        tile: true
+                    },
                 ]
             );
         }

@@ -324,6 +324,33 @@ fn apply_buffer_transfer(
             destination,
             resource,
         } => (destination, resource),
+        ScriptBufferTransfer::ProjectObject(transform) => {
+            let Some(source) = buffers.get("obj").and_then(Option::as_ref) else {
+                return Ok(());
+            };
+            if *transform == ScriptTransform::default()
+                && (source.width(), source.height()) == screen
+            {
+                return Ok(());
+            }
+            let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
+            let mut dest = new_buffer(screen.0, screen.1, available)?;
+            budget.work_remaining -= dest.data().len();
+            // Project into the private object, never onto earlier frame draws.
+            let draw = ScriptDraw {
+                after_effect: 0,
+                transform: *transform,
+                font: ScriptFont::default(),
+                resource: None,
+                quad: None,
+                blend: ScriptBlend::Normal,
+                target: ScriptDrawTarget::Frame,
+            };
+            let center = Point::from_xy(screen.0 as f32 / 2.0, screen.1 as f32 / 2.0);
+            stamp_pixmap(&mut dest, &draw, center, source, None)?;
+            buffers.insert("obj".into(), Some(dest));
+            return Ok(());
+        }
         ScriptBufferTransfer::FilterObject(filter) => {
             let Some(image) = buffers.get_mut("obj").and_then(Option::take) else {
                 return Ok(());
@@ -1800,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn diagonal_clip_respects_exedit_axes_signed_bands_and_centered_feather() {
+    fn diagonal_clip_uses_integer_origins_and_one_sided_band_feathers() {
         let text = text_rasterizer();
         let render = |call: &str| {
             let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
@@ -1815,19 +1842,26 @@ mod tests {
         let frame = render("effect('斜向裁剪','中心Y',1,'模糊',2)");
         assert_eq!(
             [0, 1, 2, 3].map(|y| pixel(&frame, 2, y)[3]),
-            [128, 128, 96, 32]
+            [128, 128, 119, 64]
         );
-        assert_eq!(pixel(&frame, 2, 3), [255, 0, 0, 32]);
+        assert_eq!(pixel(&frame, 2, 3), [255, 0, 0, 64]);
         for (width, expected) in [
-            (0, [0, 0, 0, 128, 128, 128]),
-            (2, [0, 0, 128, 128, 0, 0]),
-            (-2, [128, 128, 0, 0, 128, 128]),
+            (0, [0, 0, 0, 64, 128, 128]),
+            (2, [0, 0, 0, 64, 0, 0]),
+            (-2, [128, 64, 0, 0, 0, 64]),
         ] {
             let frame = render(&format!(
                 "effect('斜めクリッピング','角度',90,'幅',{width})"
             ));
             assert_eq!([0, 1, 2, 3, 4, 5].map(|x| pixel(&frame, x, 1)[3]), expected);
         }
+        let frame = render("effect('斜向裁剪','角度',90,'宽',2,'模糊',0)");
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|x| pixel(&frame, x, 1)[3]),
+            [0, 0, 0, 128, 0, 0]
+        );
+        let frame = render("effect('斜向裁剪','中心X',0/0,'角度',-90)");
+        assert!(frame.rgba.iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -1842,7 +1876,8 @@ mod tests {
         let text = text_rasterizer();
         let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
         let frame = rasterize_script_object(&output, (3, 1), &text, 0.0).unwrap();
-        assert_eq!(frame.rgba, [255, 0, 0, 128, 255, 0, 0, 128, 0, 0, 255, 255]);
+        // The centre at x=1 splits the red pixel from transparent + blue.
+        assert_eq!(frame.rgba, [255, 0, 0, 255, 0, 0, 255, 128, 0, 0, 255, 128]);
     }
 
     #[test]

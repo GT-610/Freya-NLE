@@ -1139,6 +1139,46 @@ mod tests {
     }
 
     #[test]
+    fn glow_projects_only_the_script_transform_and_returns_readable_light() {
+        let scene = animation_scene(&[
+            "obj.ox=5; obj.cy=1; obj.alpha=0.5; effect('发光','阈值',200); \
+             assert(obj.w==32 and obj.h==24 and obj.ox==0 and obj.cy==0 and obj.alpha==1); \
+             local r,g,b,a=getpixel(17,8,'rgb'); assert(r==255 and g==0 and b==0 and a==128)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.opacity), (10.0, 0.8));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (32, 24));
+        for (i, p) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let inside = (17..25).contains(&(i % 32)) && (8..14).contains(&(i / 32));
+            assert_eq!(*p, if inside { [255, 0, 0, 128] } else { [0; 4] });
+        }
+    }
+
+    #[test]
+    fn radial_blur_offsets_the_pivot_and_exposes_the_expanded_alpha_to_lua() {
+        let scene = animation_scene(&[
+            "effect('放射模糊','范围',50,'X',2); assert(obj.w==16 and obj.h==12 and obj.cx==2 and obj.cy==0); \
+             local r,g,b,a=getpixel(5,6,'rgb'); assert(r==255 and g==0 and b==0 and a==170)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.pivot_x), (8.0, 2.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (16, 12));
+        let pixels = frame.rgba.as_chunks::<4>().0;
+        assert_eq!(pixels[6 * 16 + 14], [255, 0, 0, 85]);
+        assert_eq!(pixels[6 * 16 + 15], [0; 4]);
+    }
+
+    #[test]
     fn animation_mirror_anchors_the_original_and_exposes_the_faded_copy() {
         let scene = animation_scene(&[
             "putpixel(1,4,0x00ff00,1); effect('镜像','界限调整',-1,'透明度',50,'淡化',300); assert(obj.h==10 and obj.cy==-2); local r,g,b,a=getpixel(1,5,'rgb'); assert(g==255 and a==128)",
@@ -1224,6 +1264,37 @@ mod tests {
             let i = ((y * w + x) * 4) as usize;
             assert_eq!(&frame.rgba[i..i + 4], &[0, 255, 0, 255]);
         }
+    }
+
+    #[test]
+    fn animation_bounds_follow_the_previous_script_even_without_pixel_reads() {
+        let scene = animation_scene(&[
+            "effect('Resize','X',50)",
+            "obj.ox=obj.w; obj.oy=obj.h; effect('斜向裁剪','角度',math.deg(math.atan(obj.h/obj.w)))",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.y), (14.0, 6.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (4, 6));
+        // atan(6/4) truncates to 56.3 degrees. The default feather is two
+        // pixels across, centred on the integer origin (2,3).
+        assert_eq!(
+            frame
+                .rgba
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .copied()
+                .collect::<Vec<_>>(),
+            [
+                128, 251, 255, 255, 30, 181, 255, 255, 0, 74, 225, 255, 0, 4, 127, 251, 0, 0, 30,
+                181, 0, 0, 0, 74
+            ]
+        );
     }
 
     #[test]
@@ -1348,6 +1419,14 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        let pattern =
+            "for y=0,15 do for x=0,15 do putpixel(x,y,(x*16)*65536 + (y*16)*256 + 80,1) end end";
+        for (size, tile) in [(2, 0), (3, 1), (7, 1), (12, 0), (2000, 1)] {
+            let filter = format!("effect('马赛克','大小',{size},'瓷砖风格',{tile})");
+            let gpu = render(pattern, &filter);
+            let cpu = render(&format!("{pattern}; {filter}"), "");
+            assert_eq!(gpu, cpu, "mosaic size={size}, tile={tile}");
+        }
         let ring = render(
             "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
             "effect('极坐标变换','中心径',2); assert(obj.w==24 and obj.h==24); local _,a=getpixel(12,12); assert(a==0)",
@@ -1355,6 +1434,28 @@ mod tests {
         let red = |x: usize| ring[(16 * 32 + x) * 4];
         assert_eq!([red(16), red(18), red(26), red(28)], [4, 255, 255, 4]);
         assert!(red(17).abs_diff(130) <= 1);
+        let rays = render(
+            "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end",
+            "effect('放射模糊','范围',50,'X',4); assert(obj.w==32 and obj.h==32 and obj.cx==4)",
+        );
+        let red = |x: usize| rays[(16 * 32 + x) * 4];
+        // Source columns 0..15 still land at 8..23 despite 12/4 padding.
+        assert_eq!([red(8), red(23), red(26)], [255, 255, 4]);
+        assert!(red(7).abs_diff(214) <= 1 && red(24).abs_diff(171) <= 1);
+        let spot =
+            "for y=0,15 do for x=0,15 do putpixel(x,y,0,0) end end; putpixel(8,8,0xffffff,1)";
+        let mosaic = "effect('马赛克','大小',8)";
+        let block = render(spot, mosaic);
+        assert_eq!(block, render(&format!("{spot}; {mosaic}"), ""));
+        let red = |x: usize| block[(16 * 32 + x) * 4];
+        assert!(red(16) > red(15));
+        assert_eq!(red(16), red(23));
+        let glow = "effect('发光','固定大小',1,'扩散度',10,'阈值',0,'扩散速度',10)";
+        let lit = render(spot, glow);
+        assert_eq!(lit, render(&format!("{spot}; {glow}"), ""));
+        let red = |x: usize| lit[(16 * 32 + x) * 4];
+        assert_eq!(red(16), 255);
+        assert!(red(16) > red(15) && red(15) > red(12) && red(12) > red(8) && red(8) > red(7));
         let painted = render(
             "",
             "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",
@@ -1404,6 +1505,25 @@ mod tests {
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
             let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            let diagonal = std::path::Path::new(&root).join("script/[Aodaruma]/对角线裁剪.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(diagonal).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let diagonal = format!(
+                "obj.track0=0; obj.track1=0; obj.track2=0; obj.track3=0; local twoang,reva=0,0;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            let clipped = render(solid, &diagonal);
+            assert_eq!(clipped, render(&format!("{solid}; {diagonal}"), ""));
+            let red = |x: usize, y: usize| clipped[(y * 32 + x) * 4];
+            // The adjacent diagonals are only 1/sqrt(2) pixels from the cut,
+            // inside the default feather. The preview background is red=4.
+            assert_eq!(
+                [red(19, 12), red(12, 19), red(12, 13), red(19, 18)],
+                [255, 4, 17, 242]
+            );
             let edges = std::path::Path::new(&root).join("script/[ティム]/提取彩色边缘.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(edges).unwrap(),
@@ -1919,6 +2039,10 @@ mod tests {
             "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',12)",
             "effect('渐变','no_color',1,'color2',0x00ff00,'宽',0,'角度',-90); effect('反转','左右翻转',1)",
             "effect('斜向裁剪','角度',45,'模糊',3,'宽',-4)",
+            "effect('斜向裁剪','角度',-36.89,'中心X',2.5,'宽',6,'模糊',0)",
+            "effect('斜向裁剪','角度',90,'中心Y',0/0)",
+            "effect('斜向裁剪','角度',333.43,'模糊',2000,'中心Y',723)",
+            "effect('斜向裁剪','角度',180); effect('斜向裁剪','角度',90)",
         ] {
             let cpu = render(body, "");
             let gpu = render("", body);
