@@ -719,6 +719,33 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_blur" => Some(VisualEffect::ExEditBlur {
+                radii: ["radiusX", "radiusY"]
+                    .map(|key| evaluated_effect_number(effect, key, 5.0).clamp(0.0, 1000.0) as u32),
+                glow: evaluated_effect_number(effect, "glow", 0.0).clamp(0.0, 60.0) as u32,
+                fixed: evaluated_effect_bool(effect, "fixed", false),
+            }),
+            "aviutl_rgb_split" => Some(VisualEffect::ExEditRgbSplit {
+                displacement: ["dx", "dy"]
+                    .map(|k| evaluated_effect_number(effect, k, 0.0).clamp(-2000.0, 2000.0) as i32),
+                strength: evaluated_effect_number(effect, "strength", 1.0).clamp(0.0, 1.0),
+                mode: evaluated_effect_number(effect, "mode", 0.0) as u8,
+            }),
+            "aviutl_directional_blur" => Some(VisualEffect::ExEditDirectionalBlur {
+                radius: evaluated_effect_number(effect, "radius", 20.0).clamp(0.0, 500.0) as u32,
+                angle: evaluated_effect_number(effect, "angle", 50.0),
+                fixed: evaluated_effect_bool(effect, "fixed", false),
+            }),
+            "aviutl_luma_key" => Some(VisualEffect::ExEditLumaKey {
+                threshold: evaluated_effect_number(effect, "threshold", 2048.0),
+                feather: evaluated_effect_number(effect, "feather", 512.0),
+                mode: evaluated_effect_number(effect, "mode", 0.0) as u8,
+            }),
+            "aviutl_color_correction" => effect
+                .params
+                .get("coefficients")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .map(VisualEffect::ExEditColorCorrection),
             "color_correction" => Some(VisualEffect::ColorCorrection {
                 brightness: evaluated_effect_number(effect, "brightness", 100.0) / 100.0 - 1.0,
                 contrast: evaluated_effect_number(effect, "contrast", 100.0) / 100.0 - 1.0,
@@ -765,6 +792,11 @@ fn layer_visual_effects(
                 strength: evaluated_effect_number(effect, "strength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
             }),
+            "aviutl_gradient" => effect
+                .params
+                .get("gradient")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .map(VisualEffect::ExEditGradient),
             "gradient" => Some(VisualEffect::Gradient {
                 strength: evaluated_effect_number(effect, "strength", 100.0) / 100.0,
                 center: [
@@ -1994,9 +2026,10 @@ mod tests {
                         strength: 0.25,
                         preserve_luma: false
                     },
-                    VisualEffect::Blur {
-                        size: (frame + 1) as f32,
-                        quality: 1.0
+                    VisualEffect::ExEditBlur {
+                        radii: [(frame + 1) as u32; 2],
+                        glow: 0,
+                        fixed: false
                     },
                     VisualEffect::Blur {
                         size: 8.0,
@@ -2015,7 +2048,7 @@ mod tests {
             "obj.effect('unknown')",
             "obj.draw()",
             "obj.ox=0/0",
-            "obj.effect('模糊','aspect',23)",
+            "obj.effect('模糊','aspect',0/0)",
             "for i=1,128 do effect() end",
         ] {
             let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
@@ -2034,9 +2067,10 @@ mod tests {
             assert_eq!(layer.transform.x, 6.0, "{tail}");
             assert_eq!(
                 layer.effects,
-                [VisualEffect::Blur {
-                    size: 4.0,
-                    quality: 1.0
+                [VisualEffect::ExEditBlur {
+                    radii: [4; 2],
+                    glow: 0,
+                    fixed: false
                 }],
                 "{tail}"
             );

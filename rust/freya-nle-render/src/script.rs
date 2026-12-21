@@ -1196,6 +1196,209 @@ mod tests {
     }
 
     #[test]
+    fn rgb_split_moves_each_channel_and_normalizes_translucent_edges() {
+        let text = text_rasterizer();
+        let render = |mode, angle, strength| {
+            let mut plan = script_plan(&format!(
+                "local p=getpixeldata(); putpixeldata(p); effect('RGB分离','偏移量',1,'角度',{angle},'强度',{strength},'type',{mode}); assert(obj.w+obj.h==4)"
+            ));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![120, 90, 60, 255],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (3, 3), &text, 0.0).unwrap()
+        };
+        let r = [120, 0, 0, 85];
+        let g = [0, 90, 0, 85];
+        let b = [0, 0, 60, 85];
+        for (mode, expected) in [(0, [g, b, r]), (1, [b, g, r]), (2, [b, r, g])] {
+            let frame = render(mode, 90, 100);
+            assert_eq!([0, 1, 2].map(|x| pixel(&frame, x, 1)), expected);
+        }
+        let frame = render(4, 0, 100);
+        assert_eq!(
+            [0, 1, 2].map(|y| pixel(&frame, 1, y)),
+            [[255, 0, 0, 85], [0, 255, 0, 85], [0, 0, 180, 85]]
+        );
+        let frame = render(0, 90, 0);
+        assert_eq!(pixel(&frame, 1, 1), [120, 90, 60, 255]);
+        assert_eq!(pixel(&frame, 0, 1), [0; 4]);
+    }
+
+    #[test]
+    fn directional_blur_weights_repeated_taps_and_clips_fixed_edges() {
+        use freya_nle_core::exo::ScriptFilter;
+        let mut source = Pixmap::new(1, 1).unwrap();
+        source.data_mut().copy_from_slice(&[128, 0, 0, 128]);
+        let apply = |angle, fixed, budget| {
+            filters::apply(
+                source.clone(),
+                ScriptFilter::DirectionalBlur {
+                    radius: 1,
+                    angle,
+                    fixed,
+                },
+                1024,
+                &mut { budget },
+            )
+        };
+        assert_eq!(
+            apply(0.0, true, 1024).unwrap().unwrap().data(),
+            source.data()
+        );
+        let vertical = apply(0.0, false, 1024).unwrap().unwrap();
+        let horizontal = apply(90.0, false, 1024).unwrap().unwrap();
+        let alpha = |map: &Pixmap| {
+            map.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| {
+                    assert_eq!(p[0], p[3]);
+                    p[3]
+                })
+                .collect::<Vec<_>>()
+        };
+        // Rounding +0.5 up gives three samples from +1 and two from -1.
+        assert_eq!(alpha(&vertical), [0, 43, 0, 0, 57, 0, 0, 28, 0]);
+        assert_eq!(alpha(&horizontal), [0, 0, 0, 43, 57, 28, 0, 0, 0]);
+        assert!(matches!(
+            apply(0.0, false, 107),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+    }
+
+    #[test]
+    fn luma_key_uses_one_sided_ramps_and_inclusive_hard_edges() {
+        let text = text_rasterizer();
+        let coverage = |mode, threshold, blur| {
+            let mut plan = script_plan(&format!(
+                "local p=getpixeldata(); putpixeldata(p); effect('亮度键','type',{mode},'基础亮度',{threshold},'模糊',{blur})"
+            ));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 5,
+                height: 1,
+                rgba: vec![
+                    0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 255, 255, 255, 128, 0, 0, 0,
+                    0,
+                ],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            let frame = rasterize_script_object(&output, (5, 1), &text, 0.0).unwrap();
+            [0, 1, 2, 3, 4].map(|x| pixel(&frame, x, 0)[3])
+        };
+        assert_eq!(coverage(0, 2048, 2048), [0, 128, 255, 128, 0]);
+        assert_eq!(coverage(1, 0, 4096), [255, 191, 127, 0, 0]);
+        assert_eq!(coverage(2, 2048, 2048), [0, 128, 254, 0, 0]);
+        assert_eq!(coverage(3, 2048, 1020), [0, 255, 255, 0, 0]);
+        assert_eq!(coverage(2, 2056, 0), [0, 0, 255, 0, 0]);
+        assert_eq!(coverage(0, 4096, 0), [0, 0, 0, 128, 0]);
+        assert_eq!(coverage(1, -1, 0), [0; 5]);
+    }
+
+    #[test]
+    fn color_correction_scales_luma_and_chroma_about_mid_gray() {
+        let text = text_rasterizer();
+        let render = |call: &str| {
+            let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 4,
+                height: 1,
+                rgba: vec![255, 0, 0, 255, 64, 64, 64, 255, 0, 0, 255, 128, 0, 0, 0, 0],
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (4, 1), &text, 0.0).unwrap()
+        };
+        let neutral = render("effect('色调修正')");
+        assert_eq!(neutral.rgba, render("effect('色調補正','色相',360)").rgba);
+        let desaturated = render("effect('色调修正','色度',0)");
+        assert_eq!(pixel(&desaturated, 0, 0), [76, 76, 76, 255]);
+        assert_eq!(pixel(&desaturated, 1, 0), [64, 64, 64, 255]);
+        assert_eq!(pixel(&desaturated, 2, 0), [30, 30, 30, 128]);
+        assert_eq!(pixel(&desaturated, 3, 0), [0; 4]);
+        let flat = render("effect('色调修正','对比度',0)");
+        assert_eq!(pixel(&flat, 0, 0), [128, 128, 128, 255]);
+        assert_eq!(pixel(&flat, 1, 0), [128, 128, 128, 255]);
+        let bright = render("effect('色調補正','明るさ',125,'輝度',50)");
+        assert_eq!(pixel(&bright, 1, 0), [96, 96, 96, 255]);
+        let sat = render("effect('色调修正','亮度',40,'饱和化',1)");
+        assert_eq!(pixel(&sat, 0, 0), [0, 0, 0, 255]);
+        let raw = render("effect('色调修正','亮度',40,'饱和化',0)");
+        assert_eq!(pixel(&raw, 0, 0), [102, 0, 0, 255]);
+    }
+
+    #[test]
+    fn gradient_uses_pixel_centres_and_preserves_source_coverage() {
+        let text = text_rasterizer();
+        let render = |call: &str, pixel: [u8; 4]| {
+            let mut plan = script_plan(&format!("local p=getpixeldata(); putpixeldata(p); {call}"));
+            plan.pixels = Some(freya_nle_core::exo::ScriptPixels {
+                width: 4,
+                height: 4,
+                rgba: pixel.repeat(16),
+            });
+            let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+            rasterize_script_object(&output, (4, 4), &text, 0.0).unwrap()
+        };
+        let frame = render(
+            "effect('渐变','宽',2,'color',0xff0000,'color2',0x0000ff)",
+            [0, 0, 0, 255],
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|y| pixel(&frame, 1, y)),
+            [
+                [255, 0, 0, 255],
+                [191, 0, 64, 255],
+                [64, 0, 191, 255],
+                [0, 0, 255, 255]
+            ]
+        );
+        let frame = render(
+            "effect('グラデーション','角度',-90,'幅',0,'中心X',1,'color',0xff0000,'no_color2',1)",
+            [0, 255, 0, 128],
+        );
+        assert_eq!(pixel(&frame, 2, 1), [255, 0, 0, 128]);
+        assert_eq!(pixel(&frame, 3, 1), [0, 255, 0, 128]);
+        let frame = render(
+            "effect('Gradient','width',2,'no_color',1,'color2',0xff0000)",
+            [0, 0, 255, 255],
+        );
+        assert_eq!(pixel(&frame, 1, 1), [64, 0, 191, 255]);
+        let frame = render(
+            "effect('Gradient','type',1,'width',2,'centerX',0.5,'centerY',0.5,'color',0,'color2',0xffffff)",
+            [0, 0, 0, 255],
+        );
+        assert_eq!([0, 1, 2].map(|x| pixel(&frame, x, 2)[0]), [255, 128, 0]);
+        let frame = render(
+            "effect('渐变','color',0xffffff,'color2',0xffffff)",
+            [0, 0, 0, 0],
+        );
+        assert_eq!(pixel(&frame, 1, 1), [0; 4]);
+        for (mode, expected) in [
+            (0, 128),
+            (1, 160),
+            (2, 0),
+            (3, 56),
+            (4, 136),
+            (5, 80),
+            (6, 128),
+            (7, 64),
+            (8, 128),
+            (9, 64),
+        ] {
+            let frame = render(
+                &format!(
+                    "effect('渐变','color',0xc0c0c0,'color2',0xc0c0c0,'强度',50,'blend',{mode})"
+                ),
+                [64, 64, 64, 255],
+            );
+            assert_eq!(pixel(&frame, 1, 1)[0], expected, "blend {mode}");
+        }
+    }
+
+    #[test]
     fn invert_flips_rows_and_separates_luma_chroma_and_alpha() {
         let text = text_rasterizer();
         let render = |call: &str| {

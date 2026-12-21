@@ -2574,10 +2574,70 @@ fn apply_animation_scripts(
 fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> EvaluatedEffect {
     use crate::exo::ScriptFilter;
     let (id, params) = match filter {
-        ScriptFilter::Blur { radius, .. } => (
-            "blur",
-            BTreeMap::from([("size".into(), Value::from(radius))]),
+        ScriptFilter::RgbSplit(split) => {
+            let [x, y] = split.displacement();
+            (
+                "aviutl_rgb_split",
+                BTreeMap::from([
+                    ("dx".into(), Value::from(x)),
+                    ("dy".into(), Value::from(y)),
+                    ("strength".into(), Value::from(split.strength)),
+                    ("mode".into(), Value::from(split.mode)),
+                ]),
+            )
+        }
+        ScriptFilter::DirectionalBlur {
+            radius,
+            angle,
+            fixed,
+        } => (
+            "aviutl_directional_blur",
+            BTreeMap::from([
+                ("radius".into(), Value::from(radius)),
+                ("angle".into(), Value::from(angle)),
+                ("fixed".into(), Value::from(fixed)),
+            ]),
         ),
+        ScriptFilter::LumaKey {
+            threshold,
+            feather,
+            mode,
+        } => (
+            "aviutl_luma_key",
+            BTreeMap::from([
+                ("threshold".into(), Value::from(threshold)),
+                ("feather".into(), Value::from(feather)),
+                ("mode".into(), Value::from(mode)),
+            ]),
+        ),
+        ScriptFilter::ColorCorrection(correction) => (
+            "aviutl_color_correction",
+            BTreeMap::from([(
+                "coefficients".into(),
+                serde_json::json!(correction.coefficients()),
+            )]),
+        ),
+        ScriptFilter::Gradient(gradient) => (
+            "aviutl_gradient",
+            BTreeMap::from([("gradient".into(), serde_json::json!(gradient))]),
+        ),
+        ScriptFilter::Blur {
+            radius,
+            aspect,
+            glow,
+            fixed,
+        } => {
+            let (x, y) = ScriptFilter::blur_radii(radius, aspect);
+            (
+                "aviutl_blur",
+                BTreeMap::from([
+                    ("radiusX".into(), Value::from(x)),
+                    ("radiusY".into(), Value::from(y)),
+                    ("glow".into(), Value::from(glow)),
+                    ("fixed".into(), Value::from(fixed)),
+                ]),
+            )
+        }
         ScriptFilter::Mosaic { size } => (
             "mosaic",
             BTreeMap::from([("size".into(), Value::from(size))]),
@@ -2625,7 +2685,7 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("blur".into(), Value::from(blur)),
             ]),
         ),
-        ScriptFilter::Clip { .. } => unreachable!("layer filters cannot resize the image"),
+        ScriptFilter::Clip { .. } => unreachable!("layer filters cannot crop the image"),
     };
     EvaluatedEffect {
         effect_index,

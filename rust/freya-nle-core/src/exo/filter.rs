@@ -20,19 +20,128 @@ const INVERT: FilterMapping = FilterMapping {
     ],
 };
 
+const RGB_SPLIT: FilterMapping = FilterMapping {
+    effect_id: "aviutl_rgb_split",
+    aliases: &["RGB分离", "色ずれ", "RGB split"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[],
+};
+
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    if INVERT.aliases.contains(&name) {
-        Some(&INVERT)
-    } else {
-        filter_mapping(name)
+    [&INVERT, &RGB_SPLIT]
+        .into_iter()
+        .find(|mapping| mapping.aliases.contains(&name))
+        .or_else(|| filter_mapping(name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptRgbSplit {
+    distance: u32,
+    angle: f64,
+    pub strength: f32,
+    pub mode: u8,
+}
+
+impl ScriptRgbSplit {
+    pub fn displacement(self) -> [i32; 2] {
+        let (s, c) = self.angle.to_radians().sin_cos();
+        [-s, c].map(|d| (d * f64::from(self.distance)).round() as i32)
+    }
+
+    /// Source offsets for R, G and B. The two mode groups differ only
+    /// in how they normalize colours at translucent edges.
+    pub fn offsets([x, y]: [i32; 2], mode: u8) -> [[i32; 2]; 3] {
+        match mode % 3 {
+            0 => [[x, y], [-x, -y], [0, 0]],
+            1 => [[x, y], [0, 0], [-x, -y]],
+            _ => [[0, 0], [x, y], [-x, -y]],
+        }
+    }
+}
+
+/// Script gradients use offsets in pixels, not normalized catalogue positions.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScriptGradient {
+    pub center: [f32; 2],
+    pub angle: f32,
+    pub width: f32,
+    pub strength: f32,
+    pub colors: [u32; 2],
+    pub disabled: [bool; 2],
+    pub radial: bool,
+    pub blend: u8,
+}
+
+impl ScriptGradient {
+    /// Disabled endpoints fade the other tint into the existing image,
+    /// rather than interpolating towards transparent black.
+    pub fn stops(self) -> [[f32; 4]; 2] {
+        [0, 1].map(|i| {
+            let color = self.colors[if self.disabled[i] { 1 - i } else { i }];
+            let [_, r, g, b] = color.to_be_bytes();
+            [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                if self.disabled[i] { 0.0 } else { self.strength },
+            ]
+        })
+    }
+}
+
+/// ExEdit's five colour tracks are in tenths of a percent or degree.
+/// The host computes the same fixed-point scales for the CPU and GPU paths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptColorCorrection {
+    brightness: i32,
+    contrast: i32,
+    hue: i32,
+    lightness: i32,
+    saturation: i32,
+    saturate: bool,
+}
+
+impl ScriptColorCorrection {
+    /// Y offset (12 fractional bits), Y and C scales (8 fractional bits),
+    /// hue in 1/65536 turns, and the highlight/shadow roll-off switch.
+    pub fn coefficients(self) -> [f32; 5] {
+        let contrast = self.contrast.clamp(0, 2000) * 256 / 1000;
+        let adjustment = contrast - 256;
+        let offset =
+            (self.brightness.clamp(0, 2000) * 4096 / 1000 - 4096) * contrast / 256 - 8 * adjustment;
+        let scale =
+            |track: i32| (track.clamp(0, 2000) * 256 / 1000 + adjustment).clamp(0, 512) as f32;
+        [
+            offset as f32,
+            scale(self.lightness),
+            scale(self.saturation),
+            ((self.hue % 3600) * 65536 / 3600) as f32,
+            f32::from(self.saturate),
+        ]
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    RgbSplit(ScriptRgbSplit),
+    DirectionalBlur {
+        radius: u32,
+        angle: f32,
+        fixed: bool,
+    },
+    LumaKey {
+        threshold: i32,
+        feather: u32,
+        mode: u8,
+    },
+    ColorCorrection(ScriptColorCorrection),
+    Gradient(ScriptGradient),
     Blur {
         radius: u32,
         aspect: i32,
+        glow: u32,
         fixed: bool,
     },
     Monochrome {
@@ -67,9 +176,44 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "aviutl_rgb_split" => Self::RgbSplit(ScriptRgbSplit {
+                distance: 5,
+                angle: 0.0,
+                strength: 1.0,
+                mode: 0,
+            }),
+            "directional_blur" => Self::DirectionalBlur {
+                radius: 20,
+                angle: 50.0,
+                fixed: false,
+            },
+            "luminance_key" => Self::LumaKey {
+                threshold: 2048,
+                feather: 512,
+                mode: 0,
+            },
+            "color_correction" => Self::ColorCorrection(ScriptColorCorrection {
+                brightness: 1000,
+                contrast: 1000,
+                hue: 0,
+                lightness: 1000,
+                saturation: 1000,
+                saturate: false,
+            }),
+            "gradient" => Self::Gradient(ScriptGradient {
+                center: [0.0; 2],
+                angle: 0.0,
+                width: 100.0,
+                strength: 1.0,
+                colors: [0, 0xffffff],
+                disabled: [false; 2],
+                radial: false,
+                blend: 0,
+            }),
             "blur" => Self::Blur {
                 radius: 5,
                 aspect: 0,
+                glow: 0,
                 fixed: false,
             },
             "monochrome" => Self::Monochrome {
@@ -123,13 +267,77 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
-            (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 500.0) as u32,
+            (Self::RgbSplit(s), "偏移度" | "偏移量" | "ずれ幅" | "offset") => {
+                s.distance = value.clamp(0.0, 2000.0) as u32
+            }
+            (Self::RgbSplit(s), "角度" | "angle") => {
+                s.angle = (value.clamp(-3600.0, 3600.0) * 10.0).round() / 10.0
+            }
+            (Self::RgbSplit(s), "强度" | "強さ" | "strength") => {
+                s.strength = ((value.clamp(0.0, 100.0) as u32 * 4096) / 100) as f32 / 4096.0
+            }
+            (Self::RgbSplit(s), "type") if value.fract() == 0.0 && (0.0..=5.0).contains(&value) => {
+                s.mode = value as u8
+            }
+            (Self::DirectionalBlur { radius, .. }, "length") => {
+                *radius = value.clamp(0.0, 500.0) as u32
+            }
+            (Self::DirectionalBlur { angle, .. }, "angle") => {
+                *angle = ((value.clamp(-3600.0, 3600.0) * 10.0).round() / 10.0) as f32
+            }
+            (Self::LumaKey { threshold, .. }, "threshold") => {
+                *threshold = value.clamp(-4096.0, 8192.0) as i32
+            }
+            (Self::LumaKey { feather, .. }, "blend" | "blur") => {
+                *feather = value.clamp(0.0, 4096.0) as u32
+            }
+            (Self::LumaKey { mode, .. }, "type")
+                if value.fract() == 0.0 && (0.0..=3.0).contains(&value) =>
+            {
+                *mode = value as u8
+            }
+            (Self::ColorCorrection(c), name) => {
+                let track = (value.clamp(0.0, 200.0) * 10.0).round() as i32;
+                match name {
+                    "brightness" => c.brightness = track,
+                    "contrast" => c.contrast = track,
+                    "lightness" => c.lightness = track,
+                    "saturation" => c.saturation = track,
+                    "hue" => c.hue = (value.clamp(-3600.0, 3600.0) * 10.0).round() as i32,
+                    "饱和化" | "飽和する" | "saturate" => c.saturate = value != 0.0,
+                    _ => return false,
+                }
+            }
+            (Self::Gradient(g), "centerX") => g.center[0] = value as f32,
+            (Self::Gradient(g), "centerY") => g.center[1] = value as f32,
+            (Self::Gradient(g), "angle") => g.angle = (value % 360.0) as f32,
+            (Self::Gradient(g), "width") => g.width = value.max(0.0) as f32,
+            (Self::Gradient(g), "strength") => {
+                g.strength = (value.clamp(0.0, 100.0) / 100.0) as f32
+            }
+            (Self::Gradient(g), "color" | "color2") => {
+                g.colors[usize::from(param == "color2")] = (value as i64 & 0xffffff) as u32
+            }
+            (Self::Gradient(g), "no_color" | "no_color2") => {
+                g.disabled[usize::from(param == "no_color2")] = value != 0.0
+            }
+            (Self::Gradient(g), "type") if value == 0.0 || value == 1.0 => g.radial = value == 1.0,
+            (Self::Gradient(g), "blend")
+                if value.fract() == 0.0 && (0.0..=9.0).contains(&value) =>
+            {
+                g.blend = value as u8
+            }
+            (Self::Blur { radius, .. }, "size") => *radius = value.clamp(0.0, 1000.0) as u32,
             (Self::Blur { aspect, .. }, "长宽比" | "横纵比" | "縦横比" | "aspect") => {
-                *aspect = value.clamp(-100.0, 100.0) as i32
+                *aspect = (value.clamp(-100.0, 100.0) * 10.0).round() as i32
             }
-            (Self::Blur { fixed, .. }, "固定大小" | "サイズ固定" | "fixed") => {
-                *fixed = value != 0.0
+            (Self::Blur { glow, .. }, "发光强度" | "発光強度" | "glow") => {
+                *glow = value.clamp(0.0, 60.0) as u32
             }
+            (
+                Self::Blur { fixed, .. } | Self::DirectionalBlur { fixed, .. },
+                "固定大小" | "サイズ固定" | "fixed",
+            ) => *fixed = value != 0.0,
             (Self::Monochrome { color, .. }, "color") => *color = (value as i64 & 0xffffff) as u32,
             (Self::Monochrome { strength, .. }, "strength") => {
                 *strength = (value.clamp(0.0, 100.0) / 100.0) as f32
@@ -157,12 +365,13 @@ impl ScriptFilter {
         true
     }
 
+    /// Aspect is in tenths of a percent, as on the classic trackbar.
     pub fn blur_radii(radius: u32, aspect: i32) -> (u32, u32) {
-        let aspect = aspect.clamp(-100, 100);
-        let radius = radius.min(500);
+        let aspect = aspect.clamp(-1000, 1000);
+        let radius = radius.min(1000);
         (
-            radius * (100 + aspect.min(0)) as u32 / 100,
-            radius * (100 - aspect.max(0)) as u32 / 100,
+            radius * (1000 + aspect.min(0)) as u32 / 1000,
+            radius * (1000 - aspect.max(0)) as u32 / 1000,
         )
     }
 
@@ -177,10 +386,23 @@ impl ScriptFilter {
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::RgbSplit(split) => {
+                let [x, y] = split.displacement().map(i32::unsigned_abs);
+                (width.saturating_add(2 * x), height.saturating_add(2 * y))
+            }
+            Self::DirectionalBlur {
+                radius,
+                fixed: false,
+                ..
+            } => {
+                let pad = 2 * radius.min(500);
+                (width.saturating_add(pad), height.saturating_add(pad))
+            }
             Self::Blur {
                 radius,
                 aspect,
                 fixed: false,
+                ..
             } => {
                 let (x, y) = Self::blur_radii(radius, aspect);
                 (width.saturating_add(2 * x), height.saturating_add(2 * y))

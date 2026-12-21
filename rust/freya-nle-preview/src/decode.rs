@@ -944,6 +944,125 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn script_image_and_animation_filters_match_on_gpu() {
+        use crate::{PreviewPlanner, PreviewSurface};
+        use freya_nle_core::api::TimelineState;
+        use serde_json::json;
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut surface = PreviewSurface::new(device, queue);
+        let text = TextRasterizer::new();
+        let mut generation = 0;
+        let mut render = |image: &str, animation: &str| {
+            let document = TimelineState::from_json(&serde_json::to_vec(&json!({
+                "version":3, "settings":{"width":16,"height":16,"fps":30,"sampleRate":48000},
+                "scenes":[{"id":1,"duration":30,"width":16,"height":16}],
+                "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"layer":0,
+                    "effects":[
+                        {"id":"aviutl_script","params":{"scriptBody":format!("load('figure','circle',0x4180ba,8); {image}")}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":animation}}
+                    ]}]
+            })).unwrap()).unwrap().snapshot();
+            let mut planner = PreviewPlanner::new(&document, None);
+            let plan = planner.build(&document, 1, 0).unwrap();
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+            assert_eq!(
+                plan.scene.layers[0].effects.is_empty(),
+                animation.is_empty(),
+                "{animation}"
+            );
+            let mut errors = Vec::new();
+            let mut decoded = decode_scene(
+                plan.scene,
+                &mut HashMap::new(),
+                &mut ImageCache::default(),
+                &mut HashMap::new(),
+                &text,
+                &mut errors,
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            // The decoded object fills 16x16. Leave a margin so an expanded
+            // kernel cannot pass by clipping at the original texture bounds.
+            decoded.width = 32;
+            decoded.height = 32;
+            generation += 1;
+            surface.compose(&decoded, generation);
+            surface.read_rgba().unwrap()
+        };
+        let original = render("", "");
+        assert_eq!(render("", "effect('RGB分离','偏移度',0)"), original);
+        let halo = render("", "effect('方向模糊','范围',3,'角度',90)");
+        let outside = (16 * 32 + 7) * 4;
+        assert!(halo[outside] > original[outside]);
+        let fixed = render("", "effect('方向模糊','范围',3,'角度',90,'固定大小',1)");
+        assert_eq!(fixed[outside], original[outside]);
+        let split = render("", "effect('RGB分离','偏移度',3,'角度',90,'type',1)");
+        assert!(split[outside + 2] > original[outside + 2]);
+        let above = (7 * 32 + 16) * 4;
+        assert_eq!(split[above + 2], original[above + 2]);
+        let wide = render("", "effect('模糊','范围',4,'长宽比',100)");
+        assert!(wide[outside] > original[outside]);
+        assert_eq!(wide[above], original[above]);
+        assert_eq!(
+            render("", "effect('模糊','范围',0,'发光强度',60)"),
+            original
+        );
+        for body in [
+            "effect('模糊','范围',4,'长宽比',100)",
+            "effect('ぼかし','範囲',5,'縦横比',-100,'サイズ固定',1,'発光強度',60)",
+            "effect('模糊','范围',5,'长宽比',23.4);effect('方向模糊','范围',2,'角度',0)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',12);effect('模糊','范围',4,'发光强度',60)",
+            "effect('RGB分离','偏移度',4,'角度',0,'type',0)",
+            "effect('RGB分离','偏移度',3,'角度',90,'type',1)",
+            "effect('RGB分离','偏移度',4,'角度',-35,'type',2,'强度',55)",
+            "effect('色ずれ','ずれ幅',2,'角度',90,'type',3)",
+            "effect('方向模糊','范围',3,'角度',45);effect('RGB分离','偏移度',4,'角度',45,'type',4)",
+            "effect('RGB分离','偏移度',4,'角度',-90,'type',5,'强度',60);effect('方向模糊','范围',2,'角度',0)",
+            "effect('方向模糊','范围',3,'角度',0)",
+            "effect('方向模糊','范围',6,'角度',90)",
+            "effect('方向ブラー','範囲',3,'角度',-28,'サイズ固定',1)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',10); effect('方向模糊','范围',2,'角度',30); effect('方向模糊','范围',3,'角度',120); effect('反转','上下翻转',1)",
+            "effect('亮度键')",
+            "effect('ルミナンスキー','基準輝度',0,'ぼかし',4096,'type',1)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',12); effect('亮度键','type',2,'模糊',2000)",
+            "effect('渐变','color',0,'color2',0xffffff,'宽',12); effect('亮度键','type',3,'模糊',640)",
+            "effect('色调修正','色相',-72.3,'色度',130,'发光度',80,'对比度',120,'亮度',110)",
+            "effect('色調補正','明るさ',43,'飽和する',1)",
+            "effect('Color correction','saturation',0)",
+            "effect('渐变','color',0xff0000,'color2',0x0000ff,'宽',9,'中心X',1,'角度',-30)",
+            "effect('渐变','color',0xffff00,'no_color2',1,'宽',7,'type',1,'强度',70,'blend',5)",
+            "effect('渐变','color',0x202020,'color2',0xffffff,'宽',9,'blend',8)",
+            "effect('渐变','color',0xff0000,'color2',0x0044aa,'宽',9,'blend',9)",
+            "effect('渐变','no_color',1,'color2',0x00ff00,'宽',0,'角度',-90); effect('反转','左右翻转',1)",
+            "effect('斜向裁剪','角度',45,'模糊',3,'宽',-4)",
+        ] {
+            let cpu = render(body, "");
+            let gpu = render("", body);
+            assert!(cpu != original, "no change: {body}");
+            // The CPU path has already drawn into a 16x16 canvas, so only
+            // compare the common region. The halo is checked separately.
+            let (index, error) = cpu
+                .iter()
+                .zip(&gpu)
+                .enumerate()
+                .filter(|(i, _)| (8..24).contains(&(i / 4 % 32)) && (8..24).contains(&(i / 128)))
+                .map(|(i, (a, b))| (i, a.abs_diff(*b)))
+                .max_by_key(|&(_, error)| error)
+                .unwrap();
+            assert!(
+                error <= 2,
+                "{body}: byte {index}, CPU {}, GPU {}",
+                cpu[index],
+                gpu[index]
+            );
+        }
+    }
+
+    #[test]
     fn a_script_layer_decodes_to_its_draws_and_reports_its_script_by_name() {
         let scene = PreviewScene {
             instance_key: 1,

@@ -2073,12 +2073,26 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     }
     let Value::Table(current) = field(vm, state, "resource") else {
         // No sprite was loaded. Only an animation can target the underlying
-        // layer, and its visual pass cannot crop or blur one axis separately.
+        // layer, and its visual pass cannot crop the layer yet.
         if !matches!(field(vm, state, "animation"), Value::Bool(true))
             || matches!(filter, ScriptFilter::Clip { .. })
-            || matches!(filter, ScriptFilter::Blur { aspect, .. } if aspect != 0)
         {
             return Err(unsupported(vm));
+        }
+        if matches!(
+            filter,
+            ScriptFilter::DirectionalBlur { fixed: false, .. }
+                | ScriptFilter::RgbSplit(_)
+                | ScriptFilter::Blur { fixed: false, .. }
+        ) {
+            let obj = obj_table(vm, state)?;
+            let w = read_number(vm, obj, "w").unwrap_or_default() as u32;
+            let h = read_number(vm, obj, "h").unwrap_or_default() as u32;
+            if w > 0 && h > 0 {
+                let (w, h) = filter.dimensions(w, h);
+                set_table_field(vm, obj, "w", Value::Int(w.into()))?;
+                set_table_field(vm, obj, "h", Value::Int(h.into()))?;
+            }
         }
         let data = vm.create_userdata(filter);
         table_set(vm, effects, Value::Int(count + 1), data)?;
@@ -2848,6 +2862,39 @@ mod tests {
     }
 
     #[test]
+    fn blur_uses_tenths_of_percent_and_updates_both_script_sizes() {
+        let body = "effect('模糊','范围',1500,'长宽比',-45.6,'发光强度',100); effect('Blur','fixed',true); obj.ox=obj.w; obj.oy=obj.h";
+        let output = super::evaluate(
+            body,
+            &context(),
+            &ScriptDrawBudget::default(),
+            Some((10, 15)),
+        )
+        .unwrap();
+        assert_eq!((output.transform.ox, output.transform.oy), (1098.0, 2015.0));
+        let output = evaluate(&format!("load('figure','circle',0,10);{body}; draw()")).unwrap();
+        let t = &output.draws[0].transform;
+        assert_eq!((t.ox, t.oy), (1108.0, 2020.0));
+    }
+
+    #[test]
+    fn directional_blur_expands_both_axes_unless_fixed() {
+        let body = "effect('方向模糊','范围',3,'角度',90); effect('方向ブラー','サイズ固定',1); obj.ox=obj.w; obj.oy=obj.h";
+        let output = super::evaluate(
+            body,
+            &context(),
+            &ScriptDrawBudget::default(),
+            Some((10, 15)),
+        )
+        .unwrap();
+        assert_eq!((output.transform.ox, output.transform.oy), (16.0, 21.0));
+        let output = evaluate(&format!("load('figure','circle',0,10); {body}; draw()")).unwrap();
+        let t = &output.draws[0].transform;
+        // Figure size is a radius; the loaded sprite is 20 by 20.
+        assert_eq!((t.ox, t.oy), (26.0, 26.0));
+    }
+
+    #[test]
     fn named_filters_need_a_resource_and_valid_parameters() {
         let output = evaluate("obj.effect()").unwrap();
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
@@ -2860,6 +2907,13 @@ mod tests {
             "effect('Blur','size',0/0)",
             "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
+            "effect('渐变','blend',10)",
+            "effect('渐变','type',2)",
+            "effect('渐变','blend',0.5)",
+            "effect('亮度键','type',4)",
+            "effect('亮度键','type',1.5)",
+            "effect('RGB分离','type',6)",
+            "effect('RGB分离','type',-1)",
             "for i=1,129 do effect('モザイク') end",
         ] {
             assert!(

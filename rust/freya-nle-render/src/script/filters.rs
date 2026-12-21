@@ -18,8 +18,14 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
-        ScriptFilter::Blur { .. } => 2 * bytes,
-        ScriptFilter::Clip { .. } => bytes,
+        ScriptFilter::Blur { radius: 0, .. } => 0,
+        // Output pixmap, one float pixel per destination and a reusable scanline.
+        ScriptFilter::Blur { .. } => {
+            bytes + (bytes / 4 + w.max(h) as usize) * size_of::<[f32; 4]>()
+        }
+        ScriptFilter::Clip { .. }
+        | ScriptFilter::DirectionalBlur { .. }
+        | ScriptFilter::RgbSplit(_) => bytes,
         _ => 0,
     };
     if image.data().len() + extra > available {
@@ -29,6 +35,131 @@ pub(super) fn apply(
         .checked_sub(extra.max(bytes))
         .ok_or(ScriptRasterError::BufferBudget)?;
     match filter {
+        ScriptFilter::RgbSplit(split) => {
+            let displacement = split.displacement();
+            if displacement == [0, 0] {
+                return Ok(Some(image));
+            }
+            let offsets = freya_nle_core::exo::ScriptRgbSplit::offsets(displacement, split.mode);
+            let [px, py] = displacement.map(i32::abs);
+            let mut dest = new_buffer(w, h, bytes)?;
+            let src = image.data().as_chunks::<4>().0;
+            let sample = |x: i32, y: i32| {
+                if (x as u32) < image.width() && (y as u32) < image.height() {
+                    src[y as usize * image.width() as usize + x as usize]
+                } else {
+                    [0; 4]
+                }
+            };
+            for (row, pixels) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                let y = row as i32 - py;
+                for (col, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let x = col as i32 - px;
+                    let base = sample(x, y);
+                    let shifted = offsets.map(|[dx, dy]| sample(x + dx, y + dy));
+                    let mix =
+                        |a: u8, b: f32| f32::from(a) * (1.0 - split.strength) + b * split.strength;
+                    let alpha = mix(
+                        base[3],
+                        shifted.iter().map(|s| f32::from(s[3])).sum::<f32>() / 3.0,
+                    );
+                    p[3] = alpha.round() as u8;
+                    // A normalizes straight RGB by the sum of coverages capped
+                    // at one. B uses their mean, retaining brighter fringes.
+                    let scale = if split.mode < 3 {
+                        (alpha / 255.0).max(1.0 / 3.0)
+                    } else {
+                        1.0
+                    };
+                    for i in 0..3 {
+                        p[i] = (mix(base[i], f32::from(shifted[i][i])) * scale)
+                            .min(alpha)
+                            .round() as u8;
+                    }
+                }
+            }
+            image = dest;
+        }
+        ScriptFilter::DirectionalBlur {
+            radius,
+            angle,
+            fixed,
+        } => {
+            if radius == 0 {
+                return Ok(Some(image));
+            }
+            let (step, half) = crate::effects::directional_kernel(radius, angle);
+            // Merge repeated coordinates on oversampled lines before charging work.
+            let mut taps = Vec::<([i32; 2], u32)>::new();
+            for i in -half..=half {
+                let pos = step.map(|v| (v * i + 32768) >> 16);
+                if let Some((last, n)) = taps.last_mut()
+                    && *last == pos
+                {
+                    *n += 1;
+                } else {
+                    taps.push((pos, 1));
+                }
+            }
+            *work = work
+                .checked_sub(bytes.saturating_mul(taps.len() - 1))
+                .ok_or(ScriptRasterError::BufferBudget)?;
+            let mut dest = new_buffer(w, h, bytes)?;
+            let pad = if fixed { 0 } else { radius.min(500) as i32 };
+            let src = image.data().as_chunks::<4>().0;
+            for (y, row) in dest.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0;
+                    for &([dx, dy], weight) in &taps {
+                        let sx = (x as i32 - pad + dx) as u32;
+                        let sy = (y as i32 - pad + dy) as u32;
+                        if sx < image.width() && sy < image.height() {
+                            count += weight;
+                            let sample = src[(sy * image.width() + sx) as usize];
+                            for i in 0..4 {
+                                sum[i] += u32::from(sample[i]) * weight;
+                            }
+                        }
+                    }
+                    if !fixed {
+                        count = (2 * half + 1) as u32;
+                    }
+                    *pixel = sum.map(|v| ((v + count / 2) / count) as u8);
+                }
+            }
+            image = dest;
+        }
+        ScriptFilter::LumaKey {
+            threshold,
+            feather,
+            mode,
+        } => {
+            // Threshold is the fully retained end of the ramp. Both band
+            // modes use feather as a half-width; mode 3 has hard edges.
+            for p in image.data_mut().as_chunks_mut::<4>().0 {
+                if p[3] == 0 {
+                    continue;
+                }
+                let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / f32::from(p[3]));
+                let dy = (4096.0 * (0.299 * r + 0.587 * g + 0.114 * b)).round() - threshold as f32;
+                let distance = match mode {
+                    0 => dy,
+                    1 => -dy,
+                    _ => -dy.abs(),
+                };
+                let coverage = if feather == 0 || mode == 3 {
+                    f32::from(distance >= -(feather as f32))
+                } else {
+                    (1.0 + distance / feather as f32).clamp(0.0, 1.0)
+                };
+                for channel in p {
+                    *channel = (f32::from(*channel) * coverage).round() as u8;
+                }
+            }
+        }
+        ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
+        ScriptFilter::Gradient(g) => gradient(&mut image, g),
         ScriptFilter::Monochrome {
             color,
             strength,
@@ -152,10 +283,12 @@ pub(super) fn apply(
                 }
             }
         }
+        ScriptFilter::Blur { radius: 0, .. } => (),
         ScriptFilter::Blur {
             radius,
             aspect,
             fixed,
+            glow,
         } => {
             let (rx, ry) = ScriptFilter::blur_radii(radius, aspect);
             let mut dest = new_buffer(w, h, bytes)?;
@@ -167,13 +300,105 @@ pub(super) fn apply(
                 offset,
                 (image.width(), image.height()),
             );
-            let mut scratch = new_buffer(w, h, bytes)?;
-            box_pass(&dest, &mut scratch, rx as usize, false);
-            box_pass(&scratch, &mut dest, ry as usize, true);
+            blur(&mut dest, [rx, ry], fixed, glow);
             image = dest;
         }
     }
     Ok(Some(image))
+}
+
+fn correct_color(image: &mut Pixmap, [offset, y_scale, c_scale, hue, saturate]: [f32; 5]) {
+    if [offset, y_scale, c_scale, hue] == [0.0, 256.0, 256.0, 0.0] {
+        return;
+    }
+    const TURN: f32 = 65536.0 / std::f32::consts::TAU;
+    for p in image.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = f32::from(p[3]);
+        if alpha == 0.0 {
+            continue;
+        }
+        let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / alpha);
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        let mut cb = ((b - y) * (4096.0 / 1.772)).round();
+        let mut cr = ((r - y) * (4096.0 / 1.402)).round();
+        if hue != 0.0 {
+            let radius = cb.abs().max(cr.abs());
+            let phase = (cr.atan2(cb) * TURN).trunc() + hue;
+            let (s, c) = (phase / TURN).sin_cos();
+            cb = (radius * c).trunc();
+            cr = (radius * s).trunc();
+        }
+        let mut light = ((y * 4096.0).round() * y_scale / 256.0).floor() + offset;
+        cb = (cb * c_scale / 256.0).floor();
+        cr = (cr * c_scale / 256.0).floor();
+        if saturate != 0.0 {
+            let roll = (1.0 + light / 1024.0)
+                .min(3.0 - light / 4096.0)
+                .clamp(0.0, 1.0);
+            cb = (cb * roll).floor();
+            cr = (cr * roll).floor();
+            light = light.clamp(0.0, 8192.0);
+        }
+        let delta = [1.402 * cr, -0.344136 * cb - 0.714136 * cr, 1.772 * cb];
+        for (channel, d) in p.iter_mut().zip(delta) {
+            *channel = (((light + d) / 4096.0).clamp(0.0, 1.0) * alpha).round() as u8;
+        }
+    }
+}
+
+fn gradient(image: &mut Pixmap, g: freya_nle_core::exo::ScriptGradient) {
+    let [start, end] = g.stops();
+    let [nx, ny] = ScriptFilter::clip_normal(g.angle);
+    let w = image.width() as usize;
+    let x0 = 0.5 - w as f32 * 0.5 - g.center[0];
+    let y0 = 0.5 - image.height() as f32 * 0.5 - g.center[1];
+    for (y, row) in image.data_mut().chunks_exact_mut(4 * w).enumerate() {
+        let dy = y0 + y as f32;
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if p[3] == 0 {
+                continue;
+            }
+            let dx = x0 + x as f32;
+            let d = if g.radial {
+                dx.hypot(dy)
+            } else {
+                -(dx * nx + dy * ny)
+            };
+            let t = if g.width == 0.0 {
+                f32::from(d >= 0.0)
+            } else {
+                (d / g.width + if g.radial { 0.0 } else { 0.5 }).clamp(0.0, 1.0)
+            };
+            let tint = |i: usize| start[i] + (end[i] - start[i]) * t;
+            let strength = tint(3);
+            let alpha = f32::from(p[3]);
+            let light_delta = if matches!(g.blend, 8 | 9) {
+                let delta = |i: usize| tint(i) - f32::from(p[i]) / alpha;
+                0.299 * delta(0) + 0.587 * delta(1) + 0.114 * delta(2)
+            } else {
+                0.0
+            };
+            for (i, channel) in p[..3].iter_mut().enumerate() {
+                let base = f32::from(*channel) / alpha;
+                let color = tint(i);
+                let blended = match g.blend {
+                    1 => base + color,
+                    2 => base - color,
+                    3 => base * color,
+                    4 => 1.0 - (1.0 - base) * (1.0 - color),
+                    5 if base < 0.5 => 2.0 * base * color,
+                    5 => 1.0 - 2.0 * (1.0 - base) * (1.0 - color),
+                    6 => base.max(color),
+                    7 => base.min(color),
+                    8 => base + light_delta,
+                    9 => color - light_delta,
+                    _ => color,
+                };
+                *channel =
+                    ((base + (blended - base) * strength).clamp(0.0, 1.0) * alpha).round() as u8;
+            }
+        }
+    }
 }
 
 fn copy_rows(
@@ -191,27 +416,132 @@ fn copy_rows(
     }
 }
 
-/// Sliding sums with transparent padding: time is linear even for large radii.
-fn box_pass(src: &Pixmap, dst: &mut Pixmap, radius: usize, vertical: bool) {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let (lines, len, stride, line_step) = if vertical { (w, h, w, 1) } else { (h, w, 1, w) };
-    let divisor = (radius * 2 + 1) as u32;
-    for line in 0..lines {
-        let index = |i: usize| (line * line_step + i * stride) * 4;
-        let mut sum = [0u32; 4];
-        for i in 0..len + radius {
-            for (c, total) in sum.iter_mut().enumerate() {
-                if i < len {
-                    *total += u32::from(src.data()[index(i) + c]);
+/// Alpha-weighted colour in float scratch space keeps faint halos alive across
+/// all four passes. Only luma is averaged in the exponential domain.
+fn blur(image: &mut Pixmap, radii: [u32; 2], fixed: bool, glow: u32) {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let k = crate::effects::blur_exponent(glow);
+    let mut pixels = image
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            let [r, g, b, a] = p.map(f32::from);
+            if k == 0.0 || a == 0.0 {
+                return [r, g, b, a];
+            }
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            let chroma = |d: f32| (d / a * 256.0).round().clamp(-128.0, 127.0) * a / 256.0;
+            [
+                (k * y / a).exp() * a,
+                chroma((b - y) / 1.772),
+                chroma((r - y) / 1.402),
+                a,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut line = vec![[0.0; 4]; w.max(h)];
+    for (radius, vertical) in crate::effects::blur_passes(radii) {
+        let r = radius as usize;
+        let (lines, len, stride, step) = if vertical { (w, h, w, 1) } else { (h, w, 1, w) };
+        for j in 0..lines {
+            let at = |i: usize| j * step + i * stride;
+            for (i, p) in line[..len].iter_mut().enumerate() {
+                *p = pixels[at(i)];
+            }
+            let mut sum = [0.0_f64; 4];
+            let mut end = 0;
+            for i in 0..len {
+                let start = i.saturating_sub(r);
+                while end < (i + r + 1).min(len) {
+                    for (s, v) in sum.iter_mut().zip(line[end]) {
+                        *s += f64::from(v);
+                    }
+                    end += 1;
                 }
-                if i > radius * 2 {
-                    *total -= u32::from(src.data()[index(i - radius * 2 - 1) + c]);
+                if start > 0 {
+                    for (s, v) in sum.iter_mut().zip(line[start - 1]) {
+                        *s -= f64::from(v);
+                    }
                 }
-                if i >= radius {
-                    dst.data_mut()[index(i - radius) + c] =
-                        ((*total + divisor / 2) / divisor) as u8;
-                }
+                let count = if fixed { end - start } else { 2 * r + 1 };
+                pixels[at(i)] = sum.map(|v| (v / count as f64) as f32);
             }
         }
+    }
+    for (p, [x, cb, cr, a]) in image
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pixels)
+    {
+        let rgb = if k > 0.0 && a > 0.0 {
+            let y = (x / a).ln() * a / k;
+            [
+                y + 1.402 * cr,
+                y - 0.344136 * cb - 0.714136 * cr,
+                y + 1.772 * cb,
+            ]
+        } else {
+            [x, cb, cr]
+        };
+        p[3] = a.round() as u8;
+        for (c, value) in p.iter_mut().zip(rgb) {
+            *c = value.min(a).round() as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_blur_splits_the_radius_and_only_exponentiates_luma() {
+        let render = |radius, glow, fixed| {
+            let mut image = Pixmap::new(5, 1).unwrap();
+            image.data_mut().fill(255);
+            for (i, p) in image
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                if i != 2 {
+                    p[..3].fill(0);
+                }
+            }
+            let filter = ScriptFilter::Blur {
+                radius,
+                aspect: 1000,
+                glow,
+                fixed,
+            };
+            let mut budget = usize::MAX;
+            apply(image, filter, usize::MAX, &mut budget)
+                .unwrap()
+                .unwrap()
+        };
+        let linear = render(2, 0, true);
+        assert_eq!(
+            linear
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+            [43, 57, 85, 57, 43]
+        );
+        let glow = render(2, 60, true);
+        // ln((1.06^256+2)/3) / (256*ln(1.06)) = 0.9263...
+        assert_eq!(&glow.data()[8..12], &[236, 236, 236, 255]);
+        let expanded = render(2, 60, false);
+        assert_eq!((expanded.width(), expanded.height()), (9, 1));
+        assert_eq!(&expanded.data()[..4], &[0, 0, 0, 28]);
+        assert_eq!(render(0, 60, true).data()[8], 255);
     }
 }

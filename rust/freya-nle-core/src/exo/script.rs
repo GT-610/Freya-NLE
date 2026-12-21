@@ -660,7 +660,15 @@ fn parse_dialog(builder: &mut EntryBuilder, body: &str) {
 
 /// `0xffffff` — six or eight hex digits.
 fn parse_color(body: &str) -> Option<u32> {
-    let body = body.trim().strip_prefix("0x").unwrap_or(body.trim());
+    let body = body.trim();
+    let body = ['\'', '"']
+        .into_iter()
+        .find_map(|q| body.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(body);
+    let body = body
+        .strip_prefix("0x")
+        .or_else(|| body.strip_prefix("0X"))
+        .unwrap_or(body);
     if body.len() < 6 || body.len() > 8 || !body.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -736,6 +744,9 @@ mod tests {
         let entry = &ScriptFile::parse(text.as_bytes()).entries[0];
         assert_eq!(entry.color, Some(0xff_ff_ff));
         assert!(entry.file);
+        assert_eq!(parse_color("\"0x000000\""), Some(0));
+        assert_eq!(parse_color("'0Xff0001'"), Some(0xff0001));
+        assert_eq!(parse_color("\"0x000000'"), None);
 
         let text = "@tra\r\n--twopoint\r\n--param:100\r\n--speed:1,0\r\n";
         let entry = &ScriptFile::parse(text.as_bytes()).entries[0];
