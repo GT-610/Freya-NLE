@@ -59,6 +59,31 @@ All notable changes to Freya NLE are documented in this file.
     while the instruction budget still bounds each frame.
   - Classic `rand` returns integers including both endpoints. Negative seeds
     share the classic sequence; other seeds use Freya clip IDs.
+  - Classic `发光`/`発光`/`Emission` is the thresholded diffusion filter, with
+    `扩散度` accepted as its radius key. `辉光`/`グロー`/`Glow` is a separate
+    filter and remains unsupported rather than being approximated by emission.
+  - `obj.setoption("blend", …)` follows ExEdit's own conversion: a numeric
+    string counts as a mode, fractions truncate, values clamp to the stored
+    four bits, and a nil, boolean or table value leaves the current mode alone
+    instead of failing the script. An `obj.effect` parameter is read the same
+    way, so text that is not a number selects zero. `obj.load` with no type and
+    `obj.setfont` with no name return without touching the object, as do a
+    pathless `obj.load("image" | "movie")` (which clears the image so later
+    filters act on it), instead of aborting the script.
+  - `dofile(path)` runs a Lua helper from the script's own directory or the
+    package's script directory and returns its results, the way ExEdit's base
+    library does. Reads stay inside those two roots, so a path that resolves
+    elsewhere is refused instead of executed.
+  - `obj.setoption("antialias", 0)` turns edge smoothing off for the draws that
+    follow it, and any other value turns it back on. The default stays smooth.
+    `obj.setoption("culling", 1)` drops the back face of an `obj.drawpoly`
+    quad, where a clockwise vertex order is the front face. The other object
+    options (`billboard`, `shadow`, `focus_mode`) are recorded but do not
+    change the 2D picture yet.
+  - `obj.drawpoly` reads its trailing argument as ExEdit does: a 12-bit
+    transparency, so `0` is opaque and `1` is clear. A partial texture
+    coordinate list is accepted and leaves the unnamed corners at zero, where
+    it used to fail the evaluation.
   - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded
     image before drawing or copying it. These CPU approximations run once per
     call; small filtered sprites allow up to 4,096 draws per frame. Other named

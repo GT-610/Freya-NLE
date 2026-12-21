@@ -246,7 +246,9 @@ impl ScriptGlow {
         match param {
             "intensity" | "強度" | "strength" => self.intensity = percent(),
             "threshold" | "閾値" => self.threshold = percent(),
-            "radius" | "扩散" | "拡散度" => self.radius = integer.clamp(10.0, 2000.0) as u32,
+            "radius" | "diffusion" | "扩散" | "扩散度" | "拡散度" => {
+                self.radius = integer.clamp(10.0, 2000.0) as u32
+            }
             "扩散速度" | "拡散速度" | "speed" => {
                 self.speed = integer.clamp(0.0, 60.0) as u32
             }
@@ -557,7 +559,10 @@ impl ScriptFilter {
                 angle: 50.0,
                 fixed: false,
             },
-            "glow" => Self::Glow(ScriptGlow::default()),
+            // Classic 発光/发光 is the thresholded diffusion filter above.
+            // グロー/辉光 is a different filter (blur, shape, light only) and is
+            // not represented by this variant.
+            "emission" => Self::Glow(ScriptGlow::default()),
             "radial_blur" => Self::RadialBlur(ScriptRadialBlur {
                 strength: 200,
                 center: [0; 2],
@@ -1042,6 +1047,7 @@ impl ScriptFilter {
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::Glow(_) => (width, height),
             Self::QuarterTurns(1 | 3) => (height, width),
             Self::Mask(m) if !m.invert && m.figure_size().contains(&0) => (0, 0),
             Self::Border { radius, .. } => {

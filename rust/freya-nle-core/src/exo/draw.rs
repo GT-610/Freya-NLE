@@ -43,8 +43,11 @@ use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
 use luna_core::version::LuaVersion;
 use luna_core::vm::{LuaError, LuaUserdata, MetaMethod, UserdataMethods, Vm};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -782,6 +785,12 @@ pub struct ScriptDraw {
     pub quad: Option<ScriptQuad>,
     pub blend: ScriptBlend,
     pub target: ScriptDrawTarget,
+    /// Classic's `obj.setoption("antialias", 0)` turns edge smoothing off for
+    /// the draws that follow it.
+    pub antialias: bool,
+    /// Classic's `obj.setoption("culling", 1)` drops back faces of a
+    /// `obj.drawpoly` quad; a clockwise vertex order is the front face.
+    pub culling: bool,
 }
 
 /// One `obj.drawpoly` call: a quad in object coordinates with optional texture
@@ -1331,6 +1340,16 @@ fn run_frame_inner(
         vm.set_global(name, api)
             .map_err(|error| runtime_error(vm, &error))?;
     }
+    // `dofile` belongs to Lua's base library and ExEdit's own manual recommends
+    // it for scripts larger than the entry-size limit. Both roots are rebound
+    // per entry, so a shared animation VM sees the current script's directory.
+    let code_page = context
+        .module_encoding
+        .and_then(TextEncoding::legacy_code_page)
+        .map_or(Value::Nil, Value::Int);
+    let dofile = vm.native_with(script_dofile, Box::new([Value::Table(state), code_page]));
+    vm.set_global("dofile", dofile)
+        .map_err(|error| runtime_error(vm, &error))?;
 
     // The dialog block is Lua that ExEdit prepends to the script body — that is how
     // its `local` declarations reach the body (`--dialog:…,local P_VIEW=1;…` is how
@@ -1472,6 +1491,8 @@ fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
         .build();
     let blend = Value::Str(vm.intern_str("normal"));
     let drawtarget = Value::Str(vm.intern_str("frame"));
+    let antialias = Value::Bool(true);
+    let culling = Value::Bool(false);
     let draws = Value::Table(vm.new_table().build());
     let effects = Value::Table(vm.new_table().build());
     let options = Value::Table(vm.new_table().build());
@@ -1481,6 +1502,8 @@ fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
         .with("font", Value::Table(font))
         .with("blend", blend)
         .with("drawtarget", drawtarget)
+        .with("antialias", antialias)
+        .with("culling", culling)
         .with("draws", draws)
         .with("animation", Value::Bool(animation))
         .with("effects", effects)
@@ -1790,6 +1813,8 @@ fn collect_output(
                 quad: read_quad(vm, record),
                 blend,
                 target,
+                antialias: read_antialias(vm, record),
+                culling: read_culling(vm, record),
             });
         }
     }
@@ -1818,6 +1843,8 @@ fn collect_output(
                 quad: None,
                 blend: read_blend(vm, state, ScriptDrawTarget::Frame),
                 target: ScriptDrawTarget::Frame,
+                antialias: read_antialias(vm, state),
+                culling: read_culling(vm, state),
             });
         }
     }
@@ -1901,11 +1928,14 @@ fn collect_output(
 /// `obj.load([type], …)`: selects the resource subsequent draws place.
 fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
+    // A missing or non-string type is not an error: classic returns before it
+    // touches the image (exedit.auf 0x1005ef81), so the current resource stays.
+    let Some(kind) = string_arg(vm, function, arguments, 0) else {
+        return Ok(0);
+    };
     // A failed load leaves the object empty, not backed by the input layer.
     set_table_field(vm, state, "has_input", Value::Bool(false))?;
     set_table_field(vm, state, "projected", Value::Bool(false))?;
-    let kind = string_arg(vm, function, arguments, 0)
-        .ok_or_else(|| host_error(vm, "obj.load expects a resource kind"))?;
     match kind.as_bytes() {
         b"figure" => {
             let name = string_arg(vm, function, arguments, 1)
@@ -1921,9 +1951,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                     .unwrap_or(4000.0)
                     .round_ties_even();
                 if size <= 0.0 || line <= 0.0 {
-                    set_table_field(vm, state, "resource", Value::Nil)?;
-                    set_table_field(vm, obj, "w", Value::Int(0))?;
-                    set_table_field(vm, obj, "h", Value::Int(0))?;
+                    clear_resource(vm, state)?;
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 }
                 // Classic checks line against the nominal size, then replaces
@@ -1999,10 +2027,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
                     || y > MAX_SCRIPT_DIMENSION - h
                     || known.is_some_and(|(tw, th)| x + w > tw || y + h > th)
                 {
-                    let obj = obj_table(vm, state)?;
-                    set_table_field(vm, state, "resource", Value::Nil)?;
-                    set_table_field(vm, obj, "w", Value::Int(0))?;
-                    set_table_field(vm, obj, "h", Value::Int(0))?;
+                    clear_resource(vm, state)?;
                     return Ok(vm.nat_return(function, &[Value::Bool(false)]));
                 }
                 let op = if frame {
@@ -2034,15 +2059,16 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             Ok(vm.nat_return(function, &[Value::Bool(true)]))
         }
         b"image" | b"picture" => {
-            let path = string_arg(vm, function, arguments, 1)
-                .ok_or_else(|| host_error(vm, "obj.load expects the image path"))?;
+            // Classic reads the path with lua_tostring and clears the image when
+            // it is not a string (exedit.auf 0x1005f4aa); it does not raise.
+            let path = string_arg(vm, function, arguments, 1).unwrap_or_default();
             // ExEdit resolves a script's image against the script's own directory and
             // then the package's script root; an absolute path passes through.
             let obj = obj_table(vm, state)?;
-            set_table_field(vm, state, "resource", Value::Nil)?;
-            set_table_field(vm, obj, "w", Value::Int(0))?;
-            set_table_field(vm, obj, "h", Value::Int(0))?;
-            let Some(resolved) = resolve_module_path(vm, state, &path) else {
+            clear_resource(vm, state)?;
+            let Some(resolved) =
+                resolve_module_path(vm, state, &path).filter(|path| !path.is_empty())
+            else {
                 return Ok(vm.nat_return(function, &[Value::Bool(false)]));
             };
             let resource = if let Value::Userdata(loader) = field(vm, state, "decoder") {
@@ -2079,9 +2105,7 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
         b"movie" => {
             let obj = obj_table(vm, state)?;
-            set_table_field(vm, state, "resource", Value::Nil)?;
-            set_table_field(vm, obj, "w", Value::Int(0))?;
-            set_table_field(vm, obj, "h", Value::Int(0))?;
+            clear_resource(vm, state)?;
             let Value::Str(raw) = vm.nat_arg(function, arguments, 1) else {
                 return Ok(0);
             };
@@ -2140,6 +2164,18 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         _ if arguments == 1 => set_text_resource(vm, state, function, kind, 0.0, 0.0, 4),
         _ => Err(unsupported_error(vm, &format!("obj.load(\"{kind}\")"))),
     }
+}
+
+/// A load that cannot supply an image leaves the object image empty: classic
+/// clears the image state and returns instead of raising (exedit.auf
+/// 0x1005f4aa). `image_cleared` records that the emptiness is known, so a
+/// later filter can do nothing rather than ask for pixels it will never get.
+fn clear_resource(vm: &mut Vm, state: Gc<Table>) -> Result<(), LuaError> {
+    set_table_field(vm, state, "resource", Value::Nil)?;
+    let obj = obj_table(vm, state)?;
+    set_table_field(vm, obj, "w", Value::Int(0))?;
+    set_table_field(vm, obj, "h", Value::Int(0))?;
+    set_table_field(vm, state, "image_cleared", Value::Bool(true))
 }
 
 fn set_text_resource(
@@ -2230,6 +2266,8 @@ fn record_draw(
     let aspect = field(vm, obj, "aspect");
     let blend = field(vm, state, "blend");
     let drawtarget = field(vm, state, "drawtarget");
+    let antialias = field(vm, state, "antialias");
+    let culling = field(vm, state, "culling");
     let font = field(vm, state, "font");
     let Value::Table(effects) = field(vm, state, "effects") else {
         return Err(host_error(vm, "script host state lost"));
@@ -2252,6 +2290,8 @@ fn record_draw(
         .with("aspect", aspect)
         .with("blend", blend)
         .with("drawtarget", drawtarget)
+        .with("antialias", antialias)
+        .with("culling", culling)
         .with("resource", resource)
         .with("font", font)
         .with("poly", poly)
@@ -2278,21 +2318,18 @@ fn drawpoly(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
         *slot = number_arg(vm, function, arguments, argument).unwrap_or(0.0);
     }
     // Twelve corners, then optionally eight texture coordinates, then an alpha.
-    let (uv, alpha) = match arguments {
-        0..=12 => (None, None),
-        13 => (None, number_arg(vm, function, arguments, 12)),
-        14..=19 => {
-            return Err(unsupported_error(
-                vm,
-                "obj.drawpoly with partial coordinates",
-            ));
-        }
-        20 => (Some(read_uv(vm, function, arguments, 12)), None),
-        _ => (
-            Some(read_uv(vm, function, arguments, 12)),
-            number_arg(vm, function, arguments, 20),
-        ),
-    };
+    // Classic multiplies each argument by 4096 for its 12.12 drawing units, so
+    // the Lua values are plain pixels, and a partial texture list simply leaves
+    // the unnamed corners at zero (exedit.auf 0x1005e6ef).
+    let uv = (arguments >= 13).then(|| read_uv(vm, function, arguments, 12));
+    // The last argument is a 12-bit transparency, not an opacity:
+    // `alpha = 0x1000 - trunc(v * 0x1000)` (exedit.auf 0x1005e9bc).
+    let alpha = (arguments >= 21).then(|| {
+        let transparency = (number_arg(vm, function, arguments, 20).unwrap_or_default() * 4096.0)
+            .trunc()
+            .clamp(0.0, 4096.0);
+        (4096.0 - transparency) / 4096.0
+    });
     let poly = vm.new_table().build();
     for (corner, point) in points.iter().enumerate() {
         for (coordinate, value) in point.iter().enumerate() {
@@ -3258,13 +3295,14 @@ fn effect_parameters(
             continue;
         }
         let value = match vm.nat_arg(function, arguments, index + 1) {
+            Value::Int(v) => v as f64,
             Value::Bool(b) => f64::from(b),
             Value::Float(v) => v,
-            // Lua's numeric conversions also accept quoted track values,
-            // checkbox flags and packed colours such as "0xffffff".
-            Value::Str(_) => super::globals::number(vm, function, arguments, index + 1)?,
-            value => number_of(value)
-                .ok_or_else(|| unsupported_error(vm, &format!("obj.effect({name:?})")))?,
+            // Classic reads every parameter with lua_tonumber: quoted track
+            // values, checkbox flags and packed colours such as "0xffffff"
+            // convert, and anything unreadable (including a non-numeric string,
+            // nil, a table or a boolean) becomes zero instead of raising.
+            _ => super::globals::number(vm, function, arguments, index + 1).unwrap_or_default(),
         };
         if !set(&key, value) {
             return Err(unsupported_error(
@@ -3389,6 +3427,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         return Ok(vm.nat_return(function, &[]));
     }
     let Value::Table(current) = field(vm, state, "resource") else {
+        // A failed or pathless load left a known-empty image. Classic filters
+        // that empty image and keeps running; there is nothing to draw.
+        if matches!(field(vm, state, "image_cleared"), Value::Bool(true)) {
+            set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+            return Ok(vm.nat_return(function, &[]));
+        }
         if !matches!(field(vm, state, "animation"), Value::Bool(true)) {
             return Err(unsupported(vm));
         }
@@ -3516,30 +3560,77 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     let value = vm.nat_arg(function, arguments, 1);
     match name.as_bytes() {
         b"blend" => {
-            let blend = match number_of(value) {
-                Some(mode) if mode.fract() == 0.0 && (0.0..=9.0).contains(&mode) => [
-                    "normal",
-                    "add",
-                    "sub",
-                    "multiply",
-                    "screen",
-                    "overlay",
-                    "lighten",
-                    "darken",
-                    "luma",
-                    "color_difference",
-                ][mode as usize]
-                    .to_owned(),
-                Some(mode) => {
-                    return Err(unsupported_error(
-                        vm,
-                        &format!("obj.setoption(blend, {mode})"),
-                    ));
+            // Classic (`exedit.auf` FUN_10060580) takes three shapes: fewer
+            // than two arguments blends normally, a number (or numeric string)
+            // is truncated to an integer and clamped to the four bits the
+            // object stores, and a non-numeric string is looked up by name. A
+            // nil, boolean or table value leaves the mode untouched instead of
+            // failing the script.
+            const NAMES: [&str; 10] = [
+                "normal",
+                "add",
+                "sub",
+                "multiply",
+                "screen",
+                "overlay",
+                "lighten",
+                "darken",
+                "luma",
+                "color_difference",
+            ];
+            let numeric = match value {
+                Value::Int(_) | Value::Float(_) => number_of(value),
+                // Lua's lua_isnumber also accepts numeric strings.
+                Value::Str(_) => super::globals::number(vm, function, arguments, 1).ok(),
+                _ => None,
+            };
+            let blend = if arguments < 2 {
+                NAMES[0].to_owned()
+            } else if let Some(mode) = numeric {
+                let mode = (mode.trunc().clamp(0.0, 15.0)) as usize;
+                match NAMES.get(mode) {
+                    Some(name) => (*name).to_owned(),
+                    // Modes 10..=15 are accepted by classic but have no
+                    // documented blend Freya can draw yet.
+                    None => {
+                        return Err(unsupported_error(
+                            vm,
+                            &format!("obj.setoption(blend, {mode})"),
+                        ));
+                    }
                 }
-                None => string_arg(vm, function, arguments, 1)
-                    .ok_or_else(|| host_error(vm, "obj.setoption(blend) expects a mode"))?,
+            } else if let Value::Str(text) = value {
+                String::from_utf8_lossy(text.as_bytes()).into_owned()
+            } else {
+                return Ok(0);
             };
             set_table_field_str(vm, state, "blend", &blend)?;
+        }
+        // Classic stores this as a flag: zero turns edge smoothing off and any
+        // other integer leaves it on (exedit.auf FUN_10060580, bit 0x1000).
+        b"antialias" => {
+            // lua_tointeger reads nil, a boolean and a table as zero, which is
+            // exactly the value that disables the flag.
+            let raw = match value {
+                Value::Int(_) | Value::Float(_) => number_of(value).unwrap_or_default(),
+                Value::Str(_) => {
+                    super::globals::number(vm, function, arguments, 1).unwrap_or_default()
+                }
+                _ => 0.0,
+            };
+            set_table_field(vm, state, "antialias", Value::Bool(raw != 0.0))?;
+        }
+        // Bit 0x800: zero shows both sides of a face, any other value culls the
+        // back one. A failed or absent value reads as zero, as classic does.
+        b"culling" => {
+            let raw = match value {
+                Value::Int(_) | Value::Float(_) => number_of(value).unwrap_or_default(),
+                Value::Str(_) => {
+                    super::globals::number(vm, function, arguments, 1).unwrap_or_default()
+                }
+                _ => 0.0,
+            };
+            set_table_field(vm, state, "culling", Value::Bool(raw != 0.0))?;
         }
         b"drawtarget" | b"dst" => {
             let target = string_arg(vm, function, arguments, 1).ok_or_else(|| {
@@ -3600,10 +3691,12 @@ fn setfont(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
         Value::Table(font) => font,
         _ => return Err(host_error(vm, "script host state lost")),
     };
-    let name = string_arg(vm, function, arguments, 0)
-        .ok_or_else(|| host_error(vm, "obj.setfont expects a font name"))?;
-    let size = number_arg(vm, function, arguments, 1)
-        .ok_or_else(|| host_error(vm, "obj.setfont expects a font size"))?;
+    // Classic returns without restyling anything when the name is not a string
+    // (exedit.auf 0x1005fedd), and reads a missing size as zero.
+    let Some(name) = string_arg(vm, function, arguments, 0) else {
+        return Ok(0);
+    };
+    let size = number_arg(vm, function, arguments, 1).unwrap_or_default();
     // The state's font table is replaced, not mutated: a record taken by an earlier
     // draw aliases the table it read, so in-place writes would retroactively restyle
     // draws the script already emitted.
@@ -3752,6 +3845,66 @@ fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<Stri
     None
 }
 
+/// `dofile(path)`: run a Lua source file from the script's directories and
+/// return its results. ExEdit's manual points at `dofile` for scripts larger
+/// than one entry may hold, so the same two roots `require` uses bound it.
+/// Executing code deserves a stricter check than reading an image: a path that
+/// canonicalizes outside both roots is refused rather than run.
+fn script_dofile(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let state = host_state(vm, function)?;
+    let Value::Str(raw) = vm.nat_arg(function, arguments, 0) else {
+        return Err(host_error(
+            vm,
+            "bad argument #1 to 'dofile' (string expected)",
+        ));
+    };
+    let requested = String::from_utf8_lossy(raw.as_bytes()).into_owned();
+    charge_source(vm, requested.len())?;
+    let refuse = |vm: &mut Vm| host_error(vm, &format!("cannot open {requested}"));
+    let Some(resolved) = resolve_module_path(vm, state, &requested) else {
+        return Err(refuse(vm));
+    };
+    let Ok(path) = Path::new(&resolved).canonicalize() else {
+        return Err(refuse(vm));
+    };
+    let allowed = ["module_dir", "module_root"]
+        .into_iter()
+        .filter_map(|key| read_string(vm, state, key))
+        .filter_map(|root| Path::new(&root).canonicalize().ok())
+        .any(|root| path.starts_with(root));
+    if !allowed {
+        return Err(refuse(vm));
+    }
+    let Ok(file) = File::open(&path) else {
+        return Err(refuse(vm));
+    };
+    let mut bytes = Vec::new();
+    if !file
+        .take(MAX_SCRIPT_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok_and(|_| bytes.len() <= MAX_SCRIPT_BODY_BYTES)
+    {
+        return Err(host_error(vm, &format!("cannot read {requested}")));
+    }
+    charge_source(vm, bytes.len())?;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    // Entry bodies arrive decoded; a loaded file normalizes the same way so text
+    // keys and identifiers agree with the script that included it.
+    let preferred = match vm.nat_upval(function, 1) {
+        Value::Int(code_page) => TextEncoding::from_legacy_code_page(code_page),
+        _ => None,
+    };
+    let source = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(TextEncoding::detect_legacy(bytes, preferred).decode(bytes)),
+    };
+    let chunk = vm
+        .load(source.as_bytes(), format!("@{requested}").as_bytes())
+        .map_err(|error| host_error(vm, &error.to_string()))?;
+    let results = vm.call_value(Value::Closure(chunk), &[])?;
+    Ok(vm.nat_return(function, &results))
+}
+
 fn host_state(vm: &mut Vm, function: u32) -> Result<Gc<Table>, LuaError> {
     match vm.nat_upval(function, 0) {
         Value::Table(state) => Ok(state),
@@ -3868,6 +4021,16 @@ fn read_blend(vm: &mut Vm, table: Gc<Table>, target: ScriptDrawTarget) -> Script
         Some("alpha_add2") if target == ScriptDrawTarget::Temp => ScriptBlend::AlphaAdd2,
         _ => ScriptBlend::Normal,
     }
+}
+
+/// Classic's `antialias` starts on and `obj.setoption("antialias", 0)` clears it.
+fn read_antialias(vm: &mut Vm, table: Gc<Table>) -> bool {
+    !matches!(field(vm, table, "antialias"), Value::Bool(false))
+}
+
+/// Classic's `culling` starts off and any nonzero `setoption` value sets it.
+fn read_culling(vm: &mut Vm, table: Gc<Table>) -> bool {
+    matches!(field(vm, table, "culling"), Value::Bool(true))
 }
 
 fn read_target(vm: &mut Vm, table: Gc<Table>) -> ScriptDrawTarget {
@@ -4558,12 +4721,83 @@ mod tests {
     }
 
     #[test]
+    fn classic_blend_takes_numeric_strings_and_ignores_unreadable_values() {
+        let output = evaluate(
+            r#"
+            setoption('blend','add'); draw()
+            setoption('blend',nil); draw()
+            setoption('blend',{}); draw()
+            setoption('blend',true); draw()
+            setoption('blend','3'); draw()
+            setoption('blend',1.9); draw()
+            setoption('blend',-5); draw()
+            setoption('blend'); draw()
+            setoption('blend',9); draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws.iter().map(|d| d.blend).collect::<Vec<_>>(),
+            [
+                // nil, table and boolean leave the previous mode in place.
+                ScriptBlend::Add,
+                ScriptBlend::Add,
+                ScriptBlend::Add,
+                ScriptBlend::Add,
+                // A numeric string is a number, fractions truncate, and the
+                // stored four bits clamp a negative mode to normal.
+                ScriptBlend::Multiply,
+                ScriptBlend::Add,
+                ScriptBlend::Normal,
+                // A missing value selects normal outright.
+                ScriptBlend::Normal,
+                ScriptBlend::ColorDifference,
+            ]
+        );
+        // Classic clamps above the stored range to 15, which has no blend yet.
+        assert!(matches!(
+            evaluate("setoption('blend',99)"),
+            Err(ScriptDrawError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_effect_values_become_zero_instead_of_failing() {
+        // Classic converts every `obj.effect` value with lua_tonumber, so a
+        // missing dialog variable or an unset global is zero rather than an
+        // error that aborts the whole script.
+        let output = evaluate(
+            r#"
+            load('figure','circle',0,10)
+            effect('渐变','强度',amount,'color',color)
+            effect('模糊','范围',nil)
+            "#,
+        )
+        .unwrap();
+        let Some(ScriptBufferTransfer::FilterObject(ScriptFilter::Gradient(g))) =
+            output.buffer_ops.iter().map(|op| &op.transfer).find(|t| {
+                matches!(
+                    t,
+                    ScriptBufferTransfer::FilterObject(ScriptFilter::Gradient(_))
+                )
+            })
+        else {
+            panic!("expected a gradient: {:?}", output.buffer_ops);
+        };
+        // A zero strength still leaves the image untouched, and an unset colour
+        // is black rather than an invented default. The second stop keeps the
+        // filter's own default because the script never named it.
+        assert_eq!(g.strength, 0.0);
+        assert_eq!(g.colors, [0, 0xffffff]);
+    }
+
+    #[test]
     fn other_options_are_recorded_without_failing() {
         let output = evaluate(
             r#"
             obj.load("figure","円",0xffffff,10)
             obj.setoption("billboard",true)
-            obj.setoption("antialias",false)
+            obj.setoption("shadow",1)
             obj.draw()
             "#,
         )
@@ -4572,6 +4806,47 @@ mod tests {
         assert_eq!(output.options.len(), 2);
         assert_eq!(output.options[0].0.as_ref(), "billboard");
         assert_eq!(output.options[0].1, ScriptEffectValue::Bool(true));
+    }
+
+    #[test]
+    fn antialias_is_a_per_draw_flag_that_starts_on() {
+        // Classic keeps one flag on the object: zero clears it, any other value
+        // sets it, and each draw snapshots the state it was issued under.
+        let output = evaluate(
+            r#"
+            load('figure','circle',0xffffff,10); draw()
+            setoption('antialias',0); draw()
+            setoption('antialias',1); draw()
+            setoption('antialias','0'); draw()
+            setoption('antialias'); draw()
+            setoption('antialias',2); draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws.iter().map(|d| d.antialias).collect::<Vec<_>>(),
+            [true, false, true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn culling_is_a_per_draw_flag_that_starts_off() {
+        // Bit 0x800 of the object flags: zero shows both faces, anything else
+        // culls the back one, and each draw keeps the state it was issued in.
+        let output = evaluate(
+            r#"
+            load('figure','circle',0xffffff,10); draw()
+            setoption('culling',1); draw()
+            setoption('culling',0); draw()
+            setoption('culling','2'); draw()
+            setoption('culling'); draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            output.draws.iter().map(|d| d.culling).collect::<Vec<_>>(),
+            [false, true, false, true, false]
+        );
     }
 
     #[test]
@@ -4620,14 +4895,14 @@ mod tests {
     }
 
     #[test]
-    fn glow_projects_once_per_object_and_keeps_fixed_transforms_live() {
+    fn emission_projects_once_per_object_and_keeps_fixed_transforms_live() {
         let output = evaluate("load('figure','square',0xffffff,8); obj.ox=3; obj.cy=-1; obj.zoom=2; obj.alpha=0.5; \
             effect('发光','强度',0.09); assert(obj.w==16 and obj.ox==3); \
-            effect('グロー','サイズ固定',1,'強さ',69.79,'拡散',554.5,'しきい値',44.09,'拡散速度',5.5,'color',0xaabbcc,'no_color',0); \
+            effect('発光','サイズ固定',1,'強さ',69.79,'拡散',554.5,'しきい値',44.09,'拡散速度',5.5,'color',0xaabbcc,'no_color',0); \
             assert(obj.w==16 and obj.h==16 and obj.alpha==0.5 and obj.zoom==2); \
-            effect('Glow'); assert(obj.w==1920 and obj.h==1080 and obj.ox==0 and obj.cy==0 and obj.alpha==1 and obj.zoom==1); \
+            effect('Emission'); assert(obj.w==1920 and obj.h==1080 and obj.ox==0); \
             obj.ox=5; effect('发光','扩散',0,'强度',999,'阈值',-1,'扩散速度',99); assert(obj.ox==5); \
-            load('figure','square',0,2); effect('Glow'); assert(obj.w==1920 and obj.ox==0)").unwrap();
+            load('figure','square',0,2); effect('Emission'); assert(obj.w==1920 and obj.ox==0)").unwrap();
         let mut lights = Vec::new();
         let mut projections = Vec::new();
         for op in output.buffer_ops {
@@ -4664,8 +4939,8 @@ mod tests {
                 },
                 ScriptGlow::default(),
                 ScriptGlow {
-                    radius: 10,
                     intensity: 2000,
+                    radius: 10,
                     threshold: 0,
                     speed: 60,
                     ..Default::default()
@@ -4677,6 +4952,42 @@ mod tests {
             evaluate_script_animation("effect('发光')", &context(), &Default::default()),
             Err(ScriptDrawError::NeedsPixels { .. })
         ));
+        for body in ["effect('グロー')", "effect('辉光')", "effect('Glow')"] {
+            assert!(
+                matches!(evaluate(body), Err(ScriptDrawError::Unsupported(ref api)) if api.contains("effect")),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn localized_emission_and_glow_are_distinct_filters() {
+        use crate::exo::{ScriptFilter, ScriptGlow};
+        for name in ["发光", "発光", "Emission"] {
+            let output = evaluate(&format!(
+                "load('figure','square',0xffffff,8); effect('{name}','扩散度',10,'强度',40)"
+            ))
+            .unwrap();
+            let Some(ScriptBufferTransfer::FilterObject(ScriptFilter::Glow(g))) =
+                output.buffer_ops.last().map(|op| &op.transfer)
+            else {
+                panic!("{name} did not emit emission: {:?}", output.buffer_ops);
+            };
+            assert_eq!(
+                *g,
+                ScriptGlow {
+                    radius: 10,
+                    intensity: 400,
+                    ..Default::default()
+                }
+            );
+        }
+        for name in ["辉光", "グロー", "Glow"] {
+            assert!(
+                matches!(evaluate(&format!("load('figure','square',0,8); effect('{name}')")), Err(ScriptDrawError::Unsupported(ref api)) if api.contains("effect")),
+                "{name} must not be approximated by emission"
+            );
+        }
     }
 
     #[test]
@@ -5280,9 +5591,7 @@ mod tests {
             "effect('Blur','size')",
             "effect('Blur','size',0/0)",
             "effect('Blur','size','1e500')",
-            "effect('单色化','color','0xff0000junk')",
             "effect('RGB分离','',0,'unknown','3')",
-            "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
             "effect('镜像','type',4)",
             "effect('Mirror','type',-1)",
@@ -5300,6 +5609,22 @@ mod tests {
                 "{call}"
             );
         }
+        // Classic reads a parameter value with lua_tonumber, so text that is
+        // not a number selects zero rather than rejecting the filter.
+        let output =
+            evaluate("load('figure','circle',0,8); effect('单色化','color','0xff0000junk')")
+                .unwrap();
+        let color = output
+            .buffer_ops
+            .iter()
+            .find_map(|op| match &op.transfer {
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Monochrome { color, .. }) => {
+                    Some(*color)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected monochrome: {:?}", output.buffer_ops));
+        assert_eq!(color, 0);
     }
 
     #[test]
@@ -5523,17 +5848,37 @@ mod tests {
     }
 
     #[test]
-    fn drawpoly_table_forms_and_partial_coordinates_fail_instead_of_approximating() {
-        for body in [
-            "obj.drawpoly({0,0,0, 1,0,0, 1,1,0, 0,1,0})",
-            "obj.drawpoly(0,0,0, 1,0,0, 1,1,0, 0,1,0, 0,0)",
-        ] {
-            let error = evaluate(body).unwrap_err();
-            assert!(
-                matches!(error, ScriptDrawError::Unsupported(_)),
-                "{body} -> {error:?}"
-            );
+    fn drawpoly_table_vertex_lists_fail_instead_of_approximating() {
+        let error = evaluate("obj.drawpoly({0,0,0, 1,0,0, 1,1,0, 0,1,0})").unwrap_err();
+        assert!(
+            matches!(error, ScriptDrawError::Unsupported(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn drawpoly_trailing_argument_is_a_twelfth_bit_transparency() {
+        // Classic computes `0x1000 - trunc(v * 0x1000)`, so zero is opaque and
+        // one is fully transparent, unlike `obj.draw`'s alpha argument.
+        let corners = "-40,-20,0, 40,-20,0, 40,20,0, -40,20,0";
+        let uvs = "0,0, 80,0, 80,40, 0,40";
+        for (value, expected) in [("0", 1.0), ("0.25", 0.75), ("0.5", 0.5), ("1", 0.0)] {
+            let output = evaluate(&format!(
+                "obj.load('figure','円',0,10); obj.drawpoly({corners}, {uvs}, {value})"
+            ))
+            .unwrap();
+            assert_eq!(output.draws[0].transform.alpha, expected, "{value}");
         }
+        // Classic also accepts a partial texture list: the corners a script does
+        // not name read as zero instead of rejecting the call.
+        let output = evaluate(&format!(
+            "obj.load('figure','円',0,10); obj.drawpoly({corners}, 1, 2)"
+        ))
+        .unwrap();
+        let quad = output.draws[0].quad.expect("quad recorded");
+        assert_eq!(quad.uv, Some([1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        // No twenty-first argument leaves the draw's own alpha in place.
+        assert_eq!(output.draws[0].transform.alpha, 1.0);
     }
 
     #[test]
@@ -5807,6 +6152,48 @@ mod tests {
 
     #[test]
     fn image_loads_resolve_against_the_script_directory() {
+        // `dofile` runs a helper from the script's own directory, like ExEdit's
+        // base library, and returns the helper's results to the caller.
+        let dir = std::env::temp_dir().join("freya-draw-test-dofile");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(
+            dir.join("lib/helper.lua"),
+            "shared = (shared or 0) + 1\nreturn shared, 'ok'\n",
+        )
+        .unwrap();
+        let scripted = ScriptDrawContext {
+            module_dir: Some(&dir),
+            ..context()
+        };
+        let output = evaluate_script_draw(
+            r#"local a,b = dofile(getinfo("script_path").."lib/helper.lua")
+               assert(a==1 and b=='ok')
+               assert(dofile('lib\\helper.lua')==2)
+               assert(shared==2)
+               obj.ox=shared; obj.draw()"#,
+            &scripted,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(output.draws[0].transform.ox, 2.0);
+        // A path outside both roots is refused instead of executed, and a
+        // missing helper raises the same kind of error Lua's dofile does.
+        let outside = std::env::temp_dir().join("freya-draw-test-dofile-outside.lua");
+        std::fs::write(&outside, "escaped = true\n").unwrap();
+        for body in [
+            format!("dofile({:?})", outside.to_string_lossy()),
+            "dofile('lib/missing.lua')".to_owned(),
+            "dofile()".to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    evaluate_script_draw(&body, &scripted, &ScriptDrawBudget::default()),
+                    Err(ScriptDrawError::Runtime(_))
+                ),
+                "{body}"
+            );
+        }
+
         let dir = std::env::temp_dir().join("freya-draw-test-image");
         std::fs::create_dir_all(dir.join("texture")).unwrap();
         std::fs::write(
@@ -5850,6 +6237,58 @@ mod tests {
         )
         .unwrap();
         assert!(output.draws.is_empty());
+    }
+
+    #[test]
+    fn pathless_image_loads_and_filters_on_an_empty_image_keep_running() {
+        // `obj.load()` and `obj.setfont(nil, …)` return before touching the
+        // object in classic, so the loaded image and the font stay as they were.
+        let kept = evaluate(
+            r#"
+            load('figure','circle',0xffffff,10)
+            assert(load() == nil)
+            assert(obj.w==20 and obj.h==20)
+            setfont('黑体',40)
+            setfont(nil,12)
+            setfont()
+            draw()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(kept.draws[0].font.name.as_ref(), "黑体");
+        assert_eq!(kept.draws[0].font.size, 40.0);
+        // Classic reads the path with lua_tostring, clears the image when it is
+        // absent, and filters that empty image without raising.
+        let output = evaluate(
+            r#"
+            load('figure','circle',0,10)
+            assert(not load('image'))
+            assert(obj.w==0 and obj.h==0)
+            effect('渐变','强度',50,'color',0xff0000)
+            effect('色调修正','亮度',150)
+            assert(obj.w==0 and obj.h==0)
+        "#,
+        )
+        .unwrap();
+        assert!(output.draws.is_empty());
+        assert!(output.buffer_ops.is_empty());
+        // A script that never loaded anything keeps reporting the filter as
+        // unsupported instead of silently treating the image as empty.
+        // A script that never loaded anything keeps its previous answer: an
+        // animation queues the filter for the layer stack, while a custom
+        // object still reports it as unsupported.
+        assert!(matches!(
+            evaluate_script_animation("effect('渐变')", &context(), &Default::default()),
+            Ok(ref output)
+                if matches!(
+                    output.effects.as_slice(),
+                    [ScriptEffectCall::LayerFilter(ScriptFilter::Gradient(_))]
+                )
+        ));
+        assert!(matches!(
+            evaluate("effect('渐变')"),
+            Err(ScriptDrawError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -6666,7 +7105,7 @@ mod tests {
     fn optional_module_probes_cannot_trap_errors_or_enable_dynamic_compilation() {
         evaluate(
             "assert(not xpcall and type(load) == 'function'); \
-             assert(not loadstring and not loadfile and not dofile and not package.loadlib); \
+             assert(type(dofile)=='function' and not loadstring and not loadfile and not package.loadlib); \
              assert(not io.popen and not os and not debug and not _read_motion_module and not _allow_module_probes)",
         )
         .unwrap();

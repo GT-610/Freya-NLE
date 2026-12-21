@@ -396,7 +396,7 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "emission",
-        aliases: &["辉光", "発光", "Emission"],
+        aliases: &["发光", "発光", "Emission"],
         tracks: &[
             track(&["强度", "強さ", "strength"], "strength", 0.1),
             track(&["扩散度", "拡散", "diffusion"], "diffusion", 0.1),
@@ -525,7 +525,7 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "glow",
-        aliases: &["发光", "グロー", "Glow"],
+        aliases: &["辉光", "グロー", "Glow"],
         tracks: &[
             track(&["强度", "強さ", "intensity"], "intensity", 0.1),
             track(&["扩散度", "拡散", "radius"], "radius", 0.1),

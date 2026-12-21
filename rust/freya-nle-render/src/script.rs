@@ -226,6 +226,11 @@ fn stamp_draw(
         let points = quad
             .points
             .map(|p| Point::from_xy(p[0] as f32, p[1] as f32));
+        // Classic documents a clockwise vertex order as the front face and
+        // `obj.setoption("culling", 1)` as dropping the other one.
+        if draw.culling && !front_face(&points) {
+            return Ok(());
+        }
         let bounds = Rect::from_points(&points).ok_or(ScriptRasterError::InvalidDimensions)?;
         // A plain rectangle supplies one constant colour across the entire
         // face. Fill it once, without an artificial diagonal or an intermediate
@@ -255,7 +260,7 @@ fn stamp_draw(
             }
             let path = quad_path(&points)?;
             let mut paint = Paint {
-                anti_alias: true,
+                anti_alias: draw.antialias,
                 blend_mode: blend_mode(draw.blend),
                 ..Paint::default()
             };
@@ -312,7 +317,7 @@ fn stamp_draw(
         }) if draw.quad.is_none() => {
             let bounds = background_bounds(*width, *height)?;
             let mut paint = Paint {
-                anti_alias: true,
+                anti_alias: draw.antialias,
                 blend_mode: blend_mode(draw.blend),
                 ..Paint::default()
             };
@@ -500,6 +505,8 @@ fn apply_buffer_transfer(
                 quad: None,
                 blend: ScriptBlend::Normal,
                 target: ScriptDrawTarget::Frame,
+                antialias: true,
+                culling: false,
             };
             let center = Point::from_xy(screen.0 as f32 / 2.0, screen.1 as f32 / 2.0);
             stamp_pixmap(&mut dest, &draw, center, source, None)?;
@@ -618,6 +625,8 @@ fn resource_pixmap(
                 quad: None,
                 blend: ScriptBlend::Normal,
                 target: ScriptDrawTarget::Frame,
+                antialias: true,
+                culling: false,
             };
             if matches!(resource, ScriptResource::Figure { .. }) {
                 figure_pixmap(&draw, available).map(Some)
@@ -1235,7 +1244,7 @@ fn draw_figure(
     };
     let color = figure_color(*color, draw.transform.alpha as f32);
     let mut paint = Paint {
-        anti_alias: true,
+        anti_alias: draw.antialias,
         blend_mode: blend_mode(draw.blend),
         ..Paint::default()
     };
@@ -1251,7 +1260,7 @@ fn draw_figure(
             ..Stroke::default()
         };
         let mut stroke_paint = Paint {
-            anti_alias: true,
+            anti_alias: draw.antialias,
             blend_mode: blend_mode(draw.blend),
             ..Paint::default()
         };
@@ -1438,6 +1447,19 @@ fn texture_origin(draw: &ScriptDraw, source_width: f32, source_height: f32) -> (
     }
 }
 
+/// Object coordinates put y downwards, so the documented clockwise front face —
+/// the order that reads clockwise on screen — has a positive shoelace area.
+fn front_face(points: &[Point; 4]) -> bool {
+    let area: f32 = (0..4)
+        .map(|i| {
+            let a = points[i];
+            let b = points[(i + 1) % 4];
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    area > 0.0
+}
+
 fn convex(points: &[Point; 4]) -> bool {
     let cross = [0, 1, 2, 3].map(|i| {
         let a = points[(i + 1) % 4] - points[i];
@@ -1520,7 +1542,7 @@ fn stamp_pixmap(
     let paint = Paint {
         shader: pattern,
         blend_mode: blend_mode(draw.blend),
-        anti_alias: true,
+        anti_alias: draw.antialias,
         ..Paint::default()
     };
     let transform = draw_transform(draw, center);
@@ -1666,6 +1688,8 @@ mod tests {
             quad: None,
             blend: ScriptBlend::Normal,
             target: ScriptDrawTarget::Frame,
+            antialias: true,
+            culling: false,
         }
     }
 
@@ -2986,6 +3010,94 @@ mod tests {
             rasterize_script_object(&output(vec![item]), (24, 20), &text, 0.0),
             Err(ScriptRasterError::UnsupportedQuad)
         ));
+    }
+
+    #[test]
+    fn culling_drops_the_counter_clockwise_face() {
+        // `obj.drawpoly` documents clockwise vertex order as the front face.
+        // With culling on only that order reaches the canvas.
+        let quad = |reversed: bool| {
+            let mut points = [
+                [-60.0, -60.0, 0.0],
+                [60.0, -60.0, 0.0],
+                [60.0, 60.0, 0.0],
+                [-60.0, 60.0, 0.0],
+            ];
+            if reversed {
+                points.reverse();
+            }
+            let mut face = draw(
+                Some(figure("四角形", 30.0, Some(0xffffff))),
+                ScriptTransform {
+                    alpha: 1.0,
+                    ..ScriptTransform::default()
+                },
+            );
+            face.quad = Some(ScriptQuad { points, uv: None });
+            face
+        };
+        let ink = |face: ScriptDraw| {
+            let frame =
+                rasterize_script_object(&output(vec![face]), (200, 200), &text_rasterizer(), 0.0)
+                    .unwrap();
+            frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[3] > 0)
+                .count()
+        };
+        let mut front = quad(false);
+        assert!(
+            ink(front.clone()) > 0,
+            "a front face draws with culling off"
+        );
+        front.culling = true;
+        assert!(ink(front) > 0, "a clockwise front face survives culling");
+        let mut back = quad(true);
+        assert!(
+            ink(back.clone()) > 0,
+            "the same face draws when culling is off"
+        );
+        back.culling = true;
+        assert_eq!(ink(back), 0, "culling drops the counter-clockwise face");
+    }
+
+    #[test]
+    fn antialias_off_leaves_hard_polygon_edges() {
+        // A rotated square has a slanted edge. Smoothing tints the boundary
+        // pixels, so clearing the flag leaves only fully inked or clear ones.
+        let mut face = draw(
+            Some(figure("四角形", 60.0, Some(0xffffff))),
+            ScriptTransform {
+                alpha: 1.0,
+                rz: 30.0,
+                ..ScriptTransform::default()
+            },
+        );
+        let smooth = rasterize_script_object(
+            &output(vec![face.clone()]),
+            (200, 200),
+            &text_rasterizer(),
+            0.0,
+        )
+        .unwrap();
+        face.antialias = false;
+        let hard =
+            rasterize_script_object(&output(vec![face]), (200, 200), &text_rasterizer(), 0.0)
+                .unwrap();
+        let partial = |frame: &freya_nle_media::VideoFrame| {
+            frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[3] != 0 && pixel[3] != 255)
+                .count()
+        };
+        assert!(partial(&smooth) > 0, "the smooth edge has tinted pixels");
+        assert_eq!(partial(&hard), 0, "the hard edge is fully inked or clear");
     }
 
     #[test]
