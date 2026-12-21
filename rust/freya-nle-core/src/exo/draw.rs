@@ -6346,15 +6346,14 @@ mod tests {
             &ScriptDrawBudget::default(),
         )
         .unwrap();
+        // The two loads differ only in separator style; compare components, so
+        // the assertion holds on a platform that accepts either.
+        let Some(ScriptResource::Image { path }) = &output.draws[0].resource else {
+            panic!("image load should record a resource");
+        };
         assert_eq!(
-            output.draws[0].resource,
-            Some(ScriptResource::Image {
-                path: dir
-                    .join("texture/dot.png")
-                    .to_string_lossy()
-                    .as_ref()
-                    .into(),
-            })
+            std::path::Path::new(path.as_ref()),
+            dir.join("texture/dot.png")
         );
     }
 
