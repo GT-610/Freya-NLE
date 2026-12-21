@@ -1,10 +1,16 @@
-//! CPU filters for script-local images. All operations stay in premultiplied RGBA.
+//! CPU filters for script-local images. Buffers hold premultiplied RGBA;
+//! filters using classic signed YC convert at their boundaries.
 
 use super::{MAX_RASTER_DIMENSION, Pixmap, ScriptRasterError, new_buffer};
-use freya_nle_core::exo::ScriptFilter;
+use freya_nle_core::exo::{ScriptFilter, ScriptPixel, ScriptYc};
 
+mod bevel;
+mod edges;
+mod mask;
+mod noise;
 mod polar;
 mod raster;
+mod sharpen;
 
 pub(super) fn apply(
     mut image: Pixmap,
@@ -28,6 +34,20 @@ pub(super) fn apply(
     }
     let bytes = w as usize * h as usize * 4;
     let extra = match filter {
+        ScriptFilter::Noise(n) if n.strength == 0 => return Ok(Some(image)),
+        ScriptFilter::EdgeDetection { gain: 0, .. } => 0,
+        ScriptFilter::EdgeDetection { .. } => edges::scratch_bytes(w, h),
+        ScriptFilter::Bevel { width, height, .. } if width == 0 || height == 0 || w.min(h) < 2 => {
+            return Ok(Some(image));
+        }
+        ScriptFilter::Sharpen { strength: 0, .. } | ScriptFilter::Sharpen { radius: 0, .. } => {
+            return Ok(Some(image));
+        }
+        ScriptFilter::Sharpen { .. } => sharpen::scratch_bytes(w as usize, h as usize),
+        ScriptFilter::Mask(m) => {
+            mask::apply(&mut image, m, screen, available, work)?;
+            return Ok(Some(image));
+        }
         ScriptFilter::Mirror { direction, .. }
             if !ScriptFilter::mirror_fits(direction, image.width(), image.height()) =>
         {
@@ -103,6 +123,7 @@ pub(super) fn apply(
         }
         ScriptFilter::QuarterTurns(2) => image.data_mut().as_chunks_mut::<4>().0.reverse(),
         ScriptFilter::QuarterTurns(_) => (),
+        ScriptFilter::Mask(_) => unreachable!("mask owns its variable-size workspace"),
         ScriptFilter::Border { blur, color, .. } => {
             let mut dest = new_buffer(w, h, bytes)?;
             border(&image, &mut dest, blur, color);
@@ -297,6 +318,30 @@ pub(super) fn apply(
             }
         }
         ScriptFilter::ColorCorrection(c) => correct_color(&mut image, c.coefficients()),
+        ScriptFilter::EdgeDetection {
+            gain,
+            threshold,
+            luma,
+            alpha,
+            color,
+        } => {
+            edges::apply(&mut image, gain, threshold, luma, alpha, color);
+        }
+        ScriptFilter::Bevel {
+            width,
+            height,
+            angle,
+        } => bevel::apply(&mut image, width, height, angle, work)?,
+        ScriptFilter::Sharpen { strength, radius } => sharpen::apply(&mut image, strength, radius),
+        ScriptFilter::Noise(n) => {
+            // All but the raw grid accumulate six noise octaves in place.
+            if n.kind != 3 {
+                *work = work
+                    .checked_sub(bytes.saturating_mul(5))
+                    .ok_or(ScriptRasterError::BufferBudget)?;
+            }
+            noise::apply(&mut image, n);
+        }
         ScriptFilter::Gradient(g) => gradient(&mut image, g),
         ScriptFilter::Monochrome {
             color,
@@ -491,6 +536,28 @@ pub(super) fn apply(
 
 fn alpha12(p: &[u8; 4]) -> u32 {
     (u32::from(p[3]) * 4096 + 127) / 255
+}
+
+fn straight_yc([r, g, b, a]: [u8; 4]) -> ScriptYc {
+    if a == 0 {
+        return [0; 4];
+    }
+    let alpha = u32::from(a);
+    let [r, g, b] = [r, g, b].map(|v| ((u32::from(v) * 255 + alpha / 2) / alpha) as u8);
+    ScriptPixel::Rgba([r, g, b, a]).yc()
+}
+
+fn weighted_yc([y, cb, cr, a]: ScriptYc) -> ScriptYc {
+    let [y, cb, cr] = [y, cb, cr].map(|v| ((i32::from(v) * i32::from(a)) >> 12) as i16);
+    [y, cb, cr, a]
+}
+
+fn replace_color(p: &mut [u8; 4], yc: ScriptYc) {
+    let alpha = u32::from(p[3]);
+    let rgba = ScriptPixel::Yc(yc).rgba();
+    for c in 0..3 {
+        p[c] = ((u32::from(rgba[c]) * alpha + 127) / 255) as u8;
+    }
 }
 
 /// Apply gain and saturation after *each* axis, then composite the original

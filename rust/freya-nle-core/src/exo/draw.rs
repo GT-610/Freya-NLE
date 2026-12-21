@@ -45,7 +45,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod pixel;
-use pixel::{Pixel, Yc};
+pub use pixel::{Pixel, Yc};
 
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
 /// Largest Lua body one evaluation accepts. The importer applies the same limit
@@ -602,6 +602,14 @@ impl Default for ScriptFont {
 /// A resource loaded by `obj.load` and drawn by `obj.draw`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptResource {
+    /// Figure type zero takes the scene dimensions even when the destination
+    /// is a smaller temporary buffer. A nonzero line leaves a transparent inset.
+    Background {
+        width: u32,
+        height: u32,
+        color: i64,
+        line: u32,
+    },
     /// `obj.load("figure", name, color, size, line, round, aspect)`.
     Figure {
         /// Localized built-in figure name as written by the script.
@@ -1058,7 +1066,14 @@ const STUBS: [&str; 7] = [
 /// API functions. Writable fields start at ExEdit's documented defaults.
 fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table>) -> Gc<Table> {
     let state_arg = Value::Table(state);
-    let load = vm.native_with(load, Box::new([state_arg]));
+    let load = vm.native_with(
+        load,
+        Box::new([
+            state_arg,
+            Value::Int(context.screen.0.into()),
+            Value::Int(context.screen.1.into()),
+        ]),
+    );
     let draw = vm.native_with(draw, Box::new([state_arg]));
     let effect = vm.native_with(
         effect,
@@ -1442,6 +1457,39 @@ fn load(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             let name = string_arg(vm, function, arguments, 1)
                 .ok_or_else(|| host_error(vm, "obj.load expects a figure name"))?;
             let color = number_arg(vm, function, arguments, 2).map(|value| value as i64);
+            if matches!(name.as_str(), "纯色" | "背景" | "背景图" | "background") {
+                let obj = obj_table(vm, state)?;
+                let size = number_arg(vm, function, arguments, 3)
+                    .unwrap_or(100.0)
+                    .round_ties_even()
+                    .min(16384.0);
+                let line = number_arg(vm, function, arguments, 4)
+                    .unwrap_or(4000.0)
+                    .round_ties_even();
+                if size <= 0.0 || line <= 0.0 {
+                    set_table_field(vm, state, "resource", Value::Nil)?;
+                    set_table_field(vm, obj, "w", Value::Int(0))?;
+                    set_table_field(vm, obj, "h", Value::Int(0))?;
+                    return Ok(vm.nat_return(function, &[Value::Bool(false)]));
+                }
+                // Classic checks line against the nominal size, then replaces
+                // the rectangle dimensions with the actual screen bounds.
+                let line = if 2.0 * line < size { line as i64 } else { 0 };
+                let (w, h) = (vm.nat_upval(function, 1), vm.nat_upval(function, 2));
+                let kind = Value::Str(vm.intern_str("background"));
+                let resource = vm
+                    .new_table()
+                    .with("kind", kind)
+                    .with("color", Value::Int(color.unwrap_or(0xffffff) & 0xffffff))
+                    .with("width", w)
+                    .with("height", h)
+                    .with("line", Value::Int(line))
+                    .build();
+                set_table_field(vm, state, "resource", Value::Table(resource))?;
+                set_table_field(vm, obj, "w", w)?;
+                set_table_field(vm, obj, "h", h)?;
+                return Ok(vm.nat_return(function, &[Value::Bool(true)]));
+            }
             // The figure dialog's default size, and the unit the object-file import
             // already uses: the value is the drawn half-extent.
             let size = number_arg(vm, function, arguments, 3)
@@ -1925,6 +1973,19 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         ));
     }
     let current = field(vm, state, "resource");
+    // The no-argument forms query bounds, not pixels. Use the resource's
+    // own dimensions (not writable obj.w/h) without binding the one retry
+    // raster. Zero can mean an unmeasured cache, so keep the fallback.
+    let dimensions_only = arguments == 0 && matches!(name.as_str(), "getpixel" | "putpixel");
+    if dimensions_only
+        && let Value::Table(resource) = current
+        && let (Value::Int(w), Value::Int(h)) =
+            (field(vm, resource, "width"), field(vm, resource, "height"))
+        && w > 0
+        && h > 0
+    {
+        return Ok(vm.nat_return(function, &[Value::Int(w), Value::Int(h)]));
+    }
     // A retry supplies one raster. Never reuse it after another load/copy.
     let pixels = match current {
         Value::Table(resource) => field(vm, resource, "pixels"),
@@ -1960,7 +2021,7 @@ fn pixel_api(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
         data
     };
     let (width, height) = (data.image.width, data.image.height);
-    if arguments == 0 && matches!(name.as_str(), "getpixel" | "putpixel") {
+    if dimensions_only {
         return Ok(vm.nat_return(function, &[Value::Int(width), Value::Int(height)]));
     }
     let arg = |vm: &mut Vm, i| number_arg(vm, function, arguments, i).unwrap_or_default();
@@ -2546,11 +2607,16 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     if matches!(
         filter,
         ScriptFilter::QuarterTurns(0)
+            | ScriptFilter::Bevel { width: 0, .. }
+            | ScriptFilter::Sharpen { strength: 0, .. }
+            | ScriptFilter::Sharpen { radius: 0, .. }
             | ScriptFilter::Border { radius: 0, .. }
             | ScriptFilter::BorderBlur { radius: 0, .. }
             | ScriptFilter::Raster { width: 0, .. }
             | ScriptFilter::Raster { height: 0, .. }
-    ) {
+    ) || matches!(filter, ScriptFilter::Noise(n) if n.strength == 0)
+        || matches!(filter, ScriptFilter::Mask(m) if m.invert && m.figure_size().contains(&0))
+    {
         // A no-op does not swap buffers or invalidate a live pixel view.
         set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
         return Ok(vm.nat_return(function, &[]));
@@ -2564,6 +2630,11 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         if matches!(
             filter,
             ScriptFilter::Clip { .. }
+                | ScriptFilter::Mask(_)
+                | ScriptFilter::Noise(_)
+                | ScriptFilter::EdgeDetection { .. }
+                | ScriptFilter::Bevel { .. }
+                | ScriptFilter::Sharpen { .. }
                 | ScriptFilter::Border { .. }
                 | ScriptFilter::BorderBlur { .. }
                 | ScriptFilter::Polar { .. }
@@ -2850,11 +2921,8 @@ fn unsupported(vm: &mut Vm, function: u32, _arguments: u32) -> Result<u32, LuaEr
 /// Classic ExEdit mixer. Signed shifts and remainder matter for negative
 /// frames; the last arithmetic shift and XOR always clear the sign bit.
 fn exedit_random(base: i32, frame: i32) -> i32 {
-    let mix = |v: i32| v ^ (v << 7) ^ (v >> 2);
-    let state = base.wrapping_add(mix(frame));
-    let value = mix((state.wrapping_mul(73) ^ 0x137b_d137)
-        .wrapping_add(state)
-        .wrapping_add(state % 0x1c2d));
+    let state = base.wrapping_add(frame ^ (frame << 7) ^ (frame >> 2));
+    let value = super::exedit_random_step(state);
     value ^ (value >> 16)
 }
 
@@ -3057,6 +3125,12 @@ fn read_resource(
         return Ok(None);
     };
     Ok(match kind.as_bytes() {
+        b"background" => Some(ScriptResource::Background {
+            width: read_number(vm, resource, "width").unwrap_or_default() as u32,
+            height: read_number(vm, resource, "height").unwrap_or_default() as u32,
+            color: read_number(vm, resource, "color").unwrap_or_default() as i64,
+            line: read_number(vm, resource, "line").unwrap_or_default() as u32,
+        }),
         b"figure" => Some(ScriptResource::Figure {
             name: pool.string(field(vm, resource, "name"))?,
             color: match field(vm, resource, "color") {
@@ -3821,6 +3895,171 @@ mod tests {
                     spiral: 0
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn edge_detection_scales_gain_and_signed_threshold_independently() {
+        let output = evaluate(
+            "load('figure','纯色'); effect('提取边缘'); \
+             effect('提取边缘','强度',150.09,'阀值',-12.5,'提取亮度边缘',false,'提取透明度边缘',true,'color',0x80ff00); \
+             effect('エッジ抽出','強さ',1111,'しきい値',200,'輝度エッジ',0,'色',0xff00ff)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (gain, threshold, luma, alpha, color)) in output.buffer_ops[1..].iter().zip([
+            (4096, 0, true, false, 0xffffff),
+            (6144, -512, false, true, 0x80ff00),
+            (40960, 4096, false, false, 0xff00ff),
+        ]) {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::EdgeDetection {
+                    gain,
+                    threshold,
+                    luma,
+                    alpha,
+                    color
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn bevel_uses_hundredths_for_height_and_tenths_for_the_light_angle() {
+        let output = evaluate(
+            "load('figure','纯色'); effect('边缘斜面'); \
+             effect('凸エッジ','幅',2.6,'高さ',1.259,'角度',35.99); \
+             effect('Bevel','width',120,'height',9,'angle',-450); effect('边缘斜面','宽',0)",
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (width, height, angle)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(4, 100, -450), (3, 125, 359), (100, 300, -3600)])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Bevel {
+                    width,
+                    height,
+                    angle
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn sharpen_quantizes_strength_and_skips_empty_passes() {
+        let output = evaluate(
+            "load('figure','square',0,5); effect('锐化'); \
+             effect('シャープ','強さ',60.09,'範囲',4.5); effect('Sharpen','strength',900,'range',222); \
+             effect('锐化','强度',0.09); effect('锐化','范围',0); assert(obj.w==10 and obj.h==10)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (strength, radius)) in
+            output.buffer_ops[1..]
+                .iter()
+                .zip([(500, 5), (600, 4), (8000, 100)])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Sharpen { strength, radius })
+            );
+        }
+        assert!(matches!(
+            evaluate_script_animation("effect('锐化')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
+    }
+
+    #[test]
+    fn noise_scales_spatial_and_evolution_tracks_before_sampling() {
+        use crate::exo::ScriptNoise;
+        let output = evaluate_script_draw(
+            "load('figure','square',0,5); effect('Noise'); \
+             effect('噪波','强度',110,'周期X',0.01,'周期Y',0,'速度X',-0.99,'速度Y',0.1,'变化速度',0.19,'阈值',100,'type',3,'seed',-1,'mode',1); \
+             effect('ノイズ','強さ',220,'変化速度',1,'しきい値',50,'周期Y',200); assert(obj.w==10 and obj.h==10)",
+            &ScriptDrawContext { frame: 3, ..context() }, &Default::default(),
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        let expected = [
+            ScriptNoise::default(),
+            ScriptNoise {
+                kind: 3,
+                luma: true,
+                seed: -1,
+                offset: [-691, 76, 7],
+                step: [2, 0],
+                strength: 4505,
+                threshold: 4095,
+            },
+            ScriptNoise {
+                offset: [0, 0, 76],
+                step: [256, 25600],
+                strength: 8192,
+                threshold: 2048,
+                ..Default::default()
+            },
+        ];
+        for (op, n) in output.buffer_ops[1..].iter().zip(expected) {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Noise(n))
+            );
+        }
+        assert!(matches!(
+            evaluate_script_animation("effect('噪波')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
+        evaluate_script_animation("effect('噪波','强度',0)", &context(), &Default::default())
+            .unwrap();
+        for key in ["type", "mode"] {
+            assert!(matches!(
+                evaluate(&format!(
+                    "load('figure','square',0,5); effect('Noise','{key}',6)"
+                )),
+                Err(ScriptDrawError::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn masks_quantize_tracks_and_only_drop_the_object_for_empty_positive_masks() {
+        use crate::exo::ScriptMask;
+        let output = evaluate(
+            "load('figure','square',0,5); obj.cx=2; effect('Mask'); \
+             effect('遮罩','type',1,'横纵比',-50.09,'大小',8.5,'X',3.19,'Y',-5.99,'旋转',-45.129, '模糊',5.5,'遮罩反转',true); \
+             effect('マスク','サイズ',0,'マスクの反転',1); assert(obj.w==10 and obj.h==10 and obj.cx==2); \
+             effect('マスク','縦横比',100); assert(obj.w==0 and obj.h==0)",
+        ).unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        let mask = ScriptMask {
+            kind: 1,
+            center: [31, -59],
+            angle: -4512,
+            size: 8,
+            aspect: -500,
+            blur: 6,
+            invert: true,
+            fit: false,
+        };
+        assert_eq!(mask.figure_size(), [8, 4]);
+        for (op, expected) in output.buffer_ops[1..]
+            .iter()
+            .zip([ScriptMask::default(), mask])
+        {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::Mask(expected))
+            );
+        }
+        assert!(matches!(
+            evaluate_script_animation("effect('遮罩')", &context(), &Default::default()),
+            Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+        ));
+        assert!(
+            evaluate("load('figure','square',0,5); effect('遮罩','name','*tempbuffer')").is_err()
         );
     }
 
@@ -4745,6 +4984,37 @@ mod tests {
     }
 
     #[test]
+    fn pixel_size_queries_follow_resources_without_consuming_the_raster_retry() {
+        let body = r#"
+            load('figure','square',0,4); obj.w=999
+            local w,h=getpixel(); assert(w==8 and h==8)
+            effect('裁剪遮罩','左',2,'上',1); w,h=putpixel(); assert(w==6 and h==7)
+            load('figure','square',255,1); w,h=getpixel(); assert(w==2 and h==2)
+        "#;
+        evaluate(body).unwrap();
+        let body = format!("{body} assert(getpixel(0,0)==255)");
+        assert!(matches!(
+            evaluate(&body),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+        let ctx = ScriptDrawContext {
+            pixels: Some(ScriptPixels {
+                width: 2,
+                height: 2,
+                rgba: [0, 0, 255, 255].repeat(4),
+            }),
+            ..context()
+        };
+        evaluate_script_draw(&body, &ctx, &Default::default()).unwrap();
+        assert!(matches!(
+            evaluate(
+                "load('figure','square',0,4); copybuffer('cache:a','obj'); copybuffer('obj','cache:a'); getpixel()"
+            ),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
+    }
+
+    #[test]
     fn pixel_views_are_isolated_and_never_reused_after_reload() {
         let ctx = ScriptDrawContext {
             pixels: Some(ScriptPixels {
@@ -4762,7 +5032,8 @@ mod tests {
             a[1]=500; assert(b[1]==0); putpixeldata(a); a[1]=0
             pixeloption('type','rgb'); local r,g,b,alpha=getpixel(0,0)
             assert(r==255 and b==255 and alpha==255)
-            load('figure','circle',0,1); getpixel()
+            load('figure','circle',0,1); local w,h=getpixel(); assert(w==2 and h==2)
+            getpixel(0,0)
         "#,
             &ctx,
             &ScriptDrawBudget::default(),

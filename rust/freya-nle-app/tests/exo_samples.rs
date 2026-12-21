@@ -591,7 +591,7 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 469
+            evaluated >= 480
                 && animation_draw_free >= 243
                 && animation_mutations >= 48
                 && filtered_animations >= 39,

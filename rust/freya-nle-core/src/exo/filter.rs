@@ -7,14 +7,14 @@ use super::mapping::{FilterMapping, filter_mapping};
 // them to the object-file importer as native filters.
 const INVERT: FilterMapping = FilterMapping {
     effect_id: "aviutl_invert",
-    aliases: &["反转", "反転", "Invert"],
+    aliases: &["反转", "翻转", "反転", "Invert"],
     tracks: &[],
     colors: &[],
     integers: &[],
     flags: &[
         (&["左右翻转", "左右反転"], "flipX"),
         (&["上下翻转", "上下反転"], "flipY"),
-        (&["亮度反转", "輝度反転"], "luma"),
+        (&["亮度反转", "亮度翻转", "輝度反転"], "luma"),
         (&["色相反转", "色相反転"], "chroma"),
         (&["透明度反转", "透明度反転"], "alpha"),
     ],
@@ -36,6 +36,27 @@ const ROTATION: FilterMapping = FilterMapping {
     colors: &[],
     integers: &[],
     flags: &[],
+};
+
+const BEVEL: FilterMapping = FilterMapping {
+    effect_id: "aviutl_bevel",
+    aliases: &["边缘斜面", "凸エッジ", "Bevel"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[],
+};
+
+const MASK: FilterMapping = FilterMapping {
+    effect_id: "aviutl_mask",
+    aliases: &["遮罩", "マスク", "Mask"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[
+        (&["遮罩反转", "マスクの反転"], "invert"),
+        (&["匹配源图像尺寸", "元のサイズに合わせる"], "fit"),
+    ],
 };
 
 const EXPAND: FilterMapping = FilterMapping {
@@ -60,10 +81,109 @@ const RESIZE: FilterMapping = FilterMapping {
 };
 
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION]
-        .into_iter()
-        .find(|mapping| mapping.aliases.contains(&name))
-        .or_else(|| filter_mapping(name))
+    [
+        &INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION, &MASK, &BEVEL,
+    ]
+    .into_iter()
+    .find(|mapping| mapping.aliases.contains(&name))
+    .or_else(|| filter_mapping(name))
+}
+
+/// An unnamed, built-in figure mask. Unlike a loaded figure, `size` here
+/// specifies the full diameter. Angles are hundredths of a degree, offsets
+/// tenths of a pixel and aspect tenths of a percent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptMask {
+    pub kind: u8,
+    pub center: [i32; 2],
+    pub angle: i32,
+    pub size: u32,
+    pub aspect: i32,
+    pub blur: u32,
+    pub invert: bool,
+    pub fit: bool,
+}
+
+impl Default for ScriptMask {
+    fn default() -> Self {
+        Self {
+            kind: 2,
+            center: [0; 2],
+            angle: 0,
+            size: 100,
+            aspect: 0,
+            blur: 0,
+            invert: false,
+            fit: false,
+        }
+    }
+}
+
+impl ScriptMask {
+    /// Classic rejects a collapsed axis before choosing the figure type.
+    pub fn figure_size(self) -> [u32; 2] {
+        let (h, w) = ScriptFilter::aspect_radii(self.size.min(4000), self.aspect);
+        [w, h]
+    }
+}
+
+/// Noise coordinates have eight fractional bits. `offset` already includes
+/// the object's frame-relative travel but not the seed or image centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptNoise {
+    pub kind: u8,
+    pub luma: bool,
+    pub seed: i32,
+    pub offset: [i32; 3],
+    pub step: [i32; 2],
+    pub strength: i32,
+    pub threshold: i32,
+}
+
+impl Default for ScriptNoise {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            luma: false,
+            seed: 0,
+            offset: [0; 3],
+            step: [256; 2],
+            strength: 4096,
+            threshold: 0,
+        }
+    }
+}
+
+impl ScriptNoise {
+    fn set(&mut self, name: &str, value: f64, frame: i32) -> bool {
+        let travel = |low, scale| {
+            let speed = (value.clamp(low, 800.0) * 10.0) as i32;
+            (f64::from(speed.wrapping_mul(frame)) * scale) as i64 as i32
+        };
+        match name {
+            "strength" => self.strength = (value.clamp(0.0, 200.0) * 10.0) as i32 * 4096 / 1000,
+            "阈值" | "しきい値" | "threshold" => {
+                self.threshold = ((value.clamp(0.0, 100.0) * 10.0) as i32 * 4096 / 1000).min(4095)
+            }
+            // The catalogue maps 速度X to speed. Y is independent in Lua.
+            "speed" | "speedX" => self.offset[0] = travel(-400.0, 25.6),
+            "速度Y" | "speedY" => self.offset[1] = travel(-400.0, 25.6),
+            "演化速度" | "变化速度" | "変化速度" | "evolution" => {
+                self.offset[2] = travel(0.0, 2.56)
+            }
+            "周期X" | "周期Y" | "periodX" | "periodY" => {
+                self.step[usize::from(name.ends_with('Y'))] =
+                    (value.clamp(0.0, 100.0) * 100.0) as i32 * 256 / 100
+            }
+            "type" if value.fract() == 0.0 && (0.0..=5.0).contains(&value) => {
+                self.kind = value as u8
+            }
+            "mode" if value == 0.0 || value == 1.0 => self.luma = value == 1.0,
+            "seed" => self.seed = value.round_ties_even() as i32,
+            _ => return false,
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -214,6 +334,27 @@ pub enum ScriptFilter {
     },
     ColorCorrection(ScriptColorCorrection),
     Gradient(ScriptGradient),
+    Mask(ScriptMask),
+    Noise(ScriptNoise),
+    EdgeDetection {
+        /// Gain and signed threshold in 12-bit units.
+        gain: i32,
+        threshold: i32,
+        luma: bool,
+        alpha: bool,
+        color: u32,
+    },
+    Bevel {
+        width: u32,
+        /// Hundredths of a unit of relief, lit at tenths of a degree.
+        height: u32,
+        angle: i32,
+    },
+    Sharpen {
+        /// Tenths of a percent, up to eight times the original detail.
+        strength: u32,
+        radius: u32,
+    },
     Blur {
         radius: u32,
         aspect: i32,
@@ -264,6 +405,24 @@ impl ScriptFilter {
     pub(super) fn new(id: &str, time: f64) -> Option<Self> {
         Some(match id {
             "aviutl_rotation" => Self::QuarterTurns(0),
+            "aviutl_mask" => Self::Mask(ScriptMask::default()),
+            "edge_detection" => Self::EdgeDetection {
+                gain: 4096,
+                threshold: 0,
+                luma: true,
+                alpha: false,
+                color: 0xffffff,
+            },
+            "aviutl_bevel" => Self::Bevel {
+                width: 4,
+                height: 100,
+                angle: -450,
+            },
+            "noise" => Self::Noise(ScriptNoise::default()),
+            "sharpen" => Self::Sharpen {
+                strength: 500,
+                radius: 5,
+            },
             "raster" => Self::Raster {
                 width: 100,
                 height: 100,
@@ -411,6 +570,61 @@ impl ScriptFilter {
             (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
                 *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
             }
+            (Self::Noise(n), name) => return n.set(name, value, frame),
+            (Self::EdgeDetection { gain, .. }, "strength") => {
+                *gain = (value.clamp(0.0, 1000.0) * 10.0) as i32 * 4096 / 1000
+            }
+            (Self::EdgeDetection { threshold, .. }, "threshold" | "阀值" | "閾値") => {
+                *threshold = (value.clamp(-100.0, 100.0) * 100.0) as i32 * 4096 / 10000
+            }
+            (Self::EdgeDetection { luma, .. }, "luminanceEdge" | "輝度エッジを抽出") => {
+                *luma = value.round_ties_even() != 0.0
+            }
+            (Self::EdgeDetection { alpha, .. }, "alphaEdge" | "透明度エッジを抽出") => {
+                *alpha = value.round_ties_even() != 0.0
+            }
+            (Self::EdgeDetection { color, .. }, "color") => *color = value as i64 as u32 & 0xffffff,
+            (Self::Bevel { width, .. }, "宽" | "幅" | "width") => {
+                *width = value.round_ties_even().clamp(0.0, 100.0) as u32
+            }
+            (Self::Bevel { height, .. }, "高度" | "高さ" | "height") => {
+                *height = (value.clamp(0.0, 3.0) * 100.0) as u32
+            }
+            (Self::Bevel { angle, .. }, "角度" | "angle") => {
+                *angle = (value.clamp(-360.0, 360.0) * 10.0) as i32
+            }
+            (Self::Sharpen { strength, .. }, "strength") => {
+                *strength = (value.clamp(0.0, 800.0) * 10.0) as u32
+            }
+            (Self::Sharpen { radius, .. }, "range") => {
+                *radius = value.round_ties_even().clamp(0.0, 100.0) as u32
+            }
+            (Self::Mask(m), name) => match name {
+                "type" if value.fract() == 0.0 && (0.0..=7.0).contains(&value) => {
+                    m.kind = value as u8
+                }
+                "X" | "Y" => {
+                    m.center[usize::from(name == "Y")] =
+                        (value.clamp(-4000.0, 4000.0) * 10.0) as i32
+                }
+                "旋转" | "回転" | "rotation" => {
+                    m.angle = (value.clamp(-3600.0, 3600.0) * 100.0) as i32
+                }
+                "大小" | "サイズ" | "size" => {
+                    m.size = value.round_ties_even().clamp(0.0, 4000.0) as u32
+                }
+                "长宽比" | "横纵比" | "縦横比" | "aspect" => {
+                    m.aspect = (value.clamp(-100.0, 100.0) * 10.0) as i32
+                }
+                "模糊" | "ぼかし" | "blur" => {
+                    m.blur = value.round_ties_even().clamp(0.0, 1000.0) as u32
+                }
+                "invert" => m.invert = value.round_ties_even() != 0.0,
+                "fit" => m.fit = value.round_ties_even() != 0.0,
+                // Playback mode affects only named scene masks, not built-ins.
+                "mode" if (0.0..=3.0).contains(&value) => (),
+                _ => return false,
+            },
             (Self::Raster { width: size, .. }, "width")
             | (Self::Raster { height: size, .. }, "height") => {
                 *size = value.round_ties_even().clamp(0.0, 2000.0) as u32;
@@ -694,6 +908,7 @@ impl ScriptFilter {
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
             Self::QuarterTurns(1 | 3) => (height, width),
+            Self::Mask(m) if !m.invert && m.figure_size().contains(&0) => (0, 0),
             Self::Border { radius, .. } => {
                 if width == 0 || height == 0 {
                     return (width, height);

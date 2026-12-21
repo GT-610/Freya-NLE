@@ -1159,6 +1159,25 @@ mod tests {
     }
 
     #[test]
+    fn bevel_samples_the_decoded_object_before_the_layer_transform() {
+        let scene = animation_scene(&[
+            "effect('边缘斜面','宽',1,'高度',1,'角度',0); assert(obj.w==8 and obj.h==6); obj.ox=3",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(layer.transform.x, 13.0);
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 6));
+        let p = frame.rgba.as_chunks::<4>().0;
+        assert!(p[4][1].abs_diff(128) <= 1 && p[4][2].abs_diff(128) <= 1);
+        assert_eq!(p[12], [255, 0, 0, 255]);
+        assert_eq!(p[44], [0, 0, 0, 255]);
+    }
+
+    #[test]
     fn border_blur_observes_the_shape_rectangle_and_supports_pixel_retries() {
         let scene = animation_scene(&[
             "effect('边缘模糊','范围',2,'横纵比',100); local r,g,b,a=getpixel(0,2,'rgb'); assert(r==255 and a==79)",
@@ -1385,6 +1404,167 @@ mod tests {
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
             let solid = "for y=0,15 do for x=0,15 do putpixel(x,y,0xff0000,1) end end";
+            let edges = std::path::Path::new(&root).join("script/[ティム]/提取彩色边缘.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(edges).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let mut contour = |alpha| {
+                let body = format!(
+                    "obj.track0=0; obj.track1=0; obj.track2=100; obj.track3=1; local Edchk,orichk,pow,sh,blur={alpha},0,100,10,2;\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                render(
+                    "for y=0,15 do for x=0,15 do putpixel(x,y,x<8 and 0xff0000 or 0x00ff00,1) end end",
+                    &body,
+                )
+            };
+            let luminance = contour(0);
+            let opacity = contour(1);
+            let rgb = |frame: &[u8], x: usize| frame.as_chunks::<4>().0[16 * 32 + x];
+            // Only the luminance branch should find an edge in opaque RGB.
+            assert_eq!(rgb(&luminance, 15), [255, 0, 0, 255]);
+            assert_eq!(rgb(&luminance, 16), [0, 255, 0, 255]);
+            assert_eq!(rgb(&luminance, 10), rgb(&luminance, 0));
+            assert_eq!(rgb(&opacity, 15), rgb(&opacity, 0));
+            assert_eq!(rgb(&opacity, 16), rgb(&opacity, 0));
+            let vhs = std::path::Path::new(&root).join("script/杂项/VHS风.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(vhs).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            // On a 16-pixel scene the 31-tap blur averages the entire noise
+            // row. Use the preset's maximum noise track to pass the luma key.
+            let mut tape = |strength, noise| {
+                let body = format!(
+                    "obj.track0=40; obj.track1={strength}; obj.track2=3; obj.track3=500; obj.check0={noise};\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                render(
+                    "for y=0,15 do for x=0,15 do putpixel(x,y,x<8 and 0x606060 or 0xa0a0a0,1) end end",
+                    &body,
+                )
+            };
+            let soft = tape(0, false);
+            let sharp = tape(90, false);
+            // Compare both sides of the grey step after blur and RGB split.
+            let red = |frame: &[u8], x: usize| frame[(16 * 32 + x) * 4];
+            assert!(red(&sharp, 12) < red(&soft, 12));
+            assert!(red(&sharp, 19) > red(&soft, 19));
+            let grainy = tape(90, true);
+            assert!(sharp != grainy);
+            assert!(grainy == tape(90, true));
+            for (name, kind) in [("MaskingSlider", 1), ("遮罩滑动-beta", 2)] {
+                let path =
+                    std::path::Path::new(&root).join(format!("script/[Aodaruma]/{name}.anm"));
+                let (script, source) = ScriptFile::parse_with_classic_encoding(
+                    &std::fs::read(path).unwrap(),
+                    ScriptFormat::Classic,
+                    Some(TextEncoding::Gbk),
+                );
+                let body = format!(
+                    "obj.track0=2; obj.track1=6; obj.track2={kind};\n{}",
+                    script.entries[0].source(&source).unwrap()
+                );
+                let frame = render(solid, &body);
+                let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
+                // A zero-size inverted mask preserves the centre. The outer
+                // band restores the cached image, not the previous selection.
+                assert!(red(16, 16) > 150, "{name}");
+                assert!(red(19, 16) > 150, "{name}");
+                assert_eq!(red(10, 10), if kind == 1 { 4 } else { 255 });
+                assert_eq!(red(9, 16), 4);
+            }
+            let objects = std::path::Path::new(&root).join("script/[白水]/@白水物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(objects).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let button = script.entries.iter().find(|e| e.name == "按钮").unwrap();
+            let mut render_button = |light_y| {
+                let body = format!(
+                    "obj.track0=14; obj.track1=75; obj.track2={light_y}; local color,figure,light_b,edge_s,edge_b=0x00aeef,'圆',1,1,10;\n{}",
+                    button.source(&source).unwrap()
+                );
+                render(&body, "")
+            };
+            // Only the upper highlight moves with the squeezed circular mask.
+            let lit = render_button(0);
+            let dim = render_button(65);
+            let top = (12 * 32 + 16) * 4;
+            let bottom = (20 * 32 + 16) * 4;
+            assert!(lit[top] > dim[top]);
+            assert_eq!(lit[bottom..bottom + 4], dim[bottom..bottom + 4]);
+            assert_ne!(lit[bottom..bottom + 4], lit[..4]);
+            let noise = script
+                .entries
+                .iter()
+                .find(|e| e.name == "彩色噪波")
+                .unwrap();
+            let body = format!(
+                "obj.track0=16; obj.track1=16; obj.track2=0; obj.track3=0; obj.check0=false;\n{}\nassert(obj.w==16 and obj.h==16)",
+                noise.source(&source).unwrap()
+            );
+            let grain = render(&body, "");
+            // RGB split takes R, G, B from noise rows +50, -50, 0.
+            let pixel = |x: usize, y: usize| grain.as_chunks::<4>().0[y * 32 + x];
+            assert_eq!(pixel(16, 16), [117, 131, 212, 255]);
+            assert_eq!(pixel(17, 16), [150, 19, 2, 255]);
+            assert_eq!(pixel(16, 17), [241, 97, 33, 255]);
+            assert_eq!(render(&body, ""), grain);
+            let legacy = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(legacy).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let film = script.entries.iter().find(|e| e.name == "老电影").unwrap();
+            // A neutral tint lets us check the old brightness switch across
+            // the whole tempbuffer, including the vignette and grain.
+            let mut old_film = |invert| {
+                let body = format!(
+                    "obj.track0=30; obj.track1=100; obj.track2=25; obj.track3=100; local color,ncolor,as,ed,ha=0x666666,0,1,1,{invert};\n{}",
+                    film.source(&source).unwrap()
+                );
+                render(&body, "")
+            };
+            let positive = old_film(0);
+            let negative = old_film(1);
+            let mut range = (255, 0);
+            for y in 8..24 {
+                for x in 8..24 {
+                    let i = (y * 32 + x) * 4;
+                    range = (range.0.min(positive[i]), range.1.max(positive[i]));
+                    assert_eq!(positive[i] as u16 + negative[i] as u16, 255);
+                    assert_eq!(positive[i + 3], 255);
+                }
+            }
+            assert!(range.1 - range.0 > 30);
+            let bars = std::path::Path::new(&root).join("script/过时效果/@过时物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(bars).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let bar = script
+                .entries
+                .iter()
+                .find(|e| e.name == "FI进度条2")
+                .unwrap();
+            let body = format!(
+                "obj.track0=4; obj.track1=10; obj.track2=2; local wcolor=0x555555;\n{}",
+                bar.source(&source).unwrap()
+            );
+            let frame = render(&body, "");
+            let red = |x: usize, y: usize| frame[(32 * y + x) * 4];
+            // Only the first (14 x 8) rectangle receives the bevel.
+            assert!(red(16, 12) > red(16, 13) && red(16, 13) > 85);
+            assert!(red(16, 18) < 85 && red(16, 19) < red(16, 18));
+            assert_eq!(red(16, 11), red(0, 0));
+            assert_eq!(red(16, 16), 0);
             for name in ["平滑描边", "滑边", "光彩", "内描边"] {
                 let folder = if name == "内描边" {
                     "杂项"
