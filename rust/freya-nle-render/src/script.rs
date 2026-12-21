@@ -36,7 +36,7 @@ use crate::text::TextRasterizer;
 
 mod filters;
 
-const MAX_RASTER_DIMENSION: f32 = 8_192.0;
+const MAX_RASTER_DIMENSION: f32 = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as f32;
 /// One scene-sized canvas at 8K is already 256 MiB; refuse beyond that.
 const MAX_CANVAS_PIXELS: u64 = 64 * 1024 * 1024;
 /// Bytes every script buffer in one evaluation may retain together.
@@ -249,6 +249,7 @@ fn resource_pixmap(
             .and_then(|frame| text_pixmap(&frame, available).map(Some)),
         _ => {
             let draw = ScriptDraw {
+                after_effect: 0,
                 transform: ScriptTransform::default(),
                 font: font.clone(),
                 resource: Some(resource.clone()),
@@ -987,6 +988,7 @@ mod tests {
 
     fn draw(resource: Option<ScriptResource>, transform: ScriptTransform) -> ScriptDraw {
         ScriptDraw {
+            after_effect: 0,
             transform,
             font: ScriptFont::default(),
             resource,
@@ -1116,6 +1118,8 @@ mod tests {
 
     fn script_plan(body: &str) -> ScriptRenderPlan {
         ScriptRenderPlan {
+            options: Default::default(),
+            saving: false,
             script_name: "snapshot".into(),
             body: body.into(),
             tracks: vec![],
@@ -1605,6 +1609,8 @@ mod tests {
     fn pixel_retry_snapshots_draws_and_transfers_in_order() {
         use freya_nle_core::exo::{ScriptDrawContext, evaluate_script_draw};
         let mut ctx = ScriptDrawContext {
+            options: Default::default(),
+            saving: false,
             camera: None,
             script_name: String::new(),
             base: None,
@@ -1933,6 +1939,8 @@ mod tests {
         image.save(&path).expect("png encodes");
         std::fs::write(dir.join("bad.png"), b"not an image").unwrap();
         let ctx = freya_nle_core::exo::ScriptDrawContext {
+            options: Default::default(),
+            saving: false,
             camera: None,
             script_name: String::new(),
             base: None,

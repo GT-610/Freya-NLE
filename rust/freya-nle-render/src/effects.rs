@@ -38,6 +38,12 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditDraw {
+        blend: u8,
+        alpha: f32,
+        first: bool,
+        last: bool,
+    },
     ExEditBlur {
         radii: [u32; 2],
         glow: u32,
@@ -351,6 +357,7 @@ impl VisualEffect {
                 | Self::DirectionalBlur { .. }
                 | Self::ExEditDirectionalBlur { .. }
                 | Self::ExEditBlur { .. }
+                | Self::ExEditDraw { .. }
                 | Self::ExEditRgbSplit { .. }
                 | Self::RadialBlur { .. }
                 | Self::MotionBlur { .. }
@@ -388,6 +395,14 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditDraw {
+                blend,
+                alpha,
+                first,
+                ..
+            } => {
+                values[..4].copy_from_slice(&[50.0, f32::from(blend), alpha, f32::from(first)]);
+            }
             Self::ExEditBlur { glow, fixed, .. } => {
                 values[0] = 49.0;
                 values[3] = blur_exponent(glow);

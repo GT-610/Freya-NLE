@@ -223,6 +223,8 @@ fn hash_color(color: freya_nle_core::api::RgbaColor, hasher: &mut DefaultHasher)
 }
 
 fn hash_script_plan(plan: &ScriptRenderPlan, hasher: &mut DefaultHasher) {
+    plan.options.hash(hasher);
+    plan.saving.hash(hasher);
     plan.script_name.hash(hasher);
     plan.body.hash(hasher);
     for (name, value) in &plan.tracks {
@@ -994,6 +996,61 @@ mod tests {
             surface.read_rgba().unwrap()
         };
         let original = render("", "");
+        // The same calls on the CPU sprite and on the layer must see the
+        // filtered object, not the result of blending previous draws.
+        for mode in [0, 1, 2, 3, 4] {
+            let body = format!(
+                "draw(); effect('反转','亮度反转',1); setoption('blend',{mode}); draw(0,0,0,1,0.5); effect('反转','色相反转',1); draw(0,0,0,1,0.25)"
+            );
+            let cpu = render(&body, "");
+            let gpu = render("", &body);
+            let center = (16 * 32 + 16) * 4;
+            assert_ne!(gpu[center..center + 3], original[center..center + 3]);
+            for i in center..center + 4 {
+                assert!(
+                    cpu[i].abs_diff(gpu[i]) <= 2,
+                    "blend {mode}: byte {i}, CPU {}, GPU {}",
+                    cpu[i],
+                    gpu[i]
+                );
+            }
+        }
+        let flare = "draw(); effect('单色化','color',0x0000ff,'亮度保持',false); effect('模糊','范围',4,'长宽比',100,'发光强度',60); setoption('blend',1); draw()";
+        let combined = render("", flare);
+        let mid = (16 * 32 + 16) * 4;
+        assert_eq!(combined[mid], original[mid]);
+        assert!(combined[mid + 2] > original[mid + 2]);
+        assert!(combined[mid - 9 * 4 + 2] > original[mid - 9 * 4 + 2]);
+        // Optional external package: execute the actual flare bodies on a
+        // high enough threshold to leave the synthetic circle visible.
+        if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
+            use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            for name in [
+                "MBL flare风",
+                "MBL flare风 ver2",
+                "MBL flare风 ver3",
+                "MBL flare风 ver3纵",
+                "MBL flare ver3",
+            ] {
+                let path = std::path::Path::new(&root)
+                    .join("script/杂项")
+                    .join(format!("{name}.anm"));
+                let bytes = std::fs::read(path).unwrap();
+                let (script, source) = ScriptFile::parse_with_classic_encoding(
+                    &bytes,
+                    ScriptFormat::Classic,
+                    Some(TextEncoding::Gbk),
+                );
+                let entry = &script.entries[0];
+                let body = format!(
+                    "obj.track0=4000;obj.track1=4;obj.track2=50;color=0x0000ff;\n{}",
+                    entry.source(&source).unwrap()
+                );
+                let result = render("", &body);
+                assert!(result[mid + 2] > original[mid + 2], "{name}");
+                assert_eq!(render("", &body), result, "{name}");
+            }
+        }
         assert_eq!(render("", "effect('RGB分离','偏移度',0)"), original);
         let halo = render("", "effect('方向模糊','范围',3,'角度',90)");
         let outside = (16 * 32 + 7) * 4;
@@ -1074,6 +1131,8 @@ mod tests {
                 clip_id: 3,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
+                        options: Default::default(),
+                        saving: false,
                         script_name: "uf_test".to_owned(),
                         body: "obj.load(\"figure\",\"円\",0xff0000,30)\nlocal d,w=getpixeldata(); d[(30*w+30)*4+2]=255; putpixeldata(d)\nobj.ox = offset"
                             .to_owned(),
@@ -1201,6 +1260,8 @@ mod tests {
                 clip_id: 3,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
+                        options: Default::default(),
+                        saving: false,
                         script_name: "uf_test".to_owned(),
                         body: String::new(),
                         tracks: Vec::new(),
@@ -1245,6 +1306,8 @@ mod tests {
                 clip_id: 4,
                 content: PreviewContent::Script {
                     plan: Box::new(ScriptRenderPlan {
+                        options: Default::default(),
+                        saving: false,
                         script_name: "uf_missing".to_owned(),
                         body: "return obj.getvalue(\"zoom\") + 100".to_owned(),
                         tracks: Vec::new(),

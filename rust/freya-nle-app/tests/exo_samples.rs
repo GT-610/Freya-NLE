@@ -411,6 +411,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
             let mut context = freya_nle_core::exo::ScriptDrawContext {
+                options: Default::default(),
+                saving: false,
                 base: Some(&base),
                 camera: None,
                 pixels: None,
@@ -557,8 +559,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 421
-                && animation_draw_free >= 219
+            evaluated >= 435
+                && animation_draw_free >= 229
                 && animation_mutations >= 48
                 && filtered_animations >= 28,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
@@ -610,6 +612,81 @@ fn classic_fill_uses_the_default_or_saved_color() {
             fill.params["gradient"]["colors"],
             serde_json::json!([expected, expected])
         );
+    }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_flare_preserves_three_draws_and_two_distinct_blur_passes() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let (catalog, _) = EffectCatalog::load();
+    for (name, radii) in [
+        ("MBL flare风 ver3", [12, 0]),
+        ("MBL flare风 ver3纵", [0, 12]),
+    ] {
+        let file = ExoFile::parse(
+            format!(
+                "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+        [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=100\n\
+        [0.1]\n_name=动画效果\nname={name}\ntrack1=12\n\
+        [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let scene = scene_for(&file);
+        let mut project = empty_project(&file, &scene);
+        project.clips = plan_import_with_scripts(
+            &file,
+            &scene,
+            &project,
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        )
+        .clips;
+        let mut planner =
+            freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+        let frame = planner.evaluate(0);
+        let passes = frame.layers[0]
+            .effects
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.id.as_str(),
+                    "aviutl_draw" | "aviutl_luma_key" | "aviutl_blur" | "monochrome"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            passes.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            [
+                "aviutl_draw",
+                "aviutl_luma_key",
+                "aviutl_blur",
+                "aviutl_draw",
+                "aviutl_luma_key",
+                "aviutl_blur",
+                "monochrome",
+                "aviutl_draw"
+            ],
+            "{name}"
+        );
+        for i in [2, 5] {
+            let p = &passes[i].params;
+            assert_eq!(p["radiusX"], radii[0]);
+            assert_eq!(p["radiusY"], radii[1]);
+            assert_eq!(p["glow"], 60);
+            assert_eq!(p["fixed"], true);
+        }
+        assert_eq!(passes[0].params["first"], true);
+        assert_eq!(passes[3].params["blend"], 1);
+        assert_eq!(passes[7].params["last"], true);
     }
 }
 

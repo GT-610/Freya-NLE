@@ -100,6 +100,7 @@ impl ExportPlannerRuntime {
                         .media_directory()
                         .map(std::path::Path::to_path_buf),
                 );
+                planner.set_exporting(true);
                 planner.set_native_definitions(effect_catalog.native_definitions());
                 self.planner = Some(planner);
             }

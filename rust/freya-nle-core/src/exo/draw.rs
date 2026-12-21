@@ -22,7 +22,7 @@
 //! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
 //!   so their sequences can differ from the original project's.
 //! - Pixel reads ask the caller for one current-image raster. Writes snapshot
-//!   that raster for subsequent draws; frame-buffer access, other layers and
+//!   that raster for subsequent draws; frame-buffer access, other layers' pixels and
 //!   movie loads return [`ScriptDrawError::Unsupported`].
 //!
 //! The obj field set and units come from ExEdit's Lua reference (`lua.txt`): rotations
@@ -59,7 +59,8 @@ const MAX_OUTPUT_STRING_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OPTIONS: i64 = 64;
 /// Cumulative host-side pixel copies per evaluation. Lua's heap budget does
 /// not account for native byte vectors, including copy-on-write snapshots.
-const MAX_PIXEL_BYTES: usize = 8192 * 8192 * 4;
+const MAX_PIXEL_BYTES: usize = MAX_SCRIPT_DIMENSION as usize * MAX_SCRIPT_DIMENSION as usize * 4;
+pub const MAX_SCRIPT_DIMENSION: i64 = 8192;
 /// Buffer transfers one evaluation may sequence. Matches the draw cap: a transfer
 /// rides between draws, so exceeding it is a runaway, not a big scene.
 const MAX_BUFFER_OPS: i64 = MAX_DRAWS;
@@ -176,7 +177,7 @@ pub struct ScriptBaseValues {
     pub aspect: f64,
     /// 0.0..=1.0.
     pub alpha: f64,
-    /// Keyframed curves for the animated fields, by the base value names.
+    /// Curves keyed by base field or by filter-local `track.trackN`.
     pub curve: Arc<BTreeMap<String, ScriptCurve>>,
 }
 
@@ -288,8 +289,8 @@ pub struct ScriptPixels {
 
 impl ScriptPixels {
     fn valid(&self) -> bool {
-        (1..=8192).contains(&self.width)
-            && (1..=8192).contains(&self.height)
+        (1..=MAX_SCRIPT_DIMENSION).contains(&self.width)
+            && (1..=MAX_SCRIPT_DIMENSION).contains(&self.height)
             && self.rgba.len() == (self.width * self.height * 4) as usize
     }
 }
@@ -337,9 +338,46 @@ impl ScriptCamera {
     }
 }
 
+/// Immutable filter list shared by the object's scripts, before any of them
+/// expand to render passes. Enabled indices address the same list.
+#[derive(Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ScriptStack {
+    pub names: Vec<String>,
+    pub enabled: Vec<usize>,
+    pub positions: Vec<usize>,
+}
+
+/// A standalone script has no neighbouring filters.
+#[derive(Debug, Default, Clone, PartialEq, Hash)]
+pub struct ScriptOptions {
+    pub(crate) layers: Option<crate::bake_plan::ScriptLayers>,
+    pub(crate) stack: Arc<ScriptStack>,
+    pub(crate) effect_index: usize,
+    /// Filter-local modes, without ExEdit's extra motion flags.
+    pub(crate) track_modes: [u8; 4],
+}
+
+impl LuaUserdata for ScriptOptions {}
+
+impl ScriptOptions {
+    fn neighbour(&self, offset: isize, skip: bool) -> Option<&str> {
+        let position = *self.stack.positions.get(self.effect_index)?;
+        let target = if skip {
+            let active = self.stack.enabled.binary_search(&position).ok()?;
+            *self.stack.enabled.get(active.checked_add_signed(offset)?)?
+        } else {
+            position.checked_add_signed(offset)?
+        };
+        self.stack.names.get(target).map(String::as_str)
+    }
+}
+
 /// Inputs for one frame of one custom object.
 #[derive(Debug)]
 pub struct ScriptDrawContext<'a> {
+    pub options: ScriptOptions,
+    /// True for output frames, false in interactive preview.
+    pub saving: bool,
     /// The scene camera covering this layer, if one is active.
     pub camera: Option<ScriptCamera>,
     /// The script entry's own identifier (`設定@uf_easing`), as `script_name` reads.
@@ -553,6 +591,8 @@ pub enum ScriptDrawTarget {
 /// One `obj.draw` call: what to draw and how.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptDraw {
+    /// Number of layer effect calls already issued when this picture was drawn.
+    pub after_effect: usize,
     pub transform: ScriptTransform,
     pub font: ScriptFont,
     pub resource: Option<ScriptResource>,
@@ -793,6 +833,7 @@ fn run_frame(
         "copybuffer",
         "drawpoly",
         "setfont",
+        "getinfo",
         "getoption",
         "getvalue",
         "setanchor",
@@ -899,12 +940,11 @@ fn build_state_table(vm: &mut Vm, animation: bool) -> Gc<Table> {
         .build()
 }
 
-const STUBS: [&str; 10] = [
+const STUBS: [&str; 9] = [
     "putpixel",
     "copypixel",
     "mes",
     "getaudio",
-    "getinfo",
     "getfont",
     "multiobject",
     "setregion",
@@ -924,6 +964,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
+    let getinfo = vm.native_with(getinfo, Box::new([state_arg, Value::Bool(context.saving)]));
     let rand = vm.native_with(
         rand,
         Box::new([
@@ -997,8 +1038,35 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         })
         .map_or(Value::Nil, Value::Table);
     let curve_table = build_curve_host(vm, context.base);
-    let getvalue = vm.native_with(getvalue, Box::new([state_arg, base_values, curve_table]));
-    let getoption = vm.native_with(getoption, Box::new([state_arg, Value::Table(camera)]));
+    let mut tracks = vm.new_table();
+    for (name, value) in context.tracks {
+        tracks = tracks.with(name.as_str(), Value::Float(*value));
+    }
+    let tracks = Value::Table(tracks.build());
+    let end_time = f64::from(context.totalframe - 1) / context.fps;
+    let options = vm.create_userdata(context.options.clone());
+    let getvalue = vm.native_with(
+        getvalue,
+        Box::new([
+            tracks,
+            base_values,
+            curve_table,
+            Value::Float(context.time()),
+            Value::Float(end_time),
+            options,
+            Value::Float(context.fps),
+            Value::Int(context.layer.into()),
+        ]),
+    );
+    let getoption = vm.native_with(
+        getoption,
+        Box::new([
+            options,
+            Value::Table(camera),
+            script_name,
+            Value::Int(i64::from(context.camera.is_some())),
+        ]),
+    );
     let pixel_arg = match context.pixels {
         Some(ref pixels) => {
             let data = PixelData::new(vm, state, pixels.clone());
@@ -1052,6 +1120,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("drawpoly", drawpoly)
         .with("copybuffer", copybuffer)
         .with("setanchor", setanchor)
+        .with("getinfo", getinfo)
         .with("getvalue", getvalue)
         .with("getoption", getoption)
         .with("rand", rand);
@@ -1143,6 +1212,7 @@ fn collect_output(
                 _ => ScriptFont::default(),
             };
             output.draws.push(ScriptDraw {
+                after_effect: read_number(vm, record, "after_effect").unwrap_or_default() as usize,
                 transform: ScriptTransform::read(vm, record),
                 font,
                 resource,
@@ -1165,6 +1235,7 @@ fn collect_output(
                 _ => ScriptFont::default(),
             };
             output.draws.push(ScriptDraw {
+                after_effect: 0,
                 transform: ScriptTransform::read(vm, obj),
                 font,
                 resource: Some(resource),
@@ -1428,8 +1499,12 @@ fn record_draw(
     let blend = field(vm, state, "blend");
     let drawtarget = field(vm, state, "drawtarget");
     let font = field(vm, state, "font");
+    let Value::Table(effects) = field(vm, state, "effects") else {
+        return Err(host_error(vm, "script host state lost"));
+    };
     let record = vm
         .new_table()
+        .with("after_effect", Value::Int(effects.len()))
         .with("ox", ox)
         .with("oy", oy)
         .with("oz", oz)
@@ -1861,34 +1936,52 @@ impl LuaUserdata for PixelData {
     }
 }
 
-/// `obj.getoption(name)`: reads the object's runtime options.
-///
-/// `camera_param` reports the scene camera covering this layer as a table — the
-/// distance and billboarding scripts read it — and `script_name`/`section_num`
-/// answer the identity queries the tracking scripts use to detect their own filter
-/// position. Everything else needs state the runtime does not carry and fails as
-/// unsupported rather than inventing a value.
+/// Read the original stack, not fields a script may have overwritten on `obj`.
 fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    let state = host_state(vm, function)?;
+    let Value::Userdata(data) = vm.nat_upval(function, 0) else {
+        return Err(host_error(vm, "script options lost"));
+    };
+    let options = data.downcast::<ScriptOptions>().expect("host options");
     let name = string_arg(vm, function, arguments, 0)
         .ok_or_else(|| host_error(vm, "obj.getoption expects an option name"))?;
     match name.as_str() {
+        "track_mode" => {
+            let index = match vm.nat_arg(function, arguments, 1) {
+                Value::Nil => 0,
+                v => number_of(v)
+                    .filter(|v| v.fract() == 0.0)
+                    .ok_or_else(|| unsupported_error(vm, "obj.getoption(\"track_mode\", index)"))?
+                    as i64,
+            };
+            let Some(&mode) = options.track_modes.get(index as usize) else {
+                return Ok(0);
+            };
+            Ok(vm.nat_return(function, &[Value::Int(mode.into())]))
+        }
         "camera_param" => {
             let camera = vm.nat_upval(function, 1);
             Ok(vm.nat_return(function, &[camera]))
         }
+        "camera_mode" => {
+            let mode = vm.nat_upval(function, 3);
+            Ok(vm.nat_return(function, &[mode]))
+        }
+        // The renderer runs one whole image (index=0, num=1), never a
+        // per-character invocation or an ExEdit settings-dialog overlay.
+        "gui" | "multi_object" => Ok(vm.nat_return(function, &[Value::Bool(false)])),
         "script_name" => {
-            // The script's own name is the object's stored identifier; a neighbour
-            // query (a position argument) needs the filter stack, which the
-            // standalone evaluation does not carry.
-            if !vm.nat_arg(function, arguments, 1).is_nil() {
-                return Err(unsupported_error(
-                    vm,
-                    "obj.getoption(\"script_name\", position)",
-                ));
-            }
-            let obj = obj_table(vm, state)?;
-            let script = field(vm, obj, "script_name");
+            let offset = match vm.nat_arg(function, arguments, 1) {
+                Value::Nil => 0,
+                v => number_of(v).filter(|v| v.fract() == 0.0).ok_or_else(|| {
+                    unsupported_error(vm, "obj.getoption(\"script_name\", position)")
+                })? as isize,
+            };
+            let script = if offset == 0 {
+                vm.nat_upval(function, 2)
+            } else {
+                let skip = bool_arg(vm, function, arguments, 2).unwrap_or(false);
+                Value::Str(vm.intern_str(options.neighbour(offset, skip).unwrap_or_default()))
+            };
             Ok(vm.nat_return(function, &[script]))
         }
         "section_num" => {
@@ -1902,22 +1995,56 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
     }
 }
 
-/// Timed queries require an actual curve or a known constant transform. A
-/// trackbar's current sample alone cannot answer a history query.
-fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+fn getinfo(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
-    let obj = obj_table(vm, state)?;
-    if !vm.nat_arg(function, arguments, 2).is_nil() {
-        return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
-    }
+    let name = string_arg(vm, function, arguments, 0)
+        .ok_or_else(|| host_error(vm, "obj.getinfo expects an information name"))?;
+    let value = match name.as_str() {
+        "saving" | "保存中" => vm.nat_upval(function, 1),
+        "image_max" => {
+            let limit = Value::Int(MAX_SCRIPT_DIMENSION);
+            return Ok(vm.nat_return(function, &[limit, limit]));
+        }
+        "script_path" => {
+            let mut path = read_string(vm, state, "module_dir")
+                .or_else(|| read_string(vm, state, "module_root"))
+                .unwrap_or_default();
+            if !path.is_empty() && !path.ends_with(['/', '\\']) {
+                path.push(std::path::MAIN_SEPARATOR);
+            }
+            Value::Str(vm.intern_str(&path))
+        }
+        _ => return Err(unsupported_error(vm, &format!("obj.getinfo({name:?})"))),
+    };
+    Ok(vm.nat_return(function, &[value]))
+}
+
+/// Query stored inputs rather than mutable Lua fields. A section is one
+/// imported clip; absent midpoints resolve to its inclusive end in ExEdit.
+fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let time = match vm.nat_arg(function, arguments, 1) {
         Value::Nil => None,
-        value => Some(
-            number_of(value).ok_or_else(|| unsupported_error(vm, "obj.getvalue(effect, item)"))?,
-        ),
+        value => {
+            let seconds = number_of(value)
+                .ok_or_else(|| unsupported_error(vm, "obj.getvalue(effect, item)"))?;
+            let origin = match vm.nat_arg(function, arguments, 2) {
+                Value::Nil => 0.0,
+                v => match number_of(v).filter(|n| n.fract() == 0.0) {
+                    Some(0.0) => 0.0,
+                    Some(_) => number_of(vm.nat_upval(function, 4)).unwrap_or_default(),
+                    None => {
+                        return Err(unsupported_error(vm, "obj.getvalue(target, time, section)"));
+                    }
+                },
+            };
+            Some(origin + seconds)
+        }
     };
     let target = vm.nat_arg(function, arguments, 0);
-    let name = match target {
+    let mut name = match target {
+        Value::Str(name) if matches!(name.as_bytes(), b"0" | b"1" | b"2" | b"3") => {
+            format!("track.track{}", name.as_bytes()[0] as char)
+        }
         Value::Str(name) => String::from_utf8_lossy(name.as_bytes()).into_owned(),
         value => {
             let index = number_of(value)
@@ -1926,24 +2053,63 @@ fn getvalue(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             format!("track.track{}", index as i64)
         }
     };
-    let value = if let Some(track) = name.strip_prefix("track.") {
-        if time.is_some() {
-            return Err(unsupported_error(
-                vm,
-                &format!("obj.getvalue({track}, time)"),
-            ));
+    if !name.starts_with("track.") {
+        name.make_ascii_lowercase();
+    }
+    let mut field_name = name.as_str();
+    if let Some((layer, key)) = name
+        .strip_prefix("layer")
+        .and_then(|rest| rest.split_once('.'))
+    {
+        let Ok(layer @ 1..=100) = layer.parse::<i32>() else {
+            return Ok(0);
+        };
+        let seconds = time
+            .or_else(|| number_of(vm.nat_upval(function, 3)))
+            .unwrap_or_default();
+        let fps = number_of(vm.nat_upval(function, 6)).expect("host fps");
+        let offset = (seconds * fps).round() as i32;
+        let Value::Userdata(data) = vm.nat_upval(function, 5) else {
+            return Err(host_error(vm, "script options lost"));
+        };
+        let options = data.downcast::<ScriptOptions>().expect("host options");
+        if let Some(layers) = &options.layers {
+            let remaining = Cell::new(vm.instr_budget_remaining().unwrap_or(0));
+            let sampled = layers.sample(layer, key, offset, seconds, &remaining);
+            vm.set_instr_budget(Some(remaining.get()));
+            return Ok(match sampled {
+                Some(value) => vm.nat_return(function, &[Value::Float(value)]),
+                None => 0,
+            });
         }
-        number_of(field(vm, obj, track)).map_or(Value::Nil, Value::Float)
-    } else if name == "time" {
-        time.map_or_else(|| field(vm, obj, "time"), Value::Float)
-    } else if matches!(
-        name.as_str(),
-        "x" | "y" | "z" | "rx" | "ry" | "rz" | "cx" | "cy" | "cz" | "zoom" | "aspect" | "alpha"
-    ) {
+        // In a standalone invocation the caller is the only known object.
+        if number_of(vm.nat_upval(function, 7)) != Some(f64::from(layer))
+            || offset < 0
+            || offset
+                > (number_of(vm.nat_upval(function, 4)).unwrap_or_default() * fps).round() as i32
+        {
+            return Ok(0);
+        }
+        field_name = key;
+    }
+    let value = if let Some(track) = field_name.strip_prefix("track.") {
         if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, &name, t)) {
             sampled
+        } else if let Value::Table(tracks) = vm.nat_upval(function, 0) {
+            field(vm, tracks, track)
+        } else {
+            Value::Nil
+        }
+    } else if field_name == "time" {
+        time.map_or_else(|| vm.nat_upval(function, 3), Value::Float)
+    } else if matches!(
+        field_name,
+        "x" | "y" | "z" | "rx" | "ry" | "rz" | "cx" | "cy" | "cz" | "zoom" | "aspect" | "alpha"
+    ) {
+        if let Some(sampled) = time.and_then(|t| sampled_curve_value(vm, function, field_name, t)) {
+            sampled
         } else if let Value::Table(base) = vm.nat_upval(function, 1) {
-            field(vm, base, &name)
+            field(vm, base, field_name)
         } else {
             Value::Nil
         }
@@ -2292,7 +2458,12 @@ fn exedit_random(base: i32, frame: i32) -> i32 {
 /// native absolute paths must exist, and relative paths accept either separator.
 fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<String> {
     if Path::new(path).is_absolute() {
-        return Path::new(path).is_file().then(|| path.to_owned());
+        if Path::new(path).is_file() {
+            return Some(path.to_owned());
+        }
+        // A classic script often appends a Windows suffix to script_path.
+        let normalized = path.replace('\\', "/");
+        return Path::new(&normalized).is_file().then_some(normalized);
     }
     if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
         return None;
@@ -2627,6 +2798,8 @@ mod tests {
 
     fn context() -> ScriptDrawContext<'static> {
         ScriptDrawContext {
+            options: Default::default(),
+            saving: false,
             module_dir: None,
             module_root: None,
             module_encoding: None,
@@ -3229,6 +3402,9 @@ mod tests {
             r#"
             assert(obj.x==120 and obj.y==-40 and obj.z==0)
             assert(obj.getvalue("x") == 120)
+            assert(getvalue('X')==120 and getvalue('layer1.X')==120)
+            assert(select('#', getvalue('layer0.x'))==0 and getvalue('layer101.x')==nil)
+            assert(getvalue('layer7.x')==nil and getvalue('layer1.x',-1)==nil)
             assert(obj.getvalue("y") == -40)
             assert(obj.getvalue("rz") == 45)
             -- getvalue's zoom is 100-based, unlike obj.zoom's 1.0.
@@ -3251,6 +3427,13 @@ mod tests {
             r#"
             assert(obj.getvalue(0) == 3.5)
             assert(obj.getvalue("track.speed") == 12)
+            obj.track0=999; obj.time=99; obj.totalframe=2
+            assert(getvalue('0',0.1)==3.5 and getvalue(0)==3.5 and getvalue('track.speed',0.5)==12)
+            assert(getvalue('time')==0 and getvalue('time',0,-1)==29/30)
+            assert(getvalue('time',0,1)==29/30 and getvalue('time',0.5,0)==0.5)
+            assert(getvalue(3,0,-1)==nil)
+            assert(getoption("track_mode")==0 and getoption("track_mode",3)==0)
+            assert(select('#',getoption('track_mode',4))==0 and getoption('track_mode',-1)==nil)
             -- A value the object does not carry reads as nil.
             assert(obj.getvalue(3) == nil)
             "#,
@@ -3359,15 +3542,12 @@ mod tests {
     }
 
     #[test]
-    fn effect_pairs_layer_targets_and_sections_fail_by_name() {
+    fn invalid_sections_and_unknown_getvalue_targets_fail_by_name() {
         for body in [
-            "obj.getvalue(\"x\", 0.5, 0)",
+            "obj.getvalue(\"x\", 0.5, 'invalid')",
             "obj.getvalue(\"ぼかし\", \"範囲\")",
-            "getvalue(0,0.5)",
-            "getvalue('track.speed',0.5)",
             "getvalue('x','item')",
             "obj.getvalue(\"pos\")",
-            "obj.getvalue(\"layer7.x\")",
         ] {
             let error = evaluate(body).unwrap_err();
             assert!(
@@ -3391,7 +3571,10 @@ mod tests {
             ..context()
         };
         let output = evaluate_script_draw(
-            "assert(obj.load(\"image\", \"texture\\\\dot.png\") == true)\nobj.draw()",
+            r#"assert(obj.load("image", "texture\\dot.png") == true)
+               assert(obj.load("image",getinfo("script_path").."texture\\dot.png"))
+               local w,h=obj.getinfo("image_max"); assert(w==8192 and h==8192)
+               assert(getinfo("saving")==false); obj.draw()"#,
             &context,
             &ScriptDrawBudget::default(),
         )
@@ -3465,6 +3648,11 @@ mod tests {
             assert(cam.x == 12 and cam.y == -8 and cam.z == 900)
             assert(cam.tx == 1 and cam.tz == 3 and cam.fov == 30)
             assert(obj.getoption("script_name") == "test@sample")
+            obj.script_name = "changed"
+            assert(getoption("script_name",0,true) == "test@sample")
+            assert(getoption("script_name",-1)=="" and getoption("script_name",1e100,true)=="")
+            assert(getoption("camera_mode") ~= 0)
+            assert(getoption("gui")==false and getoption("multi_object")==false)
             assert(obj.getoption("section_num") == 1)
             obj.load("figure", "円", 0xffffff, 10)
             "#,
@@ -3480,6 +3668,7 @@ mod tests {
             r#"
             local cam = obj.getoption("camera_param")
             assert(next(cam) == nil)
+            assert(getoption("camera_mode") == 0)
             obj.load("figure", "円", 0xffffff, 10)
             "#,
             &context(),
@@ -3491,9 +3680,8 @@ mod tests {
     #[test]
     fn unsupported_getoption_queries_fail_by_name() {
         for body in [
-            "obj.getoption(\"gui\")",
-            "obj.getoption(\"multi_object\")",
-            "obj.getoption(\"script_name\", 1)",
+            "obj.getoption(\"unknown\")",
+            "obj.getoption(\"script_name\", 1.5)",
             "obj.getoption(\"track_mode\", \"vx\")",
         ] {
             let error = evaluate(body).unwrap_err();

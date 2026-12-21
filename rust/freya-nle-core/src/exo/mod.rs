@@ -20,14 +20,14 @@ mod motion;
 mod script;
 mod track;
 
-pub(crate) use draw::evaluate as evaluate_script_frame;
 pub use draw::{
-    MAX_SCRIPT_BODY_BYTES, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
-    ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,
-    ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall,
-    ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
-    evaluate_script_animation, evaluate_script_draw,
+    MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_DIMENSION, ScriptBaseValues, ScriptBlend, ScriptBufferOp,
+    ScriptBufferRequest, ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw,
+    ScriptDrawBudget, ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget,
+    ScriptEffectCall, ScriptEffectValue, ScriptFont, ScriptOptions, ScriptPixels, ScriptQuad,
+    ScriptResource, ScriptTransform, evaluate_script_animation, evaluate_script_draw,
 };
+pub(crate) use draw::{ScriptStack, evaluate as evaluate_script_frame};
 pub use encoding::TextEncoding;
 pub use filter::{ScriptColorCorrection, ScriptFilter, ScriptGradient, ScriptRgbSplit};
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};

@@ -1007,12 +1007,13 @@ mod tests {
                 "scenes": [{"id":1,"width":64,"height":64,"fps":24,"duration":4}],
                 "clips": [{"id":1,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":0,
                     "effects":[
-                        {"id":"aviutl_script","params":{"scriptBody":"obj.load('figure','\u5186',0xffffff,48)"}},
-                        {"id":"aviutl_anm_script","params":{"scriptBody":"local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false); effect('Diagonal clipping','centerY',8,'blur',4); effect('Invert','flipY',obj.frame>=2)"}}
+                        {"id":"aviutl_script","params":{"scriptBody":"assert(getinfo('saving')); obj.load('figure','\u5186',0xffffff,48)"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"assert(obj.getinfo('saving')); local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false); effect('Diagonal clipping','centerY',8,'blur',4); effect('Invert','flipY',obj.frame>=2)"}}
                     ]}]
             }"#,
         ).unwrap().snapshot();
         let mut planner = PreviewPlanner::new(&document, None);
+        planner.set_exporting(true);
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) =
