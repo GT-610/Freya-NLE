@@ -6,9 +6,9 @@ All notable changes to Freya NLE are documented in this file.
 
 ### Added
 - ExEdit scripts run. A `.exo` object whose own filter is カスタムオブジェクト /
-  自定义物件 imports as a running script clip, and an アニメーション効果 filter
-  whose script resolves runs as a transform mutation, when the configured AviUtl
-  package carries the script. Evaluation is per-frame Lua 5.1 in a budgeted
+  自定义物件 imports as a running script clip. アニメーション効果 filters also
+  run when the configured AviUtl package carries the script. Evaluation is
+  per-frame Lua 5.1 in a budgeted
   sandbox (the contract the `.tra` motion runtime proved), and the draws
   rasterize to a scene-sized texture under the object's own transform and effect
   stack.
@@ -23,16 +23,20 @@ All notable changes to Freya NLE are documented in this file.
     without changing earlier draws. Buffer reads replay prior draws and copies.
     Figure, text and buffer reads share one raster retry and the layer's
     instruction budget.
-  - Animation effects add offsets and multiply zoom and alpha. Scripts that
-    fail, draw or produce non-finite transforms leave the layer untouched.
+  - `load("framebuffer")`, `copybuffer` and `pixeloption` can sample the
+    composite of earlier layers and preceding draws. Single-pixel reads and
+    writes select the object or frame independently. Frame writes stay in
+    screen coordinates, including in scaled previews and video exports.
+  - Animation effects can change the transform, filter the input, draw or
+    edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
   - Classic `rand` returns integers including both endpoints. Negative seeds
     share the classic sequence; other seeds use Freya clip IDs.
   - Custom objects can apply blur, monochrome, clipping and mosaic to a loaded
     image before drawing or copying it. These CPU approximations run once per
     call; small filtered sprites allow up to 4,096 draws per frame. Other named
-    filters, non-affine or nonzero-depth quads, timed trackbar queries, frame-buffer
-    access, movie loading, audio reads and native DLL calls are unsupported.
+    filters, non-affine or nonzero-depth quads, timed trackbar queries,
+    movie loading, audio reads and native DLL calls are unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and

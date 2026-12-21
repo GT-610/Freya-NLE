@@ -209,9 +209,10 @@ impl ExportManager {
         queue: wgpu::Queue,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let preview = PreviewSurface::new(device, queue);
         Self {
-            media_preview: MediaPreview::new(wake.clone()),
-            preview: PreviewSurface::new(device, queue),
+            media_preview: preview.media_preview(wake.clone()),
+            preview,
             active: None,
             wake,
         }
@@ -1011,7 +1012,11 @@ mod tests {
                         {"id":"aviutl_anm_script","params":{"scriptBody":"assert(getinfo('saving') and getpixel(32,32)==0xffffff); for y=24,39 do for x=8,23 do putpixel(x,y,0,0) end end"}},
                         {"id":"aviutl_anm_script","params":{"scriptBody":"assert(obj.getinfo('saving')); local c=obj.frame<2 and 0xff0000 or 0x00ff00; obj.effect('Monochrome','color',c,'preserveLuma',false); effect('Diagonal clipping','centerY',8,'blur',4); effect('Invert','flipY',obj.frame>=2)"}},
                         {"id":"aviutl_anm_script","params":{"scriptBody":"if obj.frame==1 then effect('Mirror','boundary',-64) end"}}
-                    ]}]
+                    ]},
+                    {"id":2,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":1,
+                     "effects":[{"id":"aviutl_script","params":{"scriptBody":"assert(getinfo('saving')); load('framebuffer',24,24,16,16); if obj.frame~=1 then effect('Invert','luma',1,'chroma',1) end; draw(20,20)"}}]},
+                    {"id":3,"sceneId":1,"type":"aviutl_script","start":0,"duration":4,"layer":2,
+                     "effects":[{"id":"aviutl_script","params":{"scriptBody":"load('figure','square',0x0000ff,8); obj.ox=4000; if obj.frame~=1 then pixeloption('put','frm'); for y=0,11 do for x=0,11 do copypixel(x,y,4,4) end end end"}}]}]
             }"#,
         ).unwrap().snapshot();
         let mut planner = PreviewPlanner::new(&document, None);
@@ -1061,6 +1066,10 @@ mod tests {
         }
         let preview = manager.preview.read_rgba().unwrap();
         assert_eq!(&preview[center..center + 4], &[0, 255, 0, 255]);
+        let captured = (52 * 64 + 52) * 4;
+        assert_eq!(&preview[captured..captured + 4], &[255, 0, 255, 255]);
+        let direct = (5 * 64 + 5) * 4;
+        assert_eq!(&preview[direct..direct + 4], &[0, 0, 255, 255]);
         let hole = (32 * 64 + 16) * 4;
         assert!(preview[hole..hole + 3].iter().all(|&v| v < 20));
         // The final frame flips the already feathered layer vertically.
@@ -1079,8 +1088,23 @@ mod tests {
         // the preceding red frame in the export compositor.
         let empty = decoder.decode_at(1.0 / 24.0).unwrap();
         assert!(empty.rgba[center..center + 3].iter().all(|&v| v < 20));
+        assert!(empty.rgba[captured..captured + 3].iter().all(|&v| v < 20));
+        assert!(empty.rgba[direct..direct + 3].iter().all(|&v| v < 20));
         for (frame, expected) in [(0, [255u8, 0, 0]), (3, [0, 255, 0])] {
             let decoded = decoder.decode_at(f64::from(frame) / 24.0).unwrap();
+            let rgb = &decoded.rgba[direct..direct + 3];
+            assert!(
+                rgb[0] < 20 && rgb[1] < 20 && rgb[2] > 235,
+                "frame {frame}: direct screen write {rgb:?}"
+            );
+            let sample = &decoded.rgba[captured..captured + 3];
+            assert!(
+                sample
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(255 - b) < 20),
+                "frame {frame}: frame capture {sample:?}"
+            );
             assert!(
                 decoded.rgba[hole..hole + 3].iter().all(|&v| v < 20),
                 "frame {frame}: pixel write"

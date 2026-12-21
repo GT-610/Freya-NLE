@@ -88,8 +88,8 @@ pub(super) struct TimelineWaveformRuntime {
 impl PreviewRuntime {
     pub(super) fn new(surface: PreviewSurface) -> Self {
         Self {
+            decoder: surface.media_preview(Arc::new(|| {})),
             surface,
-            decoder: MediaPreview::new(Arc::new(|| {})),
             planner: None,
             source_key: None,
             requested_frame: None,

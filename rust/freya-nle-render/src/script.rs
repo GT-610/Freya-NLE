@@ -17,8 +17,8 @@ use freya_nle_core::api::ScriptRenderPlan;
 use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
     ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
-    ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptQuad, ScriptResource,
-    ScriptTransform,
+    ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptPixels, ScriptQuad,
+    ScriptResource, ScriptTransform,
 };
 use freya_nle_media::VideoFrame;
 use std::collections::BTreeMap;
@@ -37,7 +37,7 @@ use crate::text::TextRasterizer;
 mod animation;
 mod composite;
 mod filters;
-pub use animation::rasterize_animation;
+pub use animation::{rasterize_animation, rasterize_animation_with_frame};
 
 const MAX_RASTER_DIMENSION: f32 = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as f32;
 /// One scene-sized canvas at 8K is already 256 MiB; refuse beyond that.
@@ -60,6 +60,7 @@ pub enum ScriptRasterError {
     UnsupportedQuad,
     TextRaster(String),
     ImageDecode(String),
+    FrameBuffer(String),
     AllocationFailed,
     /// The script's buffers together exceed the raster byte limit.
     BufferBudget,
@@ -79,6 +80,7 @@ impl Display for ScriptRasterError {
             Self::ImageDecode(path) => {
                 return write!(formatter, "could not decode script image: {path}");
             }
+            Self::FrameBuffer(reason) => return write!(formatter, "script frame buffer: {reason}"),
             Self::TextRaster(reason) => {
                 return write!(formatter, "script text rasterization failed: {reason}");
             }
@@ -89,6 +91,90 @@ impl Display for ScriptRasterError {
 }
 
 impl Error for ScriptRasterError {}
+
+/// One layer's scene prefix and direct screen writes. A pixel retry and the
+/// final raster share one readback. Only the object gets a layer transform.
+#[derive(Default)]
+pub struct ScriptFrameBuffer<'a> {
+    capture: Option<&'a mut dyn FnMut() -> Result<ScriptPixels, String>>,
+    pixels: Option<ScriptPixels>,
+    overlay: Option<Arc<VideoFrame>>,
+}
+
+impl<'a> ScriptFrameBuffer<'a> {
+    pub fn new(capture: &'a mut dyn FnMut() -> Result<ScriptPixels, String>) -> Self {
+        Self {
+            capture: Some(capture),
+            ..Default::default()
+        }
+    }
+
+    pub fn captured(&self) -> bool {
+        self.pixels.is_some()
+    }
+
+    /// Transparent where the script left the scene unchanged, opaque at
+    /// written pixels. Compose before the object's own draws, in screen space.
+    pub fn into_overlay(self) -> Option<Arc<VideoFrame>> {
+        self.overlay
+    }
+
+    fn write(
+        &mut self,
+        canvas: &mut Pixmap,
+        writes: &[(u32, [u8; 4])],
+        budget: &mut BufferBudget,
+    ) -> Result<(), ScriptRasterError> {
+        let bytes = canvas.data().len();
+        let allocate = self
+            .overlay
+            .as_ref()
+            .is_none_or(|pixels| Arc::strong_count(pixels) > 1);
+        let cost = std::mem::size_of_val(writes) + if allocate { bytes } else { 0 };
+        budget.work_remaining = budget
+            .work_remaining
+            .checked_sub(cost)
+            .ok_or(ScriptRasterError::BufferBudget)?;
+        let overlay = self.overlay.get_or_insert_with(|| {
+            Arc::new(VideoFrame {
+                width: canvas.width(),
+                height: canvas.height(),
+                rgba: vec![0; bytes],
+                timestamp_seconds: 0.0,
+            })
+        });
+        if (overlay.width, overlay.height) != (canvas.width(), canvas.height()) {
+            return Err(ScriptRasterError::InvalidDimensions);
+        }
+        let target = Arc::make_mut(overlay).rgba.as_chunks_mut::<4>().0;
+        let foreground = canvas.data_mut().as_chunks_mut::<4>().0;
+        for &(index, rgba) in writes {
+            let i = index as usize;
+            *target
+                .get_mut(i)
+                .ok_or(ScriptRasterError::InvalidDimensions)? = rgba;
+            // This replacement already contains any preceding draw under it.
+            foreground[i] = [0; 4];
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, screen: (u32, u32)) -> Result<&[u8], ScriptRasterError> {
+        if self.pixels.is_none() {
+            let capture = self.capture.as_mut().ok_or_else(|| {
+                ScriptRasterError::FrameBuffer("no scene composite was supplied".into())
+            })?;
+            self.pixels = Some(capture().map_err(ScriptRasterError::FrameBuffer)?);
+        }
+        let pixels = self.pixels.as_ref().unwrap();
+        if (pixels.width, pixels.height) != (screen.0.into(), screen.1.into())
+            || pixels.rgba.len() != (screen.0 * screen.1 * 4) as usize
+        {
+            return Err(ScriptRasterError::InvalidDimensions);
+        }
+        Ok(&pixels.rgba)
+    }
+}
 
 /// A present slot with no pixels is a successful, fully cropped image. An
 /// absent key still means that the requested buffer was never populated.
@@ -279,14 +365,73 @@ fn apply_buffer_transfer(
     screen: (u32, u32),
     text: &TextRasterizer,
     timestamp_seconds: f64,
+    frame: (&mut Pixmap, &mut ScriptFrameBuffer<'_>),
 ) -> Result<(), ScriptRasterError> {
     let (destination, resource) = match &op.transfer {
+        ScriptBufferTransfer::WriteFrame(writes) => {
+            return frame.1.write(frame.0, writes, budget);
+        }
         ScriptBufferTransfer::ClearTemp { width, height } => {
             buffers.remove("tmp");
             let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
             let image = new_buffer(*width, *height, available)?;
             budget.work_remaining -= image.data().len();
             buffers.insert("tmp".into(), Some(image));
+            return Ok(());
+        }
+        ScriptBufferTransfer::CaptureFrame {
+            destination,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            if *width == 0
+                || *height == 0
+                || *width > screen.0
+                || *height > screen.1
+                || *x > screen.0 - width
+                || *y > screen.1 - height
+            {
+                return Err(ScriptRasterError::InvalidDimensions);
+            }
+            buffers.remove(destination);
+            let available = buffer_space(buffers, budget.live_limit).min(budget.work_remaining);
+            let mut image = new_buffer(*width, *height, available)?;
+            budget.work_remaining -= image.data().len();
+            let (canvas, backdrop) = frame;
+            let overlay = backdrop.overlay.clone();
+            let overlay = overlay.as_ref().map(|image| image.rgba.as_chunks::<4>().0);
+            let source = backdrop.resolve(screen)?;
+            // Only the requested rectangle is copied. The in-script canvas is
+            // premultiplied, and the composited frame has no alpha channel.
+            let stride = *width as usize * 4;
+            for (row, dst) in image.data_mut().chunks_exact_mut(stride).enumerate() {
+                let start = ((row + *y as usize) * screen.0 as usize + *x as usize) * 4;
+                let region = start..start + stride;
+                let under = source[region.clone()].as_chunks::<4>().0;
+                let over = canvas.data()[region].as_chunks::<4>().0;
+                for (i, ((out, bg), fg)) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(under)
+                    .zip(over)
+                    .enumerate()
+                {
+                    let bg = overlay
+                        .and_then(|pixels| pixels.get(start / 4 + i))
+                        .filter(|p| p[3] != 0)
+                        .unwrap_or(bg);
+                    let weight = 255 - u16::from(fg[3]);
+                    for c in 0..3 {
+                        out[c] =
+                            fg[c].saturating_add(((u16::from(bg[c]) * weight + 127) / 255) as u8);
+                    }
+                    out[3] = 255;
+                }
+            }
+            buffers.insert(destination.clone(), Some(image));
             return Ok(());
         }
         ScriptBufferTransfer::LoadTempRegion {
@@ -482,21 +627,60 @@ fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels>
     })
 }
 
-/// Resolve one pixel request within the original layer's instruction budget.
+/// Resolve object pixel requests within the original layer's instruction budget.
 pub fn evaluate_script_layer(
     plan: &ScriptRenderPlan,
     budget: ScriptDrawBudget,
     text: &TextRasterizer,
 ) -> Result<ScriptDrawOutput, String> {
-    let budget = budget.with_image_decoder(decode_script_image);
+    evaluate_with_frame(
+        plan,
+        &budget.with_image_decoder(decode_script_image),
+        None,
+        text,
+        &mut ScriptFrameBuffer::default(),
+    )
+}
+
+fn evaluate_with_frame(
+    plan: &ScriptRenderPlan,
+    budget: &ScriptDrawBudget,
+    image: Option<Arc<ScriptPixels>>,
+    text: &TextRasterizer,
+    frame: &mut ScriptFrameBuffer<'_>,
+) -> Result<ScriptDrawOutput, String> {
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
-    match plan.evaluate(&budget) {
-        Err(error @ ScriptDrawError::NeedsPixels { .. }) => {
-            let pixels = request_pixels(&error, text, 0.0, screen)?;
-            plan.evaluate_with_pixels(&budget, pixels)
-                .map_err(|error| error.to_string())
+    let mut object = None;
+    let mut frames = Vec::new();
+    let mut remaining = MAX_BUFFER_BYTES;
+    loop {
+        let error = match plan.evaluate_raster(budget, image.clone(), object.clone(), &frames) {
+            Err(error @ ScriptDrawError::NeedsPixels { .. }) => error,
+            result => return result.map_err(|e| e.to_string()),
+        };
+        // Reads separated by a frame draw need a fresh snapshot of that
+        // prefix. Bound both replay count and the bytes retained across VMs.
+        let screen_read = matches!(&error,
+            ScriptDrawError::NeedsPixels { buffer: Some(b), .. } if b.name.as_ref() == "frm"
+        );
+        if screen_read {
+            if frames.len() >= 8
+                || u64::from(screen.0) * u64::from(screen.1) > (remaining / 4) as u64
+            {
+                return Err("frame pixel replay budget exceeded".into());
+            }
+        } else if object.is_some() {
+            return Err(error.to_string());
         }
-        result => result.map_err(|error| error.to_string()),
+        let pixels = request_pixels(&error, text, 0.0, screen, frame)?;
+        remaining = remaining
+            .checked_sub(pixels.rgba.len())
+            .ok_or("pixel replay budget exceeded")?;
+        if screen_read {
+            frames.push(Arc::new(pixels));
+        } else {
+            object = Some(Arc::new(pixels));
+        }
     }
 }
 
@@ -512,7 +696,14 @@ pub fn pixels_for_plan(
     timestamp_seconds: f64,
     screen: (u32, u32),
 ) -> Option<freya_nle_core::exo::ScriptPixels> {
-    request_pixels(error, text, timestamp_seconds, screen).ok()
+    request_pixels(
+        error,
+        text,
+        timestamp_seconds,
+        screen,
+        &mut ScriptFrameBuffer::default(),
+    )
+    .ok()
 }
 
 fn request_pixels(
@@ -520,6 +711,7 @@ fn request_pixels(
     text: &TextRasterizer,
     timestamp_seconds: f64,
     screen: (u32, u32),
+    frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<freya_nle_core::exo::ScriptPixels, String> {
     let ScriptDrawError::NeedsPixels {
         resource,
@@ -530,6 +722,8 @@ fn request_pixels(
         return Err(error.to_string());
     };
     if let Some(request) = buffer {
+        // A retry can see its own preceding writes but must not publish them.
+        let previous = frame.overlay.clone();
         let rendered = render_sequence(
             &request.draws,
             &request.ops,
@@ -537,11 +731,13 @@ fn request_pixels(
             screen,
             text,
             timestamp_seconds,
-        )
-        .map_err(|error| error.to_string())?;
+            frame,
+        );
+        frame.overlay = previous;
+        let mut rendered = rendered.map_err(|error| error.to_string())?;
         let map = rendered
             .buffers
-            .get(&request.name)
+            .remove(&request.name)
             .ok_or_else(|| format!("script buffer {:?} holds no image", request.name))?;
         let Some(map) = map else {
             return Ok(freya_nle_core::exo::ScriptPixels::empty());
@@ -549,7 +745,11 @@ fn request_pixels(
         return Ok(freya_nle_core::exo::ScriptPixels {
             width: i64::from(map.width()),
             height: i64::from(map.height()),
-            rgba: straight_alpha_rgba(map.data()),
+            rgba: if request.name.as_ref() == "frm" {
+                map.take()
+            } else {
+                straight_alpha_rgba(map.data())
+            },
         });
     }
     let resource = resource.as_ref().ok_or_else(|| error.to_string())?;
@@ -569,12 +769,46 @@ struct RenderedScript {
     buffers: ScriptBuffers,
 }
 
+/// Evaluate and render a custom object against this layer's scene prefix.
+pub fn rasterize_script_layer(
+    plan: &ScriptRenderPlan,
+    text: &TextRasterizer,
+    frame: &mut ScriptFrameBuffer<'_>,
+) -> Result<VideoFrame, String> {
+    let budget = ScriptDrawBudget::for_raster().with_image_decoder(decode_script_image);
+    let output = evaluate_with_frame(plan, &budget, None, text, frame)?;
+    let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
+    let previous = frame.overlay.clone();
+    let result = rasterize_with_frame(&output, screen, text, 0.0, frame);
+    if result.is_err() {
+        frame.overlay = previous;
+    }
+    result.map_err(|e| e.to_string())
+}
+
 /// Composes one evaluation's draws into a frame-sized texture.
 pub fn rasterize_script_object(
     output: &ScriptDrawOutput,
     screen: (u32, u32),
     text: &TextRasterizer,
     timestamp_seconds: f64,
+) -> Result<VideoFrame, ScriptRasterError> {
+    let mut backdrop = ScriptFrameBuffer::default();
+    let object = rasterize_with_frame(output, screen, text, timestamp_seconds, &mut backdrop)?;
+    if backdrop.overlay.is_some() {
+        return Err(ScriptRasterError::FrameBuffer(
+            "screen pixel writes require a frame destination".into(),
+        ));
+    }
+    Ok(object)
+}
+
+fn rasterize_with_frame(
+    output: &ScriptDrawOutput,
+    screen: (u32, u32),
+    text: &TextRasterizer,
+    timestamp_seconds: f64,
+    frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<VideoFrame, ScriptRasterError> {
     let rendered = render_sequence(
         &output.draws,
@@ -583,6 +817,7 @@ pub fn rasterize_script_object(
         screen,
         text,
         timestamp_seconds,
+        frame,
     )?;
     Ok(VideoFrame {
         width: screen.0,
@@ -604,6 +839,7 @@ fn render_sequence(
     screen: (u32, u32),
     text: &TextRasterizer,
     timestamp_seconds: f64,
+    frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<RenderedScript, ScriptRasterError> {
     let (width, height) = screen;
     if width == 0
@@ -639,6 +875,7 @@ fn render_sequence(
                 screen,
                 text,
                 timestamp_seconds,
+                (&mut canvas, frame),
             )?;
         }
         // A draw aimed at the virtual buffer lands there, not on the frame.
@@ -687,6 +924,7 @@ fn render_sequence(
             screen,
             text,
             timestamp_seconds,
+            (&mut canvas, frame),
         )?;
     }
     Ok(RenderedScript { canvas, buffers })
@@ -1574,7 +1812,8 @@ mod tests {
                 4 * 4 * 4 + 2 * 6 * 6 * 4 - 1,
                 (16, 16),
                 &text,
-                0.0
+                0.0,
+                &mut ScriptFrameBuffer::default(),
             ),
             Err(ScriptRasterError::BufferBudget)
         ));
@@ -1971,6 +2210,7 @@ mod tests {
                 (64, 64),
                 &text,
                 0.0,
+                &mut ScriptFrameBuffer::default(),
             )
         };
         let full = 64 * 64 * 4;
@@ -1999,7 +2239,15 @@ mod tests {
         let draws = [temp.clone()];
         let bytes = 8 * 8 * 4;
         let render = |draws: &[ScriptDraw], ops: &[ScriptBufferOp], limit| {
-            render_sequence(draws, ops, limit, (8, 8), &text, 0.0)
+            render_sequence(
+                draws,
+                ops,
+                limit,
+                (8, 8),
+                &text,
+                0.0,
+                &mut ScriptFrameBuffer::default(),
+            )
         };
         let copies = [transfer("cache:a"), transfer("cache:a")];
         assert!(render(&draws, &copies, 2 * bytes).is_ok());
@@ -2055,12 +2303,31 @@ mod tests {
                 live_limit: 64,
                 work_remaining: 128,
             };
+            let mut canvas = Pixmap::new(4, 4).unwrap();
+            let mut frame = ScriptFrameBuffer::default();
             for remaining in [64, 0] {
-                apply_buffer_transfer(&mut buffers, &op, &mut budget, (4, 4), &text, 0.0).unwrap();
+                apply_buffer_transfer(
+                    &mut buffers,
+                    &op,
+                    &mut budget,
+                    (4, 4),
+                    &text,
+                    0.0,
+                    (&mut canvas, &mut frame),
+                )
+                .unwrap();
                 assert_eq!(budget.work_remaining, remaining);
             }
             assert!(matches!(
-                apply_buffer_transfer(&mut buffers, &op, &mut budget, (4, 4), &text, 0.0),
+                apply_buffer_transfer(
+                    &mut buffers,
+                    &op,
+                    &mut budget,
+                    (4, 4),
+                    &text,
+                    0.0,
+                    (&mut canvas, &mut frame)
+                ),
                 Err(ScriptRasterError::BufferBudget)
             ));
         }
@@ -2090,6 +2357,150 @@ mod tests {
     }
 
     #[test]
+    fn frame_pixels_replay_interleaved_copies_draws_and_reads_once_per_prefix() {
+        let text = text_rasterizer();
+        let plan = script_plan(
+            r#"
+            pixeloption('get','frm'); assert(getpixel(3,3)==0x102030)
+            load('figure','square',0xff0000,2); copypixel(1,1,3,3)
+            pixeloption('get','obj'); assert(getpixel(1,1)==0x102030)
+            pixeloption('put','frm'); copypixel(0,0,1,1)
+            draw(); pixeloption('get','frm'); assert(getpixel(8,8)==0xff0000)
+            putpixel(8,8,0x00ff00,0); copybuffer('tmp','frm')
+            putpixel(8,8,0x0000ff,0); load('tmp',6,6,4,4); draw(5,0)
+            assert(getpixel(13,8)==0x00ff00 and getpixel(8,8)==0x0000ff)
+            assert(getpixel(0,0)==0x102030)
+        "#,
+        );
+        let mut calls = 0;
+        let mut capture = || {
+            calls += 1;
+            Ok(ScriptPixels {
+                width: 16,
+                height: 16,
+                rgba: [16, 32, 48, 0].repeat(16 * 16),
+            })
+        };
+        let mut backdrop = ScriptFrameBuffer::new(&mut capture);
+        let object = rasterize_script_layer(&plan, &text, &mut backdrop).unwrap();
+        let writes = backdrop.into_overlay().unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(pixel(&object, 13, 8), [0, 255, 0, 255]);
+        assert_eq!(pixel(&object, 8, 8), [0; 4]);
+        assert_eq!(pixel(&writes, 8, 8), [0, 0, 255, 255]);
+        assert_eq!(pixel(&writes, 0, 0), [16, 32, 48, 255]);
+        assert_eq!(pixel(&writes, 13, 8), [0; 4]);
+    }
+
+    #[test]
+    fn frame_pixel_replays_are_bounded_and_never_commit_failed_writes() {
+        let text = text_rasterizer();
+        let mut capture = || {
+            Ok(ScriptPixels {
+                width: 16,
+                height: 16,
+                rgba: vec![0; 1024],
+            })
+        };
+        let mut backdrop = ScriptFrameBuffer::new(&mut capture);
+        let plan = script_plan(
+            "pixeloption('put','frm'); putpixel(3,4,0xff0000,0); pixeloption('get','frm'); for i=1,10 do draw(); getpixel(0,0) end",
+        );
+        let error = rasterize_script_layer(&plan, &text, &mut backdrop).unwrap_err();
+        assert!(error.contains("replay budget"), "{error}");
+        assert!(backdrop.into_overlay().is_none());
+    }
+
+    #[test]
+    fn frame_captures_include_only_prior_draws_and_share_the_pixel_retry() {
+        let text = text_rasterizer();
+        let plan = script_plan(
+            r#"
+            copybuffer('tmp','frm')
+            load('figure','square',0xff0000,2); draw(-4,0)
+            load('framebuffer',2,6,4,4)
+            assert(getpixel(1,1)==0xff0000)
+            draw(4,0)
+            load('tmp',2,6,4,4); draw(-4,0)
+        "#,
+        );
+        let mut calls = 0;
+        let mut capture = || {
+            calls += 1;
+            Ok(ScriptPixels {
+                width: 16,
+                height: 16,
+                rgba: [30, 60, 90, 0].repeat(16 * 16),
+            })
+        };
+        let frame = rasterize_script_layer(&plan, &text, &mut ScriptFrameBuffer::new(&mut capture))
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(pixel(&frame, 4, 8), [30, 60, 90, 255]);
+        assert_eq!(pixel(&frame, 12, 8), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 8, 8), [0; 4]);
+    }
+
+    #[test]
+    fn frame_writes_charge_the_overlay_once_and_every_batch() {
+        let mut backdrop = ScriptFrameBuffer::default();
+        let mut canvas = Pixmap::new(4, 4).unwrap();
+        let mut budget = BufferBudget {
+            live_limit: 80,
+            work_remaining: 80,
+        };
+        let write = [(0, [10, 20, 30, 255])];
+        backdrop.write(&mut canvas, &write, &mut budget).unwrap();
+        assert_eq!(budget.work_remaining, 8);
+        backdrop.write(&mut canvas, &write, &mut budget).unwrap();
+        assert_eq!(budget.work_remaining, 0);
+        assert_eq!(
+            backdrop.write(&mut canvas, &write, &mut budget),
+            Err(ScriptRasterError::BufferBudget)
+        );
+        assert!(!backdrop.captured());
+    }
+
+    #[test]
+    fn frame_regions_are_charged_per_copy_and_require_a_matching_source() {
+        let text = text_rasterizer();
+        let plan = script_plan("load('framebuffer',0,0,2,3); load('framebuffer',14,13,2,3)");
+        let output = evaluate_script_layer(&plan, Default::default(), &text).unwrap();
+        assert!(matches!(
+            rasterize_script_object(&output, (16, 16), &text, 0.),
+            Err(ScriptRasterError::FrameBuffer(_))
+        ));
+        let mut capture = || {
+            Ok(ScriptPixels {
+                width: 16,
+                height: 16,
+                rgba: vec![20; 1024],
+            })
+        };
+        let mut backdrop = ScriptFrameBuffer::new(&mut capture);
+        let mut render = |limit, screen| {
+            render_sequence(
+                &output.draws,
+                &output.buffer_ops,
+                limit,
+                screen,
+                &text,
+                0.,
+                &mut backdrop,
+            )
+        };
+        assert!(render(48, (16, 16)).is_ok());
+        assert!(matches!(
+            render(47, (16, 16)),
+            Err(ScriptRasterError::BufferBudget)
+        ));
+        assert!(matches!(
+            render(48, (17, 16)),
+            Err(ScriptRasterError::InvalidDimensions)
+        ));
+    }
+
+    #[test]
     fn sized_temp_canvas_is_cleared_cropped_and_presented_after_offscreen_draws() {
         let plan = script_plan(
             r#"
@@ -2111,6 +2522,7 @@ mod tests {
             (16, 16),
             &text,
             0.0,
+            &mut ScriptFrameBuffer::default(),
         )
         .unwrap();
         assert!(
@@ -2124,7 +2536,15 @@ mod tests {
         assert_eq!(rendered.canvas.pixel(8, 8).unwrap().green(), 255);
         assert_eq!(rendered.canvas.pixel(9, 8).unwrap().alpha(), 0);
         assert!(matches!(
-            render_sequence(&output.draws, &output.buffer_ops, 190, (16, 16), &text, 0.0),
+            render_sequence(
+                &output.draws,
+                &output.buffer_ops,
+                190,
+                (16, 16),
+                &text,
+                0.0,
+                &mut ScriptFrameBuffer::default()
+            ),
             Err(ScriptRasterError::BufferBudget)
         ));
     }

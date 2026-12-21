@@ -1,13 +1,13 @@
 //! Execute the visual prefix that needs the decoded object, in stack order.
 
 use super::{
-    MAX_BUFFER_BYTES, decode_script_image, render_sequence, request_pixels, resource_pixmap,
-    straight_alpha_rgba,
+    MAX_BUFFER_BYTES, ScriptFrameBuffer, decode_script_image, evaluate_with_frame, render_sequence,
+    resource_pixmap, straight_alpha_rgba,
 };
 use crate::TextRasterizer;
-use freya_nle_core::api::{AnimationRasterPlan, EvaluatedTransform, ScriptRenderPlan};
+use freya_nle_core::api::{AnimationRasterPlan, EvaluatedTransform};
 use freya_nle_core::exo::{
-    ScriptDrawBudget, ScriptDrawError, ScriptDrawOutput, ScriptPixels, ScriptResource,
+    ScriptBufferTransfer, ScriptDrawBudget, ScriptDrawOutput, ScriptPixels, ScriptResource,
 };
 use freya_nle_media::VideoFrame;
 use std::sync::Arc;
@@ -20,6 +20,36 @@ pub fn rasterize_animation(
     frame: &VideoFrame,
     logical_size: Option<(u32, u32)>,
     text: &TextRasterizer,
+) -> Result<Option<(VideoFrame, EvaluatedTransform)>, String> {
+    let mut backdrop = ScriptFrameBuffer::default();
+    let result = rasterize_animation_with_frame(plan, frame, logical_size, text, &mut backdrop)?;
+    if backdrop.overlay.is_some() {
+        return Err("screen pixel writes require a frame destination".into());
+    }
+    Ok(result)
+}
+
+pub fn rasterize_animation_with_frame(
+    plan: &AnimationRasterPlan,
+    frame: &VideoFrame,
+    logical_size: Option<(u32, u32)>,
+    text: &TextRasterizer,
+    backdrop: &mut ScriptFrameBuffer<'_>,
+) -> Result<Option<(VideoFrame, EvaluatedTransform)>, String> {
+    let previous = backdrop.overlay.clone();
+    let result = run_animation(plan, frame, logical_size, text, backdrop);
+    if result.is_err() {
+        backdrop.overlay = previous;
+    }
+    result
+}
+
+fn run_animation(
+    plan: &AnimationRasterPlan,
+    frame: &VideoFrame,
+    logical_size: Option<(u32, u32)>,
+    text: &TextRasterizer,
+    backdrop: &mut ScriptFrameBuffer<'_>,
 ) -> Result<Option<(VideoFrame, EvaluatedTransform)>, String> {
     let (w, h) = logical_size.unwrap_or((frame.width, frame.height));
     let max = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as u32;
@@ -59,7 +89,7 @@ pub fn rasterize_animation(
             .checked_sub(image.rgba.len())
             .ok_or("animation pixel budget exceeded")?;
         let script = &step.script;
-        let mut output = evaluate(script, &budget, image, text)?;
+        let mut output = evaluate_with_frame(script, &budget, Some(image), text, backdrop)?;
         let screen = (script.screen.0 as u32, script.screen.1 as u32);
         let implicit = output.implicit_draw.then(|| output.draws.pop()).flatten();
         if implicit.is_some() && !step.replay {
@@ -75,6 +105,26 @@ pub fn rasterize_animation(
             if !delta.pivot_x.is_finite() || !delta.pivot_y.is_finite() {
                 return Err("invalid animation centre".into());
             }
+        }
+        // Direct screen writes still take effect when the final object is a
+        // pixel snapshot or figure and would bypass sequence playback below.
+        if let Some(draw) = &implicit
+            && !matches!(draw.resource, Some(ScriptResource::Buffer { .. }))
+            && output
+                .buffer_ops
+                .iter()
+                .any(|op| matches!(op.transfer, ScriptBufferTransfer::WriteFrame(_)))
+        {
+            render_sequence(
+                &output.draws,
+                &output.buffer_ops,
+                remaining,
+                screen,
+                text,
+                frame.timestamp_seconds,
+                backdrop,
+            )
+            .map_err(|e| e.to_string())?;
         }
         // Avoid premultiplying and rounding the untouched pixels of a direct
         // write, especially low-alpha colours and hidden RGB at alpha zero.
@@ -94,6 +144,7 @@ pub fn rasterize_animation(
                         screen,
                         text,
                         frame.timestamp_seconds,
+                        backdrop,
                     )
                     .map_err(|e| e.to_string())?;
                     let Some(map) = rendered
@@ -117,7 +168,14 @@ pub fn rasterize_animation(
                 .ok_or("animation resource has no image")?,
                 None => return Err("animation has no object".into()),
             },
-            None if output.draws.is_empty() => return Err("animation produced no image".into()),
+            None if output.draws.is_empty()
+                && !output
+                    .buffer_ops
+                    .iter()
+                    .any(|op| matches!(op.transfer, ScriptBufferTransfer::WriteFrame(_))) =>
+            {
+                return Err("animation produced no image".into());
+            }
             None => {
                 render_sequence(
                     &output.draws,
@@ -126,6 +184,7 @@ pub fn rasterize_animation(
                     screen,
                     text,
                     frame.timestamp_seconds,
+                    backdrop,
                 )
                 .map_err(|e| e.to_string())?
                 .canvas
@@ -150,22 +209,4 @@ pub fn rasterize_animation(
         },
         plan.transform_delta(delta),
     )))
-}
-
-fn evaluate(
-    script: &ScriptRenderPlan,
-    budget: &ScriptDrawBudget,
-    image: Arc<ScriptPixels>,
-    text: &TextRasterizer,
-) -> Result<ScriptDrawOutput, String> {
-    match script.evaluate_animation(budget, Arc::clone(&image), None) {
-        Err(error @ ScriptDrawError::NeedsPixels { .. }) => {
-            let screen = (script.screen.0 as u32, script.screen.1 as u32);
-            let pixels = request_pixels(&error, text, 0.0, screen)?;
-            script
-                .evaluate_animation(budget, image, Some(pixels))
-                .map_err(|e| e.to_string())
-        }
-        result => result.map_err(|e| e.to_string()),
-    }
 }

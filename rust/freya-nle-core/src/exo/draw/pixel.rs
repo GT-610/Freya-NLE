@@ -5,7 +5,7 @@ pub type Yc = [i16; 4];
 
 /// Straight RGBA or classic signed YC with 12-bit alpha. Convert only at the
 /// image boundary so intermediate filter passes retain signed chroma.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum Pixel {
     Rgba([u8; 4]),
     Yc(Yc),
@@ -19,6 +19,21 @@ impl Pixel {
 
     /// Pixel writes blend in signed YC, independently of the frame draw mode.
     pub(super) fn over(self, background: Self, mode: u8) -> Self {
+        self.blend(background, mode, false)
+    }
+
+    pub(super) fn opaque(self) -> Self {
+        match self {
+            Self::Rgba([r, g, b, _]) => Self::Rgba([r, g, b, 255]),
+            Self::Yc([y, b, r, _]) => Self::Yc([y, b, r, 4096]),
+        }
+    }
+
+    pub(super) fn over_frame(self, background: Self, mode: u8) -> Self {
+        self.blend(background.opaque(), mode, true)
+    }
+
+    fn blend(self, background: Self, mode: u8, frame: bool) -> Self {
         const ONE: i64 = 4096;
         let [y, cb, cr, a] = self.yc().map(i64::from);
         let [dy, dcb, dcr, da] = background.yc().map(i64::from);
@@ -43,7 +58,7 @@ impl Pixel {
                     ((dcr - cr) * gain) >> 10,
                 ]
             }
-            3..=7 => blend_rgb(dst, src, mode),
+            3..=7 => blend_rgb(dst, src, mode, frame),
             _ => unreachable!("validated pixel blend"),
         };
         let a = a.clamp(0, ONE);
@@ -105,10 +120,10 @@ impl Pixel {
     }
 }
 
-/// Multiply uses a different fixed-point scale on both conversions in the
-/// classic pixel callback. Do not substitute the GPU's normalized RGB modes.
-fn blend_rgb(dst: [i64; 3], src: [i64; 3], mode: u8) -> [i64; 3] {
-    let shift = if mode == 3 { 12 } else { 14 };
+/// Only object multiply shifts by 12 on both conversions. The three-channel
+/// frame callback uses the usual 14-bit scale, even for multiply.
+fn blend_rgb(dst: [i64; 3], src: [i64; 3], mode: u8, frame: bool) -> [i64; 3] {
+    let shift = if mode == 3 && !frame { 12 } else { 14 };
     let rgb = |[y, cb, cr]: [i64; 3]| {
         let luma = y << 14;
         [
@@ -152,6 +167,7 @@ mod tests {
             [3072, 4096, 0, 32764, 3327, 1535, 3071, 1023, 3072, 1024]
         );
         assert_eq!(gray(1024).over(gray(3072), 5).yc()[0], 2559);
+        assert_eq!(gray(3072).over_frame(gray(1024), 3).yc(), [767, 0, 0, 4096]);
         assert_eq!(
             Pixel::Yc([1024, 80, -80, 4096])
                 .over(Pixel::Yc([512, 0, 0, 4096]), 2)
