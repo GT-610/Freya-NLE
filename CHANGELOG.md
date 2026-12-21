@@ -124,11 +124,12 @@ report a runtime error and 3 exhaust the instruction allowance. Of the 292
 entries that emit draws, 227 rasterize; the rest are the limits below, each
 verified against the original binaries rather than left as a guess.
 
-- A `obj.drawpoly` face with a non-zero z is refused, so that object keeps only
-  its zero-depth draws (61 entries). ExEdit copies the four (x, y, z) corners
-  into its object and hands them to AviUtl's frame-buffer draw, and the
-  projection happens inside AviUtl. That dispatch is resolved at run time, so
-  the formula is not available statically; Freya's raster has no camera and no
+- A `obj.drawpoly` face with a non-zero z is refused, and the refusal fails the
+  object's entire raster pass, so an object that mixes depth-bearing and
+  zero-depth faces renders nothing (61 entries). ExEdit copies the four (x, y, z)
+  corners into its object and hands them to AviUtl's frame-buffer draw, and the
+  projection happens inside AviUtl. That dispatch is resolved at run time, so the
+  formula is not available statically; Freya's raster has no camera and no
   perspective texture mapping yet.
 - Lua globals do not span a script file's entries. Classic runs every object
   that uses one script file in a single Lua state, which is why sections share

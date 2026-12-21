@@ -52,7 +52,9 @@ fn sharpen(src: ScriptYc, blurred: ScriptYc, gain: i32) -> ScriptYc {
         result[1] = (result[1] * fade) >> 10;
         result[2] = (result[2] * fade) >> 10;
     }
-    result.map(|v| v as i16)
+    // A strong gain over a high-contrast edge pushes Y past the white level;
+    // the narrowing cast truncates, which would turn that white into black.
+    result.map(|v| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
 }
 
 pub(super) fn apply(image: &mut Pixmap, strength: u32, radius: u32) {
@@ -119,6 +121,12 @@ mod tests {
         );
         let faint = [4000, 0, 0, 16];
         assert_eq!(sharpen(faint, [0, 0, 0, 16], 32768), faint);
+        // A bright pixel beside a dark blurred one at the strongest gain lands
+        // above the white level; the narrowing cast must not wrap it to black.
+        assert_eq!(
+            sharpen([4096, 0, 0, 4096], [0, 0, 0, 4096], 32768)[0],
+            i16::MAX
+        );
     }
 
     #[test]

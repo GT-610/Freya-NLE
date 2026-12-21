@@ -738,11 +738,16 @@ fn encode_video_frames(
                     return Err("Frame render error: unexpected audio request".into());
                 }
                 let block = mix(frame, &sources)?;
-                let audio = ScriptAudio::from_stereo(block.sample_rate, &block.samples)
-                    .ok_or("Encoder error: script audio block is too large")?;
                 // A script need not actually request the mix. The block is
                 // still due to the encoder, even if the receiver went away.
-                let _ = reply.send(Arc::new(audio));
+                //
+                // A block above the script-audio limit (a frame longer than a
+                // second, such as 0.1 FPS) still encodes: only a script that
+                // reads it is refused, so drop the reply instead of failing
+                // the export.
+                if let Some(audio) = ScriptAudio::from_stereo(block.sample_rate, &block.samples) {
+                    let _ = reply.send(Arc::new(audio));
+                }
                 mixed = Some(block);
             }
             Ok(WorkerCommand::Frame(frame)) => {

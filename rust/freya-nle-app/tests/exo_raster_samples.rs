@@ -105,13 +105,23 @@ fn corpus_scripts_rasterize_their_draw_lists() {
                 alpha: 1.0,
                 ..Default::default()
             };
+            // The identifier is `name@stem`; a file name keeps its leading `@`
+            // in the stem, so an unnamed entry is named by the stem alone.
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
             let context = ScriptDrawContext {
                 options: Default::default(),
                 saving: false,
                 base: Some(&base),
                 camera: None,
                 pixels: None,
-                script_name: entry.name.clone(),
+                script_name: if entry.name.is_empty() {
+                    stem.to_owned()
+                } else {
+                    format!("{}{}", entry.name, stem)
+                },
                 module_dir: directory.as_deref(),
                 module_root: catalog.module_root(),
                 module_encoding: catalog.classic_encoding(),

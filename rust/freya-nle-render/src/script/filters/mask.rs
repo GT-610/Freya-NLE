@@ -153,7 +153,7 @@ fn place(image: &mut Pixmap, mask: ScriptMask, alpha: &[u16], w: usize, h: usize
         let [x, y] = mask
             .center
             .map(|v| f64::from(v.clamp(-40000, 40000) * 4096 / 10) / 4096.0);
-        let turns = (mask.angle % 36000) * 65536 / 36000;
+        let turns = turns(mask.angle);
         let (s, c) = (f64::from(turns) * TAU / 65536.0).sin_cos();
         let aspect = if (3..=6).contains(&mask.kind) {
             f64::from(mask.aspect.clamp(-1000, 1000) * 65536 / 1000) / 65536.0
@@ -194,6 +194,12 @@ fn place(image: &mut Pixmap, mask: ScriptMask, alpha: &[u16], w: usize, h: usize
             reduce_alpha(p, (alpha12(p) * keep) >> 12);
         }
     }
+}
+
+/// A mask angle arrives in hundredths of a degree; a full turn is 16.16.
+fn turns(angle: i32) -> i32 {
+    // Widen first: 330 degrees is 33000 here, and 33000 * 65536 overflows i32.
+    (i64::from(angle % 36000) * 65536 / 36000) as i32
 }
 
 fn sample(alpha: &[u16], w: usize, h: usize, u: f64, v: f64) -> u32 {
@@ -258,6 +264,13 @@ mod tests {
             ..mask
         };
         assert_eq!(render(fit, 8), vec![[128, 64, 0, 128]; 64]);
+    }
+
+    #[test]
+    fn mask_turns_keep_a_positive_angle_inside_32_bits() {
+        assert_eq!(turns(9000), 16384);
+        assert_eq!(turns(33000), 60074);
+        assert_eq!(turns(-3000), -5461);
     }
 
     #[test]

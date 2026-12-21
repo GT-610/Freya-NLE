@@ -1193,6 +1193,8 @@ fn run_frame(
     if let Some(dispatch) = dispatch {
         set_table_field(vm, dispatch, "active", Value::Nil)
             .map_err(|error| runtime_error(vm, &error))?;
+        set_table_field(vm, dispatch, "dofile_state", Value::Nil)
+            .map_err(|error| runtime_error(vm, &error))?;
     }
     output
 }
@@ -1351,11 +1353,23 @@ fn run_frame_inner(
     // `dofile` belongs to Lua's base library and ExEdit's own manual recommends
     // it for scripts larger than the entry-size limit. Both roots are rebound
     // per entry, so a shared animation VM sees the current script's directory.
+    // A script that saves the function itself (`include = dofile`) must follow
+    // the active entry too, so the shared VM keeps one native that reads the
+    // entry it is called from instead of capturing the entry it was bound in.
     let code_page = context
         .module_encoding
         .and_then(TextEncoding::legacy_code_page)
         .map_or(Value::Nil, Value::Int);
-    let dofile = vm.native_with(script_dofile, Box::new([Value::Table(state), code_page]));
+    let dofile = match dispatch {
+        Some(dispatch) => {
+            set_table_field(vm, dispatch, "dofile_state", Value::Table(state))
+                .map_err(|error| runtime_error(vm, &error))?;
+            set_table_field(vm, dispatch, "dofile_code_page", code_page)
+                .map_err(|error| runtime_error(vm, &error))?;
+            vm.native_with(active_dofile, Box::new([Value::Table(dispatch)]))
+        }
+        None => vm.native_with(script_dofile, Box::new([Value::Table(state), code_page])),
+    };
     vm.set_global("dofile", dofile)
         .map_err(|error| runtime_error(vm, &error))?;
 
@@ -2207,6 +2221,9 @@ fn set_text_resource(
         .build();
     set_table_field(vm, state, "resource", Value::Table(resource))?;
     let obj = obj_table(vm, state)?;
+    // Shaping and outlining are native work the VM cannot count, so charge the
+    // string before measuring: a load repeated in a loop must pay for each one.
+    charge_text(vm, text.len())?;
     let measured = match field(vm, state, "text_measure") {
         Value::Userdata(value) => {
             let font = match field(vm, state, "font") {
@@ -2221,10 +2238,34 @@ fn set_text_resource(
         }
         _ => None,
     };
-    let (width, height) = measured.unwrap_or((0, 0));
+    // A measured size belongs to the resource as well as to `obj`: a filter
+    // resizes the resource and a buffer copy keeps the bounds the script saw.
+    // A failed measurement stays unknown rather than becoming a zero size.
+    let (width, height) = match measured {
+        Some((width, height)) => {
+            set_table_field(vm, resource, "width", Value::Int(width))?;
+            set_table_field(vm, resource, "height", Value::Int(height))?;
+            (width, height)
+        }
+        None => (0, 0),
+    };
     set_table_field(vm, obj, "w", Value::Int(width))?;
     set_table_field(vm, obj, "h", Value::Int(height))?;
     Ok(vm.nat_return(function, &[Value::Bool(true)]))
+}
+
+/// Charges native text measurement to the VM's instruction allowance, mirroring
+/// the source charge: eight bytes of text hold roughly one Lua statement.
+fn charge_text(vm: &mut Vm, bytes: usize) -> Result<(), LuaError> {
+    let remaining = vm.instr_budget_remaining().unwrap_or(0) - bytes.div_ceil(8) as i64;
+    vm.set_instr_budget(Some(remaining.max(0)));
+    if remaining <= 0 {
+        return Err(host_error(
+            vm,
+            "script exceeded its instruction allowance while measuring text",
+        ));
+    }
+    Ok(())
 }
 
 /// `obj.draw([ox, oy, oz, zoom, alpha, rx, ry, rz])`: snapshots the current state and
@@ -3596,7 +3637,8 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 }
                 _ => 0.0,
             };
-            set_table_field(vm, state, "antialias", Value::Bool(raw != 0.0))?;
+            // The flag reads an integer, so 0.1 is off rather than on.
+            set_table_field(vm, state, "antialias", Value::Bool(raw as i32 != 0))?;
         }
         // Bit 0x800: zero shows both sides of a face, any other value culls the
         // back one. A failed or absent value reads as zero, as classic does.
@@ -3608,7 +3650,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
                 }
                 _ => 0.0,
             };
-            set_table_field(vm, state, "culling", Value::Bool(raw != 0.0))?;
+            set_table_field(vm, state, "culling", Value::Bool(raw as i32 != 0))?;
         }
         b"drawtarget" | b"dst" => {
             let target = string_arg(vm, function, arguments, 1).ok_or_else(|| {
@@ -3830,6 +3872,30 @@ fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<Stri
 /// canonicalizes outside both roots is refused rather than run.
 fn script_dofile(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let state = host_state(vm, function)?;
+    dofile_with(vm, function, arguments, state, vm.nat_upval(function, 1))
+}
+
+/// `dofile` in a VM shared by several entries: the roots and encoding come from
+/// the entry that calls this alias, not from the entry that bound it.
+fn active_dofile(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    let Value::Table(dispatch) = vm.nat_upval(function, 0) else {
+        unreachable!("object dispatch")
+    };
+    let state = match field(vm, dispatch, "dofile_state") {
+        Value::Table(state) => state,
+        _ => return Err(host_error(vm, "script object is not active")),
+    };
+    let code_page = field(vm, dispatch, "dofile_code_page");
+    dofile_with(vm, function, arguments, state, code_page)
+}
+
+fn dofile_with(
+    vm: &mut Vm,
+    function: u32,
+    arguments: u32,
+    state: Gc<Table>,
+    code_page: Value,
+) -> Result<u32, LuaError> {
     let Value::Str(raw) = vm.nat_arg(function, arguments, 0) else {
         return Err(host_error(
             vm,
@@ -3868,7 +3934,7 @@ fn script_dofile(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaE
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     // Entry bodies arrive decoded; a loaded file normalizes the same way so text
     // keys and identifiers agree with the script that included it.
-    let preferred = match vm.nat_upval(function, 1) {
+    let preferred = match code_page {
         Value::Int(code_page) => TextEncoding::from_legacy_code_page(code_page),
         _ => None,
     };
@@ -4306,6 +4372,8 @@ mod tests {
             obj.ox = obj.w / 2
             assert(obj.load("text", "beta"))
             assert(obj.w == 137 and obj.h == 29)
+            obj.effect('Resize', 'pixels', 1, 'X', 8.5, 'Y', 3.75)
+            assert(obj.w == 8 and obj.h == 3)
         "#;
         evaluate_script_draw(body, &context(), &budget).expect("text loads measure");
         let calls = probe.calls.borrow();
@@ -4798,12 +4866,14 @@ mod tests {
             setoption('antialias','0'); draw()
             setoption('antialias'); draw()
             setoption('antialias',2); draw()
+            setoption('antialias',0.1); draw()
+            setoption('antialias',0.9); draw()
             "#,
         )
         .unwrap();
         assert_eq!(
             output.draws.iter().map(|d| d.antialias).collect::<Vec<_>>(),
-            [true, false, true, false, false, true]
+            [true, false, true, false, false, true, false, false]
         );
     }
 
@@ -4818,12 +4888,13 @@ mod tests {
             setoption('culling',0); draw()
             setoption('culling','2'); draw()
             setoption('culling'); draw()
+            setoption('culling',0.1); draw()
             "#,
         )
         .unwrap();
         assert_eq!(
             output.draws.iter().map(|d| d.culling).collect::<Vec<_>>(),
-            [false, true, false, true, false]
+            [false, true, false, true, false, false]
         );
     }
 
@@ -6167,6 +6238,48 @@ mod tests {
                 "{body} -> {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_saved_dofile_alias_follows_the_entry_that_calls_it() {
+        // One animation batch shares a VM, so a script can save `dofile` as a
+        // global. The entry that calls the alias must supply the roots, not the
+        // entry that bound it.
+        let root = std::env::temp_dir().join("freya-draw-test-dofile-alias");
+        let (first, second) = (root.join("first"), root.join("second"));
+        for (dir, answer) in [(&first, "first"), (&second, "second")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("helper.lua"), format!("return '{answer}'\n")).unwrap();
+        }
+        let first = ScriptDrawContext {
+            module_dir: Some(&first),
+            ..context()
+        };
+        let second = ScriptDrawContext {
+            module_dir: Some(&second),
+            ..context()
+        };
+        let mut batch = ScriptAnimationBatch::default();
+        let budget = ScriptDrawBudget::default();
+        batch
+            .evaluate("include = dofile", &first, &budget, None)
+            .unwrap();
+        batch
+            .evaluate(
+                "assert(include('helper.lua') == 'second' and dofile('helper.lua') == 'second')",
+                &second,
+                &budget,
+                None,
+            )
+            .unwrap();
+        batch
+            .evaluate(
+                "assert(include('helper.lua') == 'first' and dofile('helper.lua') == 'first')",
+                &first,
+                &budget,
+                None,
+            )
+            .unwrap();
     }
 
     #[test]
