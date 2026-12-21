@@ -9,8 +9,10 @@
 //! The evaluation follows the sandbox contract proven by the motion runtime: a fresh VM
 //! per call, an instruction budget shared across a batch, `require` restricted to the
 //! script's own directory and the package's script root (the two roots ExEdit's own
-//! `package.path` template searches), and `pcall`/`load`/`math.random` removed so a
-//! budget exhaustion cannot be caught and no nondeterminism can enter the render.
+//! `package.path` template searches). Only `pcall(require, name)` lookup probes are
+//! available: a script cannot catch budget exhaustion or compile arbitrary source.
+//! `io.open` always returns permission denied, so optional files can be skipped
+//! without exposing file handles, directory contents or writable host paths.
 //!
 //! Fidelity notes, kept honest rather than silent:
 //!
@@ -30,7 +32,7 @@
 //! with positive squeezing horizontally, and `obj.frame`/`obj.time` are object-relative.
 
 use super::encoding::TextEncoding;
-use super::motion::{MODULE_LOADER, charge_source, read_module};
+use super::motion::{charge_source, install_module_loader};
 use super::{ScriptFilter, filter::script_filter_mapping};
 use luna_core::runtime::heap::GcHeader;
 use luna_core::runtime::{Gc, Table, Value};
@@ -337,7 +339,52 @@ pub struct ScriptCamera {
     pub fov: f64,
 }
 
+impl LuaUserdata for ScriptCamera {}
+
 impl ScriptCamera {
+    /// Each call returns a fresh table. Editing the snapshot is not a camera
+    /// update, even if the next query comes from the same script.
+    fn snapshot(vm: &mut Vm, camera: Option<Self>, height: f64) -> Value {
+        let Some(camera) = camera else {
+            // The no-camera branch of classic getoption returns d directly
+            // in fixed-point units, unlike the active camera's scaled d.
+            return Value::Table(
+                vm.new_table()
+                    .with("x", Value::Int(0))
+                    .with("y", Value::Int(0))
+                    .with("z", Value::Int(-1024))
+                    .with("d", Value::Int(0x400000))
+                    .with("tx", Value::Int(0))
+                    .with("ty", Value::Int(0))
+                    .with("tz", Value::Int(0))
+                    .with("rz", Value::Int(0))
+                    .with("ux", Value::Int(0))
+                    .with("uy", Value::Int(-1))
+                    .with("uz", Value::Int(0))
+                    .build(),
+            );
+        };
+        let [ux, uy, uz] = camera.up();
+        let distance = height * 0.5 / (camera.fov.clamp(0.01, 179.99).to_radians() * 0.5).tan();
+        Value::Table(
+            vm.new_table()
+                .with("rz", Value::Float(camera.roll))
+                .with("ux", Value::Float(ux))
+                .with("uy", Value::Float(uy))
+                .with("uz", Value::Float(uz))
+                .with("d", Value::Float(distance))
+                .with("x", Value::Float(camera.x))
+                .with("y", Value::Float(camera.y))
+                .with("z", Value::Float(camera.z))
+                .with("tx", Value::Float(camera.tx))
+                .with("ty", Value::Float(camera.ty))
+                .with("tz", Value::Float(camera.tz))
+                .with("roll", Value::Float(camera.roll))
+                .with("fov", Value::Float(camera.fov))
+                .build(),
+        )
+    }
+
     // ExEdit screen coordinates have positive Y down. Rotate the unrolled
     // up vector around the viewing axis; choose a stable right axis at a pole.
     fn up(self) -> [f64; 3] {
@@ -832,20 +879,9 @@ fn run_frame(
     layer_size: Option<(u32, u32)>,
     image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    let search = search.map(|directory| {
-        directory
-            .and_then(Path::to_str)
-            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
-    });
-    let [local, root] = search;
-    let code_page = context
-        .module_encoding
-        .and_then(TextEncoding::legacy_code_page)
-        .map_or(Value::Nil, Value::Int);
-    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
-    vm.set_global("_read_motion_module", loader)
+    super::globals::install(vm, context.frame, context.totalframe, Default::default())
         .map_err(|error| runtime_error(vm, &error))?;
-    vm.eval_chunk(MODULE_LOADER, "ExEdit script setup")
+    install_module_loader(vm, search, context.module_encoding, true)
         .map_err(|error| runtime_error(vm, &error))?;
 
     let state = build_state_table(vm, layer_size.is_some());
@@ -1033,6 +1069,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
+    let interpolation = vm.native(super::motion::interpolation);
     let getinfo = vm.native_with(getinfo, Box::new([state_arg, Value::Bool(context.saving)]));
     let rand = vm.native_with(
         rand,
@@ -1066,27 +1103,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
 
     let camera = context
         .camera
-        .map(|camera| {
-            let [ux, uy, uz] = camera.up();
-            let distance = f64::from(context.screen.1) * 0.5
-                / (camera.fov.clamp(0.01, 179.99).to_radians() * 0.5).tan();
-            vm.new_table()
-                .with("rz", Value::Float(camera.roll))
-                .with("ux", Value::Float(ux))
-                .with("uy", Value::Float(uy))
-                .with("uz", Value::Float(uz))
-                .with("d", Value::Float(distance))
-                .with("x", Value::Float(camera.x))
-                .with("y", Value::Float(camera.y))
-                .with("z", Value::Float(camera.z))
-                .with("tx", Value::Float(camera.tx))
-                .with("ty", Value::Float(camera.ty))
-                .with("tz", Value::Float(camera.tz))
-                .with("roll", Value::Float(camera.roll))
-                .with("fov", Value::Float(camera.fov))
-                .build()
-        })
-        .unwrap_or_else(|| vm.new_table().build());
+        .map_or(Value::Nil, |camera| vm.create_userdata(camera));
     let base_values = context
         .base
         .map(|base| {
@@ -1131,9 +1148,9 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         getoption,
         Box::new([
             options,
-            Value::Table(camera),
+            camera,
             script_name,
-            Value::Int(i64::from(context.camera.is_some())),
+            Value::Float(context.screen.1.into()),
         ]),
     );
     let pixel_arg = match context.pixels {
@@ -1196,6 +1213,7 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
         .with("drawpoly", drawpoly)
         .with("copybuffer", copybuffer)
         .with("setanchor", setanchor)
+        .with("interpolation", interpolation)
         .with("getinfo", getinfo)
         .with("getvalue", getvalue)
         .with("getoption", getoption)
@@ -2228,13 +2246,21 @@ fn getoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             Ok(vm.nat_return(function, &[Value::Int(mode.into())]))
         }
         "camera_param" => {
-            let camera = vm.nat_upval(function, 1);
-            Ok(vm.nat_return(function, &[camera]))
+            let camera = match vm.nat_upval(function, 1) {
+                Value::Userdata(data) => data.downcast::<ScriptCamera>().copied(),
+                Value::Nil => None,
+                _ => return Err(host_error(vm, "script camera state lost")),
+            };
+            let Value::Float(height) = vm.nat_upval(function, 3) else {
+                return Err(host_error(vm, "script camera dimensions lost"));
+            };
+            let snapshot = ScriptCamera::snapshot(vm, camera, height);
+            Ok(vm.nat_return(function, &[snapshot]))
         }
-        "camera_mode" => {
-            let mode = vm.nat_upval(function, 3);
-            Ok(vm.nat_return(function, &[mode]))
-        }
+        "camera_mode" => Ok(vm.nat_return(
+            function,
+            &[Value::Int((!vm.nat_upval(function, 1).is_nil()).into())],
+        )),
         // The renderer runs one whole image (index=0, num=1), never a
         // per-character invocation or an ExEdit settings-dialog overlay.
         "gui" | "multi_object" => Ok(vm.nat_return(function, &[Value::Bool(false)])),
@@ -3186,6 +3212,132 @@ mod tests {
 
     fn evaluate(body: &str) -> Result<ScriptDrawOutput, ScriptDrawError> {
         evaluate_script_draw(body, &context(), &ScriptDrawBudget::default())
+    }
+
+    #[test]
+    fn interpolation_uses_all_point_components_and_allows_direction_lookahead() {
+        let body = r#"
+            local f = obj.interpolation
+            assert(f('0.25',-1,0,1,2)==0.296875 and f(1.5,-1,0,1,2)==2.25)
+            assert(f(0.25,0,7,7,15)==7 and f(0.5,0,0,8,8)==4)
+            assert(select('#',f(1,0,1,2,3,4))==1)
+            local x,y = f(0.5,0,-3,0,0,4,0,4,0)
+            assert(math.abs(x-65/28)<1e-12 and math.abs(y-9/28)<1e-12)
+            x,y,z = f(0.5,0,-3,0, 0,0,0, 4,0,0, 4,0,4)
+            assert(math.abs(x-109/56)<1e-12 and math.abs(y-9/28)<1e-12 and z==-0.375)
+            obj.draw(x,y,z)
+        "#;
+        let output =
+            evaluate_script_animation(body, &context(), &ScriptDrawBudget::default()).unwrap();
+        assert_eq!(output.draws[0].transform.oz, -0.375);
+        for args in ["1,2,3,4", "0,0,nil,1,2", "0/0,0,1,2,3", "1,0,1,2,1/0"] {
+            assert!(matches!(
+                evaluate(&format!("obj.interpolation({args})")),
+                Err(ScriptDrawError::Runtime(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn math_random_uses_a_local_classic_lua_stream_independent_of_obj_rand() {
+        let body = r#"
+            assert(not _exedit_random and not _exedit_randomseed)
+            assert(math.random(0,32766)==41)
+            local r = obj.rand(0,100,-1)
+            assert(math.random(100)==57 and math.random(-2,2)==-2)
+            assert(select('#',math.randomseed('0'))==0)
+            assert(math.abs(math.random()-38/32767)<1e-14)
+            assert(math.random(0,32766)==7719)
+            assert(obj.rand(0,100,-1)==r)
+            math.randomseed(30091)
+            assert(math.random()==0 and math.random(-4,-4)==-4)
+            math.randomseed(1.5)
+            assert(math.random(0,32766)==45 and math.random(2.5)==2)
+            math.randomseed(-1)
+            package.preload.pick = function() return math.random(0,32766) end
+            assert(require('pick')==35 and math.random(0,32766)==29739)
+        "#;
+        evaluate(body).unwrap();
+        evaluate(body).unwrap();
+        for call in [
+            "random(0)",
+            "random(5,4)",
+            "random(1,2,3)",
+            "random(false)",
+            "randomseed()",
+        ] {
+            assert!(
+                matches!(
+                    evaluate(&format!("math.{call}")),
+                    Err(ScriptDrawError::Runtime(_))
+                ),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_bit_operations_use_signed_words_and_mask_shift_counts() {
+        let output = evaluate(
+            r#"
+            assert(AND(0x1234,0xf00)==0x200 and XOR(-1,0xff)==-256)
+            assert(OR(SHIFT(AND(0x1234,255),8),SHIFT(0x1234,-8))==0x3412)
+            assert(SHIFT(-3,-1)==-2 and SHIFT(1,31)==-2147483648)
+            assert(SHIFT(1,33)==2 and SHIFT(-17,-34)==-5)
+            assert(SHIFT(1,-2147483648)==1 and SHIFT('4',-1.5)==1)
+            assert(OR(1,2,4)==3 and AND(0xffffffff,255)==0)
+            assert(select('#',debug_print('test'))==0 and not print)
+        "#,
+        )
+        .unwrap();
+        assert!(output.draws.is_empty());
+        for body in ["OR(1)", "AND(true,1)", "SHIFT(1,'x')", "XOR({},1)"] {
+            assert!(
+                matches!(evaluate(body), Err(ScriptDrawError::Runtime(_))),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn color_globals_convert_packed_channels_and_follow_host_time() {
+        evaluate(
+            r#"
+            local r,g,b = RGB(0x124080ff)
+            assert(r==64 and g==128 and b==255)
+            assert(RGB(r,g,b)==0x4080ff and RGB('0x40','128',255)==0x4080ff)
+            assert(RGB(1.5,2.5,3.6)==0x020204 and RGB(0,0,-1)==-1)
+            assert(RGB(1,256,0)==0x010000 and RGB(0,256,0)==0x010000)
+            assert(RGB(0,1,2,9)==0x102 and RGB(0x123456,0.5)==0x12)
+            local h,s,v = HSV(0x4180ba)
+            assert(h==209 and s==65 and v==73)
+            assert(HSV(0xff0001)==360 and HSV(0)==0)
+            assert(HSV(90,50,50)==0x608040 and HSV(90,100,70)==0x59b200)
+            assert(HSV(10,200,100)==0xff0000 and HSV(-30,100,100)==0xff0080)
+            for i,col in ipairs({0xff0000,0xffff00,0x00ff00,0x00ffff,0x0000ff,0xff00ff}) do
+                assert(HSV((i-1)*60+360,100,100)==col and HSV(HSV(col))==col)
+            end
+        "#,
+        )
+        .unwrap();
+        for (frame, rgb, hsv) in [
+            (0, 0xff0000, 0xff0000),
+            (15, 0x807f00, 0x00ffff),
+            (29, 0x09f600, 0xff0033),
+        ] {
+            let ctx = ScriptDrawContext { frame, ..context() };
+            let body = format!(
+                "obj.frame=2; obj.time=1; obj.totaltime=5; obj.totalframe=11; \
+                assert(RGB(255,0,0,0,255,0)=={rgb} and HSV(0,100,100,360,100,100)=={hsv})"
+            );
+            evaluate_script_animation(&body, &ctx, &ScriptDrawBudget::default()).unwrap();
+        }
+        for body in ["RGB()", "HSV(false)", "RGB(1,2,'no')", "HSV(0,1,2,3,4,nil)"] {
+            assert!(
+                matches!(evaluate(body), Err(ScriptDrawError::Runtime(_))),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -4169,6 +4321,10 @@ mod tests {
             assert(cam.rz==15 and math.abs(cam.ux^2+cam.uy^2+cam.uz^2-1)<1e-8)
             assert(cam.x == 12 and cam.y == -8 and cam.z == 900)
             assert(cam.tx == 1 and cam.tz == 3 and cam.fov == 30)
+            cam.x = 90
+            obj.screen_h = 0
+            local again = getoption("camera_param")
+            assert(again.x == 12 and math.abs(again.d - 540/math.tan(math.rad(15))) < 1e-8)
             assert(obj.getoption("script_name") == "test@sample")
             obj.script_name = "changed"
             assert(getoption("script_name",0,true) == "test@sample")
@@ -4185,11 +4341,15 @@ mod tests {
     }
 
     #[test]
-    fn getoption_without_a_camera_returns_an_empty_table() {
+    fn getoption_without_a_camera_reports_classic_defaults_but_mode_zero() {
         evaluate_script_draw(
             r#"
             local cam = obj.getoption("camera_param")
-            assert(next(cam) == nil)
+            assert(cam.x==0 and cam.y==0 and cam.z==-1024 and cam.d==4194304)
+            assert(cam.tx==0 and cam.ty==0 and cam.tz==0 and cam.rz==0)
+            assert(cam.ux==0 and cam.uy==-1 and cam.uz==0)
+            cam.tx=5
+            assert(getoption("camera_param").tx==0)
             assert(getoption("camera_mode") == 0)
             obj.load("figure", "円", 0xffffff, 10)
             "#,
@@ -4537,15 +4697,61 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_compilation_and_error_traps_stay_absent() {
-        // pcall/xpcall and math.random read as nil, so the first assertion passes. The
-        // bare `load` global is obj.load's alias — a controlled native that loads a
-        // resource — while the standard library's compiler entry points stay absent:
-        // a script cannot compile new code or catch its budget error.
+    fn optional_file_probes_never_open_host_files_or_return_handles() {
         evaluate(
-            "assert(not pcall and not xpcall and not math.random and type(load) == 'function')",
+            r#"
+            assert(require('io')==io and not io.popen and not io.lines and not io.read)
+            assert(not io.input and not io.output and not io.write and not io.tmpfile)
+            for _,path in ipairs({'settings.dat', '../missing', '/etc/hosts', 'plugin.dll'}) do
+                for _,mode in ipairs({'r','rb','w','a','r+'}) do
+                    local f,msg,code = io.open(path,mode)
+                    assert(f==nil and msg=='Permission denied' and code==13)
+                end
+            end
+            package.preload.curve = function()
+                local f = io.open(obj.getinfo('script_path')..'options.dat')
+                if not f then return function(t) return t*t end end
+                error('unexpected file handle')
+            end
+            local ok,curve = pcall(require,'curve')
+            assert(ok and curve(0.5)==0.25)
+        "#,
         )
         .unwrap();
+        assert!(matches!(
+            evaluate("io.open(nil)"),
+            Err(ScriptDrawError::Runtime(_))
+        ));
+    }
+
+    #[test]
+    fn optional_module_probes_cannot_trap_errors_or_enable_dynamic_compilation() {
+        evaluate(
+            "assert(not xpcall and type(load) == 'function'); \
+             assert(not loadstring and not loadfile and not dofile and not package.loadlib); \
+             assert(not io.popen and not os and not debug and not _read_motion_module and not _allow_module_probes)",
+        )
+        .unwrap();
+        for body in [
+            "pcall(function() error('no') end)",
+            "require = function() end; pcall(require,'anything')",
+        ] {
+            assert_eq!(
+                evaluate(body).unwrap_err(),
+                ScriptDrawError::Unsupported("pcall".into())
+            );
+        }
+        let budget = ScriptDrawBudget::new(1000);
+        let body = "package.preload.busy=function() while true do end end; pcall(require,'busy')";
+        assert_eq!(
+            evaluate_script_draw(body, &context(), &budget).unwrap_err(),
+            ScriptDrawError::Budget
+        );
+        assert_eq!(budget.remaining(), 0);
+        assert!(matches!(
+            evaluate("package.preload.a=function() getpixel() end; pcall(require,'a')"),
+            Err(ScriptDrawError::NeedsPixels { .. })
+        ));
         // loadstring and the compiler half of `load` (a string argument compiles
         // source) are the escape the sandbox must not offer: `load("while true")`
         // fails because obj.load expects a resource kind, not source text.
@@ -4560,16 +4766,75 @@ mod tests {
     }
 
     #[test]
+    fn package_cache_is_local_to_each_vm_and_tracks_loader_results() {
+        let script = r#"
+            assert(require('math')==math and require('package')==package)
+            assert(not package.loaded.test)
+            local n = 0
+            package.preload.test=function(name)
+                assert(name=='test'); n=n+1
+                if n==1 then return false end
+                if n==2 then package.loaded[name]={ n=n } end
+            end
+            local ok,v=pcall(require,'test'); assert(ok and v==false)
+            local a=require('test'); assert(a.n==2 and a==package.loaded.test)
+            assert(require('test')==a and n==2)
+            package.loaded.test=nil
+            assert(require('test')==true and n==3)
+            package.path='../?.lua'; package.cpath='?.dll'
+            local found,why=pcall(require,'optional_module')
+            assert(not found and why:find('optional_module') and not package.loaded.optional_module)
+            package.preload.optional_module=function() return 42 end
+            assert(require('optional_module')==42)
+        "#;
+        evaluate(script).unwrap();
+        evaluate(script).unwrap();
+        for (body, reason) in [
+            ("require('absent_module')", "absent_module"),
+            ("pcall(require,'../outside')", "invalid AviUtl module name"),
+            (
+                "for i=1,9 do pcall(require,'absent') end",
+                "too many Lua module loads",
+            ),
+            (
+                "package.preload.a=function() require('a') end; pcall(require,'a')",
+                "recursive Lua module load",
+            ),
+            (
+                "package.preload.a=function() error('module failed') end; pcall(require,'a')",
+                "module failed",
+            ),
+        ] {
+            let err = evaluate(body).unwrap_err();
+            assert!(
+                matches!(&err, ScriptDrawError::Runtime(message) if message.contains(reason)),
+                "{body}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn require_resolves_modules_from_the_script_directory() {
         let dir = std::env::temp_dir().join("freya-draw-test-module");
-        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("local");
+        std::fs::create_dir_all(&local).unwrap();
         std::fs::write(dir.join("probe.lua"), b"return { value = 42 }").unwrap();
         let context = ScriptDrawContext {
-            module_dir: Some(&dir),
+            module_dir: Some(&local),
             ..context()
         };
         evaluate_script_draw(
-            "local probe = require('probe')\nassert(probe.value == 42)",
+            "package.path='../?.lua'; local ok,why=pcall(require,'probe'); assert(not ok and why:find('probe'))",
+            &context,
+            &ScriptDrawBudget::default(),
+        ).unwrap();
+        let context = ScriptDrawContext {
+            module_root: Some(&dir),
+            ..context
+        };
+        evaluate_script_draw(
+            "local ok,probe = pcall(require,'probe'); assert(ok and probe.value == 42); \
+             assert(probe == package.loaded.probe and require('probe') == probe)",
             &context,
             &ScriptDrawBudget::default(),
         )

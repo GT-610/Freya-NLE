@@ -256,20 +256,22 @@ pub(super) fn apply(
             strength,
             preserve_luma,
         } => {
-            let rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+            let rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8]
+                .map(|v| f32::from(v) / 255.0);
             for p in image.data_mut().as_chunks_mut::<4>().0 {
-                let light = if preserve_luma {
-                    (77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) as f32
-                        / 256.0
+                let alpha = f32::from(p[3]);
+                let delta = [0, 1, 2].map(|c| rgb[c] * alpha - f32::from(p[c]));
+                // Subtracting the change in Y leaves just the two chroma
+                // changes. All three deltas are still premultiplied.
+                let dy = if preserve_luma {
+                    0.299 * delta[0] + 0.587 * delta[1] + 0.114 * delta[2]
                 } else {
-                    f32::from(p[3])
+                    0.0
                 };
                 for c in 0..3 {
-                    let old = f32::from(p[c]);
-                    let target = light * f32::from(rgb[c]) / 255.0;
-                    p[c] = (old + strength * (target - old))
+                    p[c] = (f32::from(p[c]) + strength * (delta[c] - dy))
                         .round()
-                        .clamp(0.0, p[3] as f32) as u8;
+                        .clamp(0.0, alpha) as u8;
                 }
             }
         }
@@ -908,6 +910,33 @@ mod tests {
         let result = apply(edge, smooth, (2, 1), 44, &mut work).unwrap().unwrap();
         assert_eq!(result.data(), &[128, 0, 0, 128]);
         assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn monochrome_mixes_chroma_with_or_without_the_luma_delta() {
+        let render = |preserve_luma, strength| {
+            let mut image = Pixmap::new(3, 1).unwrap();
+            image.data_mut()[..8].copy_from_slice(&[128, 128, 128, 255, 64, 64, 64, 128]);
+            let filter = ScriptFilter::Monochrome {
+                color: 0x806040,
+                strength,
+                preserve_luma,
+            };
+            let mut work = 12;
+            apply(image, filter, (3, 1), 12, &mut work)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            render(false, 1.0).data(),
+            &[128, 96, 64, 255, 64, 48, 32, 128, 0, 0, 0, 0]
+        );
+        // Target Y is 101.92, so preserving input Y adds 26.08 to each channel.
+        assert_eq!(
+            render(true, 1.0).data(),
+            &[154, 122, 90, 255, 77, 61, 45, 128, 0, 0, 0, 0]
+        );
+        assert_eq!(&render(true, 0.5).data()[..4], &[141, 125, 109, 255]);
     }
 
     #[test]

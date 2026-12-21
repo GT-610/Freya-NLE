@@ -1313,7 +1313,7 @@ mod tests {
         let original = render("", "");
         let painted = render(
             "",
-            "assert(getpixel(8,8)==0x4180ba); putpixel(8,8,0xff0000,1)",
+            "assert(RGB(RGB(getpixel(8,8)))==0x4180ba); putpixel(8,8,HSV(360,100,100),1)",
         );
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&painted[center..center + 4], &[255, 0, 0, 255]);
@@ -1356,10 +1356,26 @@ mod tests {
         assert_eq!(combined[mid], original[mid]);
         assert!(combined[mid + 2] > original[mid + 2]);
         assert!(combined[mid - 9 * 4 + 2] > original[mid - 9 * 4 + 2]);
-        // Optional external package: execute the actual flare bodies on a
-        // high enough threshold to leave the synthetic circle visible.
+        // Optional external package: execute the actual script bodies.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let wheel = std::path::Path::new(&root).join("script/[ティム]/色轮.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(wheel).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=8; obj.track1=100; obj.track2=100; obj.track3=50; local spN,wp=12,0;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            let wheel = render(&body, "");
+            let at = |x: usize, y: usize| wheel.as_chunks::<4>().0[y * 32 + x];
+            // Sectors 12, 4 and 8 are centred at 150°, 30° and -90°
+            // measured from +Y. Sectors 0 and 1 overlap in this script.
+            assert_eq!(at(18, 10), [255, 0, 0, 255]);
+            assert_eq!(at(18, 21), [0, 255, 0, 255]);
+            assert_eq!(at(9, 16), [0, 0, 255, 255]);
             let plaid = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(plaid).unwrap(),

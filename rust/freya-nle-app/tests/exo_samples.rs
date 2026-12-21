@@ -344,6 +344,8 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
     let mut animation_draw_free = 0usize;
     let mut filtered_animations = 0usize;
     let trace = std::env::var_os("AVIUTL_TRACE_ENTRIES").is_some();
+    let reference_cn = std::env::var("AVIUTL_REFERENCE_CN").as_deref() == Ok("1");
+    let mut expected_paths = vec!["随机轨道", "随机轨道_方向"];
     let neutral = freya_nle_core::api::EvaluatedTransform::default();
     let mut expected_mutations = BTreeMap::from([
         ("圆轨运动@动画效果1", 0),
@@ -446,6 +448,18 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
                 evaluate_script_draw
             };
             let result = evaluate(body, &context, &budget);
+            if reference_cn && context.script_name == "随机字组" {
+                use freya_nle_core::exo::ScriptResource;
+                // The preset re-seeds for every character, then skips i draws.
+                for (frame, expected) in [(0, "MhDOSN"), (3, "dKqeYS"), (0, "MhDOSN")] {
+                    context.frame = frame;
+                    let output = evaluate(body, &context, &budget).unwrap();
+                    let Some(ScriptResource::Text { text, .. }) = &output.draws[0].resource else {
+                        panic!("expected shuffled text at frame {frame}");
+                    };
+                    assert_eq!(text.as_ref(), expected);
+                }
+            }
             if trace {
                 let status = match &result {
                     Ok(out) => {
@@ -463,6 +477,20 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
             match result {
                 Ok(mut output) => {
                     evaluated += 1;
+                    if reference_cn && expected_paths.contains(&context.script_name.as_str()) {
+                        assert_eq!(output.draws.len(), 3);
+                        // The directional preset samples another frame ahead
+                        // for its angle, including beyond the current segment.
+                        context.frame = 17;
+                        let later = evaluate(body, &context, &budget).unwrap();
+                        assert_eq!(later.draws.len(), 3);
+                        assert_ne!(output.draws[0].transform.ox, later.draws[0].transform.ox);
+                        assert_eq!(
+                            later.draws,
+                            evaluate(body, &context, &budget).unwrap().draws
+                        );
+                        expected_paths.retain(|name| *name != context.script_name);
+                    }
                     if !output.draws.is_empty() {
                         continue;
                     }
@@ -553,19 +581,124 @@ fn custom_object_scripts_evaluate_with_neutral_parameters() {
         animation_draw_free > 0 && animation_mutations * 100 >= animation_draw_free * 15,
         "only {animation_mutations} of {animation_draw_free} draw-free animations mutate"
     );
-    if std::env::var("AVIUTL_REFERENCE_CN").as_deref() == Ok("1") {
+    if reference_cn {
+        assert!(
+            expected_paths.is_empty(),
+            "missing paths: {expected_paths:?}"
+        );
         assert!(
             expected_mutations.is_empty(),
             "missing animation changes at specified frames: {expected_mutations:?}"
         );
         assert!(
-            evaluated >= 435
-                && animation_draw_free >= 229
+            evaluated >= 461
+                && animation_draw_free >= 240
                 && animation_mutations >= 48
-                && filtered_animations >= 28,
+                && filtered_animations >= 36,
             "CN corpus regression: {evaluated} evaluations, {animation_draw_free} draw-free animations, {animation_mutations} mutations, {filtered_animations} filtered animations"
         );
     }
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_depth_effect_uses_the_default_view_without_enabling_a_camera() {
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+         [0]\nstart=1\nend=60\nlayer=1\n[0.0]\n_name=図形\nサイズ=20\n\
+         [0.1]\n_name=动画效果\nname=TA-深度效果器@TA-Track\ntrack2=-150\n\
+         [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(0);
+    // The object is 150 px behind the focus plane: 100 px in focus,
+    // then halfway through the 100 px transition towards the far colour.
+    let layer = &frame.layers[0];
+    assert_eq!(layer.transform.scale_percent, 150.0);
+    let tint = layer.effects.iter().find(|e| e.id == "monochrome").unwrap();
+    assert_eq!(tint.params["color"], "#f9344c");
+    assert_eq!(tint.params["strength"], 50.0);
+    assert_eq!(tint.params["preserveLuma"], false);
+    let blur = layer
+        .effects
+        .iter()
+        .find(|e| e.id == "aviutl_blur")
+        .unwrap();
+    assert_eq!(blur.params["radiusX"], 5);
+    assert_eq!(blur.params["radiusY"], 5);
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_ta_easing_uses_the_builtin_curve_without_a_settings_file() {
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{TextRasterizer, rasterize_animation};
+
+    let root = std::env::var("AVIUTL_SAMPLES").unwrap();
+    let scripts = ScriptCatalog::scan_with_classic_encoding(
+        Path::new(&root),
+        Some(freya_nle_core::exo::TextEncoding::Gbk),
+    );
+    let file = ExoFile::parse(
+        "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=90\n\
+         [0]\nstart=1\nend=90\nlayer=1\n[0.0]\n_name=図形\nサイズ=16\n\
+         [0.1]\n_name=动画效果\nname=TA-缓动@TA-Easing\ntrack0=1\nparam=local beki=-2;local fade=-1;local RS=100;\n\
+         [0.2]\n_name=标准属性\nX=0\nY=0\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let scene = scene_for(&file);
+    let mut project = empty_project(&file, &scene);
+    let (catalog, _) = EffectCatalog::load();
+    project.clips = plan_import_with_scripts(
+        &file,
+        &scene,
+        &project,
+        &catalog,
+        Some(&scripts),
+        1,
+        ImportPlacement::default(),
+    )
+    .clips;
+    let mut planner =
+        freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
+    let frame = planner.evaluate(15);
+    let animation = frame.layers[0].animation.as_ref().unwrap();
+    let input = VideoFrame {
+        width: 16,
+        height: 16,
+        rgba: [20, 100, 200, 255].repeat(16 * 16),
+        timestamp_seconds: 0.5,
+    };
+    let (image, delta) = rasterize_animation(animation, &input, None, &TextRasterizer::new())
+        .unwrap()
+        .unwrap();
+    // Halfway through the entrance, easing.inQuad gives 1/4 opacity and
+    // 3/4 of the initial translation and extra horizontal stretch.
+    assert_eq!((delta.opacity, delta.y), (0.25, 15.0));
+    assert_eq!((image.width, image.height), (28, 16));
+    assert_eq!(&image.rgba[4 * (8 * 28 + 14)..][..4], &[20, 100, 200, 255]);
 }
 
 #[test]
