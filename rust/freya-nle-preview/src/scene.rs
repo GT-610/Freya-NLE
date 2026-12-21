@@ -19,6 +19,9 @@ pub struct PlannedPreview {
     pub scene: PreviewScene,
     pub audio: Vec<AudioLayerPlan>,
     pub warnings: Vec<String>,
+    /// Visual work the planner refused and the decoder will never receive, so
+    /// an export cannot publish those frames as a complete result.
+    pub omitted_animation: Vec<String>,
 }
 
 /// One audio planning walk: the document it reads plus the interval and the
@@ -161,6 +164,7 @@ impl PreviewPlanner {
     ) -> Option<PlannedPreview> {
         let mut stack = vec![scene_id];
         let mut warnings = Vec::new();
+        let mut omitted_animation = Vec::new();
         let root_key = scene_instance_key(0, scene_id, scene_id);
         let mut scene = self.build_scene(
             document,
@@ -169,6 +173,7 @@ impl PreviewPlanner {
             root_key,
             &mut stack,
             &mut warnings,
+            &mut omitted_animation,
         )?;
         let audio = self.build_audio_segments(document, scene_id, frame, root_key, &mut warnings);
         // One root mix for the whole tree. A module can call getaudio without
@@ -202,6 +207,7 @@ impl PreviewPlanner {
             scene,
             audio,
             warnings,
+            omitted_animation,
         })
     }
 
@@ -359,6 +365,7 @@ impl PreviewPlanner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_scene(
         &mut self,
         document: &ProjectDocument,
@@ -367,6 +374,7 @@ impl PreviewPlanner {
         instance_key: u64,
         stack: &mut Vec<i32>,
         warnings: &mut Vec<String>,
+        omitted_animation: &mut Vec<String>,
     ) -> Option<PreviewScene> {
         let (width, height, fps, hidden_layers) = document
             .scenes
@@ -506,6 +514,7 @@ impl PreviewPlanner {
                     nested_key,
                     stack,
                     warnings,
+                    omitted_animation,
                 );
                 stack.pop();
                 let Some(nested_scene) = nested_scene else {
@@ -593,13 +602,12 @@ impl PreviewPlanner {
                             .iter()
                             .any(|s| s.effect_index() == effect.effect_index)
                     {
-                        self.warn_once(
-                            warnings,
-                            format!(
-                                "clip #{} animation needs pixels after GPU effect {}",
-                                layer.clip_id, effect.id
-                            ),
+                        let message = format!(
+                            "clip #{} animation needs pixels after GPU effect {}",
+                            layer.clip_id, effect.id
                         );
+                        omitted_animation.push(message.clone());
+                        self.warn_once(warnings, message);
                         return None;
                     }
                     passes += count;
@@ -608,13 +616,12 @@ impl PreviewPlanner {
                     content,
                     PreviewContent::Scene { .. } | PreviewContent::NativeCanvas { .. }
                 ) {
-                    self.warn_once(
-                        warnings,
-                        format!(
-                            "clip #{} animation needs a GPU-rendered object",
-                            layer.clip_id
-                        ),
+                    let message = format!(
+                        "clip #{} animation needs a GPU-rendered object",
+                        layer.clip_id
                     );
+                    omitted_animation.push(message.clone());
+                    self.warn_once(warnings, message);
                     return None;
                 }
                 Some((plan, passes))
@@ -2280,6 +2287,33 @@ mod tests {
         let visible = planner.build(&document, 1, 0).unwrap();
         assert_eq!(visible.scene.layers.len(), 1);
         assert_eq!(visible.scene.layers[0].transform.x, 27.0);
+    }
+
+    #[test]
+    fn a_refused_animation_is_reported_as_omitted_work() {
+        // The animation sits after a native effect, so replaying it would need
+        // that effect's pixels; the planner refuses it, and the plan records
+        // the omission so an export cannot present the result as complete.
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 320, "height": 180, "fps": 30, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 1, "sceneId": 1, "type": "text", "start": 0, "duration": 60, "layer": 0,
+                "effects": [
+                    {"id": "text", "params": {"text": "M"}},
+                    {"id": "blur", "params": {"size": 8}},
+                    {"id": "aviutl_anm_script", "params": {"scriptBody":
+                        "obj.load('figure','円',0xffffff,10); obj.draw(); obj.ox=5"}}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(
+            planned.omitted_animation,
+            ["clip #1 animation needs pixels after GPU effect blur"]
+        );
     }
 
     #[test]

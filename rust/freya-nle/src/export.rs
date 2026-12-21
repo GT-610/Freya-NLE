@@ -1200,6 +1200,15 @@ pub(super) fn update_export(
             for warning in planned.warnings {
                 log::warn!(target: "export", "Export planning warning: {warning}");
             }
+            // The planner refused this animation, so the decoder never receives
+            // the replay it would need. Encoding the frames anyway would publish
+            // a file without that animation and still report success.
+            if let Some(reason) = planned.omitted_animation.first() {
+                manager.borrow_mut().fail_current_frame(format!(
+                    "Frame render error: {reason}; the export would omit it"
+                ));
+                return;
+            }
             manager.borrow_mut().submit_scene(
                 planned.scene,
                 planned.audio,
