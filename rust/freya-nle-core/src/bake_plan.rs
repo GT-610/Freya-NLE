@@ -2852,7 +2852,11 @@ fn apply_animation_scripts(
             crate::exo::ScriptInput::Animation(object_size),
         ) {
             Ok(output) => output,
-            Err(crate::exo::ScriptDrawError::NeedsPixels { .. }) => {
+            Err(
+                crate::exo::ScriptDrawError::NeedsPixels { .. }
+                | crate::exo::ScriptDrawError::NeedsAudio
+                | crate::exo::ScriptDrawError::NeedsMedia,
+            ) => {
                 // The decoded script may replace or resize the object.
                 object_size = None;
                 scripts.push(AnimationStep {

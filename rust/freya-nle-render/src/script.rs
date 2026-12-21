@@ -16,7 +16,7 @@
 use freya_nle_core::api::ScriptRenderPlan;
 use freya_nle_core::api::TextRenderPlan;
 use freya_nle_core::exo::{
-    ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
+    ScriptAudio, ScriptBlend, ScriptBufferOp, ScriptBufferTransfer, ScriptDraw, ScriptDrawBudget,
     ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptFont, ScriptPixels, ScriptQuad,
     ScriptResource, ScriptTransform,
 };
@@ -97,6 +97,7 @@ impl Error for ScriptRasterError {}
 #[derive(Default)]
 pub struct ScriptFrameBuffer<'a> {
     capture: Option<&'a mut dyn FnMut() -> Result<ScriptPixels, String>>,
+    audio: Option<&'a mut dyn FnMut() -> Result<Arc<ScriptAudio>, String>>,
     pixels: Option<ScriptPixels>,
     overlay: Option<Arc<VideoFrame>>,
 }
@@ -107,6 +108,15 @@ impl<'a> ScriptFrameBuffer<'a> {
             capture: Some(capture),
             ..Default::default()
         }
+    }
+
+    /// Only a real `getaudio` request should cause a timeline decode.
+    pub fn with_audio(
+        mut self,
+        audio: &'a mut dyn FnMut() -> Result<Arc<ScriptAudio>, String>,
+    ) -> Self {
+        self.audio = Some(audio);
+        self
     }
 
     pub fn captured(&self) -> bool {
@@ -627,6 +637,27 @@ fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels>
     })
 }
 
+fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio> {
+    let mut decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
+    let rate = decoder.sample_rate();
+    let (start, count) = ScriptAudio::sample_window(frame, fps, rate)?;
+    let mut block = decoder.decode_window(start, count).ok()?;
+    if decoder.source_channels() == 1 {
+        // The playback resampler spreads a mono centre over two channels
+        // at -3 dB. The classic file callback reads that channel directly.
+        for value in &mut block.samples {
+            *value *= std::f32::consts::SQRT_2;
+        }
+    }
+    ScriptAudio::from_stereo(rate, &block.samples)
+}
+
+fn with_media(budget: ScriptDrawBudget) -> ScriptDrawBudget {
+    budget
+        .with_image_decoder(decode_script_image)
+        .with_audio_decoder(decode_script_audio)
+}
+
 /// Resolve object pixel requests within the original layer's instruction budget.
 pub fn evaluate_script_layer(
     plan: &ScriptRenderPlan,
@@ -635,7 +666,7 @@ pub fn evaluate_script_layer(
 ) -> Result<ScriptDrawOutput, String> {
     evaluate_with_frame(
         plan,
-        &budget.with_image_decoder(decode_script_image),
+        &with_media(budget),
         None,
         text,
         &mut ScriptFrameBuffer::default(),
@@ -655,6 +686,16 @@ fn evaluate_with_frame(
     let mut remaining = MAX_BUFFER_BYTES;
     loop {
         let error = match plan.evaluate_raster(budget, image.clone(), object.clone(), &frames) {
+            Err(ScriptDrawError::NeedsAudio) => {
+                let read = frame
+                    .audio
+                    .as_mut()
+                    .ok_or_else(|| ScriptDrawError::NeedsAudio.to_string())?;
+                if !budget.supply_audio(read()?) {
+                    return Err("script requested timeline audio twice".into());
+                }
+                continue;
+            }
             Err(error @ ScriptDrawError::NeedsPixels { .. }) => error,
             result => return result.map_err(|e| e.to_string()),
         };
@@ -775,7 +816,7 @@ pub fn rasterize_script_layer(
     text: &TextRasterizer,
     frame: &mut ScriptFrameBuffer<'_>,
 ) -> Result<VideoFrame, String> {
-    let budget = ScriptDrawBudget::for_raster().with_image_decoder(decode_script_image);
+    let budget = with_media(ScriptDrawBudget::for_raster());
     let output = evaluate_with_frame(plan, &budget, None, text, frame)?;
     let screen = (plan.screen.0 as u32, plan.screen.1 as u32);
     let previous = frame.overlay.clone();
@@ -1673,6 +1714,45 @@ mod tests {
             camera: None,
             pixels: None,
         }
+    }
+
+    #[test]
+    fn audio_is_lazy_and_survives_object_and_screen_retries() {
+        let text = text_rasterizer();
+        let mut calls = 0;
+        let mut audio = || {
+            calls += 1;
+            Ok(Arc::new(
+                ScriptAudio::from_stereo(48_000, &[0.25, 0.25]).unwrap(),
+            ))
+        };
+        let mut capture = || {
+            Ok(ScriptPixels {
+                width: 16,
+                height: 16,
+                rgba: [0, 255, 0, 255].repeat(256),
+            })
+        };
+        let mut frame = ScriptFrameBuffer::new(&mut capture).with_audio(&mut audio);
+        let unused = script_plan(
+            "if false then getaudio(nil,'audiobuffer','pcm') end; load('figure','background',0)",
+        );
+        rasterize_script_layer(&unused, &text, &mut frame).unwrap();
+        let plan = script_plan(
+            r#"
+            local n,rate,pcm=getaudio(nil,'audiobuffer','pcm')
+            assert(n==1 and pcm[1]==8192)
+            load('figure','background',0x123456)
+            assert(getpixel(4,4)==0x123456)
+            pixeloption('get','frm'); assert(getpixel(4,4)==0x00ff00)
+            local count,_,bins=obj.getaudio(nil,'audiobuffer','fourier')
+            assert(count==1024 and bins[1]==24576)
+            load('figure','background',bins[1]+pcm[1])
+        "#,
+        );
+        let rendered = rasterize_script_layer(&plan, &text, &mut frame).unwrap();
+        assert_eq!(pixel(&rendered, 8, 8), [0, 128, 0, 255]);
+        assert_eq!(calls, 1);
     }
 
     #[test]

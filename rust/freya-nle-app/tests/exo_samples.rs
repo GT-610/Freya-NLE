@@ -367,7 +367,11 @@ fn probe_script_entries(size: (u32, u32)) {
     let mut no_draws = 0usize;
     let mut budget_errors = 0usize;
     let mut needs_pixels = 0usize;
+    let mut needs_media = 0usize;
     let mut invalid_inputs = 0usize;
+    let silence = std::sync::Arc::new(
+        freya_nle_core::exo::ScriptAudio::from_stereo(48_000, &[0.0; 3200]).unwrap(),
+    );
     // Classic custom-object and animation scripts only: the package's script folders
     // also hold binaries, helper modules, and sample exports that are not entries.
     let mut scripts = Vec::new();
@@ -451,6 +455,7 @@ fn probe_script_entries(size: (u32, u32)) {
                 animation_entries += 1;
             }
             let budget = freya_nle_core::exo::ScriptDrawBudget::new(4_000_000);
+            assert!(budget.supply_audio(silence.clone()));
             let evaluate = |context: &freya_nle_core::exo::ScriptDrawContext<'_>| {
                 if is_animation {
                     evaluate_script_animation_with_size(body, context, &budget, size)
@@ -750,6 +755,10 @@ fn probe_script_entries(size: (u32, u32)) {
                     }
                 }
                 Err(ScriptDrawError::Budget) => budget_errors += 1,
+                Err(ScriptDrawError::NeedsAudio) => {
+                    panic!("missing supplied audio for {}", context.script_name)
+                }
+                Err(ScriptDrawError::NeedsMedia) => needs_media += 1,
                 Err(ScriptDrawError::NeedsPixels { .. }) => needs_pixels += 1,
                 Err(ScriptDrawError::InvalidInput) => invalid_inputs += 1,
             }
@@ -760,7 +769,7 @@ fn probe_script_entries(size: (u32, u32)) {
         "object {size:?}, entries: {entries} (animation: {animation_entries}), evaluated: {evaluated} \
          (no draws: {no_draws}, animation draw-free: {animation_draw_free}, animation mutations: {animation_mutations}, filtered animations: {filtered_animations}), \
          runtime errors: {runtime_errors}, budget errors: {budget_errors}, pixel requests: {needs_pixels}, \
-         invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
+         media requests: {needs_media}, invalid inputs: {invalid_inputs}, unsupported ({unsupported_count}): {unsupported:?}"
     );
     for (message, path) in &runtime_samples {
         eprintln!("  runtime error: {message} ({path})");
@@ -791,10 +800,13 @@ fn probe_script_entries(size: (u32, u32)) {
         );
         // A preset that needs object pixels (including the sand preset) is
         // deferred to the worker, not an unsupported API or a completed draw.
-        assert!(unsupported_count <= 45, "{unsupported:?}");
+        assert!(
+            unsupported_count <= 5 && !unsupported.contains_key("obj.getaudio"),
+            "{unsupported:?}"
+        );
         let (completed, draw_free, mutations, filtered) = match size {
-            (0, 0) => (495, 247, 49, 33),
-            (320, 180) => (491, 244, 50, 40),
+            (0, 0) => (524, 248, 49, 34),
+            (320, 180) => (520, 245, 50, 41),
             _ => unreachable!(),
         };
         assert!(
@@ -837,6 +849,55 @@ fn frame_animation_plan(name: &str) -> freya_nle_core::api::SceneRenderPlan {
     )
     .clips;
     freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap()
+}
+
+#[test]
+#[ignore = "needs the classic CN 1.17b package; set AVIUTL_SAMPLES to its root"]
+fn classic_waveform_uses_pcm_to_move_the_drawn_line() {
+    use freya_nle_core::exo::ScriptAudio;
+    use freya_nle_media::VideoFrame;
+    use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
+    let mut planner = frame_animation_plan("音频波形Plus4@音频");
+    let frame = planner.evaluate(0);
+    let plan = frame.layers[0].animation.as_ref().unwrap();
+    let input = VideoFrame {
+        width: 8,
+        height: 8,
+        rgba: [255, 0, 0, 255].repeat(64),
+        timestamp_seconds: 0.0,
+    };
+    let text = TextRasterizer::new();
+    let render = |level: i16| {
+        let audio = std::sync::Arc::new(
+            ScriptAudio::from_stereo(48_000, &vec![f32::from(level) / 32768.; 3200]).unwrap(),
+        );
+        let mut read = || Ok(audio.clone());
+        let mut backdrop = ScriptFrameBuffer::default().with_audio(&mut read);
+        let (image, _) = rasterize_animation_with_frame(plan, &input, None, &text, &mut backdrop)
+            .unwrap()
+            .unwrap();
+        assert_eq!((image.width, image.height), (100, 100));
+        // The default sharpen option also places alternating vertices on
+        // the baseline. Compare the upper edge of the line, not the baseline.
+        image
+            .rgba
+            .as_chunks::<400>()
+            .0
+            .iter()
+            .position(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[1] == 255 && p[3] > 128)
+            })
+            .unwrap()
+    };
+    assert_eq!(render(0), 48);
+    assert_eq!(render(5000), 48);
+    // At 150% height the two peaks rise 15 and 30 pixels. The sloped
+    // segments cover one fewer edge row than the flat, overlapping line.
+    assert_eq!(render(7000), 34);
+    assert_eq!(render(9000), 19);
 }
 
 #[test]
