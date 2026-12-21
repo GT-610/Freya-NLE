@@ -288,9 +288,42 @@ pub struct RenderLayerPlan {
     pub procedural: Option<ProceduralObjectRenderPlan>,
     pub nested_scene: Option<NestedSceneRenderPlan>,
     pub script: Option<ScriptRenderPlan>,
+    /// Only present when an animation needs the decoded object image.
+    pub animation: Option<Box<AnimationRasterPlan>>,
 }
 
-/// One ExEdit custom-object script bound to a clip, ready to evaluate for a frame.
+/// Visual prefix through the last script requiring CPU pixels. Earlier visual
+/// passes must run on the same image; their transforms are already baked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationRasterPlan {
+    pub scripts: Vec<AnimationStep>,
+    group: [f64; 16],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationStep {
+    pub script: ScriptRenderPlan,
+    pub replay: bool,
+}
+
+impl AnimationStep {
+    pub fn effect_index(&self) -> usize {
+        self.script.options.effect_index
+    }
+}
+
+impl AnimationRasterPlan {
+    /// Offsets originate in object space. The baked placement already includes
+    /// the group translation and layer nudge, so only map the direction vector.
+    pub fn transform_delta(&self, mut delta: EvaluatedTransform) -> EvaluatedTransform {
+        let [x, y, z] = [delta.x, delta.y, delta.z].map(f64::from);
+        [delta.x, delta.y, delta.z] = [0, 1, 2]
+            .map(|i| (self.group[i] * x + self.group[i + 4] * y + self.group[i + 8] * z) as f32);
+        delta
+    }
+}
+
+/// One ExEdit script bound to a clip, ready to evaluate for a frame.
 ///
 /// The importer keeps the script's body, its parameter values, and the module roots
 /// ExEdit's `package.path` searches on the clip's own effect; the bake copies them here
@@ -334,6 +367,20 @@ pub struct ScriptRenderPlan {
 }
 
 impl ScriptRenderPlan {
+    /// A decoded animation starts with a live object, independently of the
+    /// optional retry raster for a subsequent buffer read.
+    pub fn evaluate_animation(
+        &self,
+        budget: &crate::exo::ScriptDrawBudget,
+        image: Arc<crate::exo::ScriptPixels>,
+        retry: Option<crate::exo::ScriptPixels>,
+    ) -> Result<crate::exo::ScriptDrawOutput, crate::exo::ScriptDrawError> {
+        let mut context = self.context();
+        context.pixels = retry;
+        let size = (image.width as u32, image.height as u32);
+        crate::exo::evaluate_script_frame(&self.body, &context, budget, Some(size), Some(image))
+    }
+
     /// Retry with an owned raster and preserve the actual Lua error, if any.
     pub fn evaluate_with_pixels(
         &self,
@@ -1589,7 +1636,7 @@ impl BakePlan {
         let mut frame_audio = Vec::new();
         // One instruction allowance per frame for every animation script in it, so a
         // runaway script cannot eat the bake thread indefinitely.
-        let mut script_budget = crate::exo::ScriptDrawBudget::default();
+        let script_budget = crate::exo::ScriptDrawBudget::default();
 
         for &index in &selected {
             let clip = &mut self.clips[index];
@@ -1848,7 +1895,8 @@ impl BakePlan {
                 });
                 // Both script kinds see standard drawing, before animation,
                 // group transforms and layer offsets change the composite.
-                let script = custom.map(|effect| {
+                let standard = transform;
+                let make_script = |effect: &EvaluatedEffect| {
                     script_render_plan(
                         effect,
                         &ScriptPlanInputs {
@@ -1868,44 +1916,36 @@ impl BakePlan {
                             duration_frames: clip.duration_frames,
                             fps: self.fps,
                             screen: (self.scene_width, self.scene_height),
-                            transform,
+                            transform: standard,
                             camera: script_camera_at(camera_targets, clip.layer, &camera),
                             base_curve: script_curves(self, index, effect.effect_index, &curves),
                         },
                     )
-                });
-                if animate {
+                };
+                let script = custom.map(make_script);
+                let mut animation = if animate {
                     // An ExEdit animation script mutates the object's own transform the
                     // same way, before any group control or layer nudge.
                     apply_animation_scripts(
                         &mut evaluated_effects,
                         &mut transform,
-                        AnimationScriptInputs {
-                            stack: Arc::clone(&stack),
-                            plan: self,
-                            clip_index: index,
-                            saving: self.saving,
-                            clip_id: clip.clip_id,
-                            // Logical dimensions exclude our transparent raster padding.
-                            object_size: shape
-                                .as_ref()
-                                .map(|s| (s.width.round() as u32, s.height.round() as u32))
-                                .unwrap_or_default(),
-                            layer: clip.layer,
-                            frame: relative_frame,
-                            duration_frames: clip.duration_frames,
-                            fps: self.fps,
-                            screen: (self.scene_width, self.scene_height),
-                            camera: script_camera_at(camera_targets, clip.layer, &camera),
-                            base_curve: Arc::clone(&curves),
-                        },
-                        &mut script_budget,
-                    );
-                }
+                        shape
+                            .as_ref()
+                            .map(|s| (s.width.round() as u32, s.height.round() as u32))
+                            .unwrap_or_default(),
+                        make_script,
+                        &script_budget,
+                    )
+                } else {
+                    None
+                };
                 // A text script sees and writes the object's own transform, so
                 // the group control and layer nudge are applied on top of what
                 // the script left rather than being folded into its inputs.
-                apply_group_controls(&mut transform, clip.layer, &group_controls);
+                let group = apply_group_controls(&mut transform, clip.layer, &group_controls);
+                if let Some(plan) = &mut animation {
+                    plan.group = group;
+                }
                 if !camera_covers(camera_targets, clip.layer)
                     && !is_control_object(&clip.clip_type)
                     && let Some(setting) = self.layer_settings.get(&clip.layer)
@@ -1944,6 +1984,7 @@ impl BakePlan {
                     procedural,
                     nested_scene,
                     script,
+                    animation,
                 });
             }
         }
@@ -2744,24 +2785,6 @@ fn script_values_at_frame(effect: &EvaluatedEffect) -> ScriptTrackValues {
     (tracks, checks)
 }
 
-/// Facts an animation script evaluation needs.
-struct AnimationScriptInputs<'a> {
-    plan: &'a BakePlan,
-    clip_index: usize,
-    stack: Arc<crate::exo::ScriptStack>,
-    saving: bool,
-    clip_id: i32,
-    object_size: (u32, u32),
-    layer: i32,
-    frame: i32,
-    duration_frames: i32,
-    fps: f64,
-    screen: (i32, i32),
-    camera: Option<crate::exo::ScriptCamera>,
-    /// Keyframed transform curves for `obj.getvalue`'s time form.
-    base_curve: Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
-}
-
 /// Runs every `aviutl_anm_script` effect in stack order and folds what each one
 /// mutated into the layer transform: `ox…rz` add, `zoom` and `alpha` multiply, in the
 /// units ExEdit's `obj` fields document.
@@ -2773,31 +2796,12 @@ struct AnimationScriptInputs<'a> {
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
-    inputs: AnimationScriptInputs<'_>,
-    budget: &mut crate::exo::ScriptDrawBudget,
-) {
-    // The curve is threaded through the inputs; the evaluator effects are per-frame
-    // and no longer carry the tracks.
-    // Every script in the chain reads the same base — the object's state before any
-    // animation script ran — the way `obj.getvalue` reads the standard drawing's
-    // outputs rather than a previous script's offsets. The mutations themselves
-    // accumulate onto the transform below.
-    let mut base = crate::exo::ScriptBaseValues {
-        curve: Arc::clone(&inputs.base_curve),
-        x: f64::from(transform.x),
-        y: f64::from(transform.y),
-        z: f64::from(transform.z),
-        rx: f64::from(transform.rotation_x),
-        ry: f64::from(transform.rotation_y),
-        rz: f64::from(transform.rotation_z),
-        cx: f64::from(transform.pivot_x),
-        cy: f64::from(transform.pivot_y),
-        cz: f64::from(transform.pivot_z),
-        // `obj.getvalue("zoom")` is 100-based, unlike `obj.zoom`'s 1.0.
-        zoom: f64::from(transform.scale_percent),
-        aspect: f64::from(transform.aspect),
-        alpha: f64::from(transform.opacity),
-    };
+    object_size: (u32, u32),
+    make_script: impl Fn(&EvaluatedEffect) -> ScriptRenderPlan,
+    budget: &crate::exo::ScriptDrawBudget,
+) -> Option<Box<AnimationRasterPlan>> {
+    let mut scripts = Vec::new();
+    let mut prefix = 0;
     let original = std::mem::take(effects);
     effects.reserve(original.len());
     for effect in original {
@@ -2806,71 +2810,42 @@ fn apply_animation_scripts(
         if effect.id != "aviutl_anm_script" {
             continue;
         }
-        let value = |name| effect.params.get(name);
-        let Some(body) = value("scriptBody").and_then(Value::as_str) else {
-            continue;
-        };
-        if body.is_empty() {
+        if !effect
+            .params
+            .get("scriptBody")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
             continue;
         }
-        let dialog = value("scriptDialog").and_then(Value::as_str);
-        let (tracks, checks) = script_values_at_frame(effect);
-        base.curve = script_curves(
-            inputs.plan,
-            inputs.clip_index,
-            effect.effect_index,
-            &inputs.base_curve,
-        );
-        let context = crate::exo::ScriptDrawContext {
-            options: crate::exo::ScriptOptions {
-                layers: Some(ScriptLayers {
-                    scene: inputs.plan.timed_scene(),
-                    start: inputs.plan.clips[inputs.clip_index].start_frame,
-                }),
-                stack: inputs.stack.clone(),
-                effect_index: effect.effect_index,
-                track_modes: script_track_modes(
-                    &inputs.plan.clips[inputs.clip_index].effects[effect.effect_index],
-                    inputs.frame,
-                ),
-            },
-            saving: inputs.saving,
-            base: Some(&base),
-            camera: inputs.camera,
-            script_name: value("exoScript")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            module_dir: value("scriptModuleDir")
-                .and_then(Value::as_str)
-                .map(std::path::Path::new),
-            module_root: value("scriptModuleRoot")
-                .and_then(Value::as_str)
-                .map(std::path::Path::new),
-            module_encoding: value("scriptModuleCodePage")
-                .and_then(Value::as_i64)
-                .and_then(crate::exo::TextEncoding::from_legacy_code_page),
-            tracks: &tracks,
-            checks: &checks,
-            param: value("exoScriptParameter").and_then(Value::as_str),
-            dialog,
-            pixels: None,
-            frame: inputs.frame,
-            totalframe: inputs.duration_frames.max(1),
-            fps: inputs.fps,
-            screen: inputs.screen,
-            // ExEdit reports the 1-based UI layer; the importer already decremented.
-            layer: inputs.layer + 1,
-            object_id: i64::from(inputs.clip_id),
+        let script = make_script(effect);
+        let output = match crate::exo::evaluate_script_frame(
+            &script.body,
+            &script.context(),
+            budget,
+            Some(object_size),
+            None,
+        ) {
+            Ok(output) => output,
+            Err(crate::exo::ScriptDrawError::NeedsPixels { .. }) => {
+                scripts.push(AnimationStep {
+                    script,
+                    replay: false,
+                });
+                prefix = scripts.len();
+                continue;
+            }
+            Err(_) => continue,
         };
-        let Ok(output) =
-            crate::exo::evaluate_script_frame(body, &context, budget, Some(inputs.object_size))
-        else {
-            continue;
-        };
-        if !output.draws.is_empty() {
-            if let Some(passes) = animation_draw_passes(effect.effect_index, &output) {
+        if !output.draws.is_empty() || !output.buffer_ops.is_empty() {
+            let passes = animation_draw_passes(effect.effect_index, &output);
+            let replay = passes.is_some();
+            if let Some(passes) = passes {
                 effects.extend(passes);
+            }
+            scripts.push(AnimationStep { script, replay });
+            if !replay {
+                prefix = scripts.len();
             }
             continue;
         }
@@ -2879,12 +2854,26 @@ fn apply_animation_scripts(
         };
         let effect_index = effect.effect_index;
         *transform = next;
+        let before = effects.len();
         for call in output.effects {
             if let crate::exo::ScriptEffectCall::LayerFilter(filter) = call {
                 effects.push(animation_filter(effect_index, filter));
             }
         }
+        if effects.len() != before {
+            scripts.push(AnimationStep {
+                script,
+                replay: true,
+            });
+        }
     }
+    scripts.truncate(prefix);
+    (prefix != 0).then(|| {
+        Box::new(AnimationRasterPlan {
+            scripts,
+            group: identity_matrix(),
+        })
+    })
 }
 
 /// A draw copies the current filtered object onto a separate canvas. Later
@@ -2928,6 +2917,15 @@ fn animation_draw_passes(
             ScriptBlend::Subtract => 2,
             ScriptBlend::Multiply => 3,
             ScriptBlend::Screen => 4,
+            ScriptBlend::Overlay => 5,
+            ScriptBlend::Lighten => 6,
+            ScriptBlend::Darken => 7,
+            ScriptBlend::Luma => 8,
+            ScriptBlend::ColorDifference => 9,
+            ScriptBlend::AlphaAdd
+            | ScriptBlend::AlphaMax
+            | ScriptBlend::AlphaSub
+            | ScriptBlend::AlphaAdd2 => return None,
         };
         passes.push(EvaluatedEffect {
             effect_index,
@@ -3074,7 +3072,7 @@ impl EvaluatedTransform {
         self.checked_script_animation(output).unwrap_or(self)
     }
 
-    fn checked_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Option<Self> {
+    pub fn checked_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Option<Self> {
         let m = output.transform;
         // Entrance scripts derive aspect from the two axes. At zero scale the
         // ratio can be 0/0, but it cannot change the collapsed picture.
@@ -3411,7 +3409,7 @@ fn apply_group_controls(
     transform: &mut EvaluatedTransform,
     layer: i32,
     controls: &[EvaluatedGroupControl],
-) {
+) -> [f64; 16] {
     let active = controls
         .iter()
         .filter(|control| {
@@ -3419,7 +3417,7 @@ fn apply_group_controls(
         })
         .collect::<Vec<_>>();
     if active.is_empty() {
-        return;
+        return identity_matrix();
     }
     let mut matrix = identity_matrix();
     for control in active {
@@ -3447,6 +3445,7 @@ fn apply_group_controls(
     transform.x = matrix[12] as f32;
     transform.y = matrix[13] as f32;
     transform.z = matrix[14] as f32;
+    matrix
 }
 
 fn identity_matrix() -> [f64; 16] {
