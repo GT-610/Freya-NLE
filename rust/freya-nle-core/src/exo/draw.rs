@@ -19,9 +19,8 @@
 //!   loads report the size ExEdit's figure dialog uses (`size` is the drawn half-extent,
 //!   so a figure of size 100 covers 200 px). Of the shipped package's scripts that load
 //!   text, three in eight read `obj.w`/`obj.h` afterwards; those position differently.
-//! - `obj.rand` is deterministic per object, frame, and seed — the property ExEdit
-//!   documents — but the sequence itself is this module's own, so noise textures differ
-//!   from AviUtl's exact output.
+//! - `obj.rand` uses the classic mixer. Nonnegative seeds use Freya clip identity,
+//!   so their sequences can differ from the original project's.
 //! - Pixel reads ask the caller for one current-image raster. Writes snapshot
 //!   that raster for subsequent draws; frame-buffer access, other layers and
 //!   movie loads return [`ScriptDrawError::Unsupported`].
@@ -882,7 +881,13 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
     let copybuffer = vm.native_with(copybuffer, Box::new([state_arg]));
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
-    let rand = vm.native_with(rand, Box::new([state_arg, Value::Int(context.object_id)]));
+    let rand = vm.native_with(
+        rand,
+        Box::new([
+            Value::Int(context.object_id),
+            Value::Int(context.frame.into()),
+        ]),
+    );
 
     // Collect every non-constant entry before the builder borrows the VM.
     let param = context.param.map(|param| Value::Str(vm.intern_str(param)));
@@ -2063,40 +2068,31 @@ fn setfont(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
     Ok(vm.nat_return(function, &[]))
 }
 
-/// `obj.rand(st, ed[, seed, frame])`: deterministic per object, frame, and seed, the
-/// property ExEdit documents. The sequence itself is this runtime's own.
+/// `obj.rand(st, ed[, seed, frame])` uses the host frame, not mutable Lua fields.
 fn rand(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
-    let state = host_state(vm, function)?;
     let start = number_arg(vm, function, arguments, 0)
-        .ok_or_else(|| host_error(vm, "obj.rand expects a range start"))?;
+        .ok_or_else(|| host_error(vm, "obj.rand expects a range start"))? as i32;
     let end = number_arg(vm, function, arguments, 1)
-        .ok_or_else(|| host_error(vm, "obj.rand expects a range end"))?;
-    let seed = number_arg(vm, function, arguments, 2);
-    // An omitted frame falls back to obj.frame, the frame being rendered.
-    let frame = match number_arg(vm, function, arguments, 3) {
-        Some(frame) => frame,
-        None => {
-            let obj = obj_table(vm, state)?;
-            match field(vm, obj, "frame") {
-                Value::Int(frame) => frame as f64,
-                Value::Float(frame) => frame,
-                _ => 0.0,
-            }
-        }
+        .ok_or_else(|| host_error(vm, "obj.rand expects a range end"))? as i32;
+    let seed = number_arg(vm, function, arguments, 2).unwrap_or_default() as i32;
+    let (Value::Int(id), Value::Int(current)) =
+        (vm.nat_upval(function, 0), vm.nat_upval(function, 1))
+    else {
+        return Err(host_error(vm, "script random context lost"));
     };
-    let object_id = match vm.nat_upval(function, 1) {
-        Value::Int(object_id) => object_id,
-        _ => 0,
+    let frame = number_arg(vm, function, arguments, 3).unwrap_or(current as f64) as i32;
+    // ExEdit mixes two object-specific fields. Approximate the first with the
+    // stable clip id and the unavailable second with zero. Negative seeds
+    // replace the entire object contribution, so they need no approximation.
+    let base = if seed < 0 {
+        seed.wrapping_neg()
+    } else {
+        (id as i32).wrapping_mul(1913).wrapping_add(seed)
     };
-    // ExEdit's seed rules: omitted or positive stays per-object; negative shares the
-    // sequence across every object with the same seed.
-    let per_object = seed.is_none_or(|seed| seed >= 0.0);
-    let unit = deterministic_unit(
-        if per_object { object_id } else { 0 },
-        frame,
-        seed.unwrap_or(0.0),
-    );
-    Ok(vm.nat_return(function, &[Value::Float(start + (end - start) * unit)]))
+    let sample = exedit_random(base, frame);
+    let lower = i64::from(start.min(end));
+    let width = i64::from(start.max(end)) - lower + 1;
+    Ok(vm.nat_return(function, &[Value::Int(lower + i64::from(sample) % width)]))
 }
 
 /// Fails the evaluation naming the API, so the caller falls back rather than renders a
@@ -2109,20 +2105,15 @@ fn unsupported(vm: &mut Vm, function: u32, _arguments: u32) -> Result<u32, LuaEr
     Err(unsupported_error(vm, &format!("obj.{name}")))
 }
 
-/// A uniform value in 0.0..1.0 that is stable for the same inputs.
-fn deterministic_unit(object_id: i64, frame: f64, seed: f64) -> f64 {
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    for value in [object_id as u64, frame.to_bits(), seed.to_bits()] {
-        state ^= value.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        state = state.rotate_left(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    }
-    // Final avalanche, then the top bits become a fraction in [0, 1).
-    state ^= state >> 30;
-    state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    state ^= state >> 27;
-    state = state.wrapping_mul(0x94D0_49BB_1331_11EB);
-    state ^= state >> 31;
-    f64::from_bits((state >> 11) | 0x3FF0_0000_0000_0000) - 1.0
+/// Classic ExEdit mixer. Signed shifts and remainder matter for negative
+/// frames; the last arithmetic shift and XOR always clear the sign bit.
+fn exedit_random(base: i32, frame: i32) -> i32 {
+    let mix = |v: i32| v ^ (v << 7) ^ (v >> 2);
+    let state = base.wrapping_add(mix(frame));
+    let value = mix((state.wrapping_mul(73) ^ 0x137b_d137)
+        .wrapping_add(state)
+        .wrapping_add(state % 0x1c2d));
+    value ^ (value >> 16)
 }
 
 // --- host plumbing ---------------------------------------------------------
@@ -2781,6 +2772,41 @@ mod tests {
         assert_ne!(value_for(1, 0, None), value_for(1, 1, None));
         // A negative seed shares the sequence across objects, as ExEdit documents.
         assert_eq!(value_for(1, 0, Some(-5.0)), value_for(2, 0, Some(-5.0)));
+    }
+
+    #[test]
+    fn rand_matches_shared_seed_vectors_and_integer_indices() {
+        // Derived from the classic 32-bit mixer, independent of clip identity.
+        evaluate(
+            r#"
+            local expected = {25,35,72,49,59,15,87,72}
+            local directions = {-1,1}
+            for f=0,7 do
+                assert(rand(100,0,-1,f) == expected[f+1])
+                assert(obj.rand(0,100,-1,f) == expected[f+1])
+                assert(directions[rand(1,2,-1,f)] ~= nil)
+            end
+            assert(rand(0,1,-1,0) == 1 and rand(0,1,-1,1) == 0)
+            assert(rand(-3,-3) == -3)
+            assert(rand(-3.9, -3.1) == -3)
+            assert(rand(-2147483648,2147483647,-2147483648,-1) <= 2147483647)
+        "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rand_supports_integer_array_indices() {
+        let output = evaluate_script_draw(
+            "local values = {10,20,30,40}\nlocal i = obj.rand(1,4,9,0)\nassert(values[i] ~= nil)\nobj.load(\"figure\",\"円\",0xffffff,values[i])",
+            &context(),
+            &ScriptDrawBudget::default(),
+        )
+        .expect("array index rand script");
+        assert!(matches!(
+            output.draws[0].resource,
+            Some(ScriptResource::Figure { size, .. }) if (10.0..=40.0).contains(&size) && (size as i32) % 10 == 0
+        ));
     }
 
     #[test]

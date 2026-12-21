@@ -2557,8 +2557,12 @@ impl EvaluatedTransform {
     /// an invalid numeric result may leave a partial transform behind.
     pub fn with_script_animation(self, output: &crate::exo::ScriptDrawOutput) -> Self {
         let m = output.transform;
-        // Pivot and aspect are not applied, but must still be valid Lua numbers.
-        if !output.draws.is_empty() || ![m.cx, m.cy, m.cz, m.aspect].into_iter().all(f64::is_finite)
+        // Entrance scripts derive aspect from the two axes. At zero scale the
+        // ratio can be 0/0, but it cannot change the collapsed picture.
+        let valid_aspect = m.aspect.is_finite() || (m.zoom == 0.0 && m.aspect.is_nan());
+        if !output.draws.is_empty()
+            || !valid_aspect
+            || ![m.cx, m.cy, m.cz].into_iter().all(f64::is_finite)
         {
             return self;
         }
@@ -4755,6 +4759,20 @@ mod tests {
                 .evaluate(&Default::default())
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn a_collapsed_entrance_can_have_an_undefined_axis_ratio() {
+        let base = EvaluatedTransform::default();
+        let mut output = crate::exo::ScriptDrawOutput::default();
+        output.transform.zoom = 0.0;
+        output.transform.aspect = f64::NAN;
+        assert_eq!(base.with_script_animation(&output).scale_percent, 0.0);
+        output.transform.aspect = f64::INFINITY;
+        assert_eq!(base.with_script_animation(&output), base);
+        output.transform.aspect = f64::NAN;
+        output.transform.cx = f64::NAN;
+        assert_eq!(base.with_script_animation(&output), base);
     }
 
     #[test]
