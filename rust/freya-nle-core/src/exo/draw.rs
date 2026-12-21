@@ -299,6 +299,20 @@ pub struct ScriptPixels {
 }
 
 impl ScriptPixels {
+    /// A filter can remove the entire object. This is distinct from having
+    /// no decoded image yet, and must not trigger another raster request.
+    pub fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 && self.height == 0 && self.rgba.is_empty()
+    }
+
     fn valid(&self) -> bool {
         (1..=MAX_SCRIPT_DIMENSION).contains(&self.width)
             && (1..=MAX_SCRIPT_DIMENSION).contains(&self.height)
@@ -752,8 +766,11 @@ pub(crate) fn evaluate(
     layer_size: Option<(u32, u32)>,
     image: Option<Arc<ScriptPixels>>,
 ) -> Result<ScriptDrawOutput, ScriptDrawError> {
-    if image.as_ref().is_some_and(|p| !p.valid())
-        || context.pixels.as_ref().is_some_and(|p| !p.valid())
+    if image.as_ref().is_some_and(|p| !p.is_empty() && !p.valid())
+        || context
+            .pixels
+            .as_ref()
+            .is_some_and(|p| !p.is_empty() && !p.valid())
         || body.len() > MAX_SCRIPT_BODY_BYTES
         || !context.fps.is_finite()
         || context.fps <= 0.0
@@ -1007,7 +1024,10 @@ fn build_obj_table(vm: &mut Vm, context: &ScriptDrawContext<'_>, state: Gc<Table
     let state_arg = Value::Table(state);
     let load = vm.native_with(load, Box::new([state_arg]));
     let draw = vm.native_with(draw, Box::new([state_arg]));
-    let effect = vm.native_with(effect, Box::new([state_arg]));
+    let effect = vm.native_with(
+        effect,
+        Box::new([state_arg, Value::Int(context.frame.into())]),
+    );
     let setoption = vm.native_with(setoption, Box::new([state_arg]));
     let setfont = vm.native_with(setfont, Box::new([state_arg]));
     let drawpoly = vm.native_with(drawpoly, Box::new([state_arg]));
@@ -2460,6 +2480,9 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let unsupported = |vm: &mut Vm| unsupported_error(vm, &format!("obj.effect({name:?})"));
     let mapping = script_filter_mapping(&name).ok_or_else(|| unsupported(vm))?;
     let mut filter = ScriptFilter::new(mapping.effect_id).ok_or_else(|| unsupported(vm))?;
+    let Value::Int(frame) = vm.nat_upval(function, 1) else {
+        return Err(host_error(vm, "script frame lost"));
+    };
     if arguments.is_multiple_of(2) || arguments > 65 {
         return Err(host_error(
             vm,
@@ -2479,20 +2502,34 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
             },
             value => number_of(value).ok_or_else(|| unsupported(vm))?,
         };
-        if !(value as f32).is_finite() || !filter.set(mapping, &key, value) {
+        if !(value as f32).is_finite() || !filter.set(mapping, &key, value, frame as i32) {
             return Err(unsupported_error(
                 vm,
                 &format!("obj.effect({name:?}, {key:?})"),
             ));
         }
     }
+    if matches!(filter, ScriptFilter::QuarterTurns(0)) {
+        // A complete turn does not swap buffers or invalidate a live pixel view.
+        set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+        return Ok(vm.nat_return(function, &[]));
+    }
     let Value::Table(current) = field(vm, state, "resource") else {
-        // No sprite was loaded. Only an animation can target the underlying
-        // layer, and its visual pass cannot crop the layer yet.
-        if !matches!(field(vm, state, "animation"), Value::Bool(true))
-            || matches!(filter, ScriptFilter::Clip { .. })
-        {
+        if !matches!(field(vm, state, "animation"), Value::Bool(true)) {
             return Err(unsupported(vm));
+        }
+        // These operations change the object texture itself. Resume with
+        // the decoded object even when Lua never explicitly reads a pixel.
+        if matches!(
+            filter,
+            ScriptFilter::Clip { .. }
+                | ScriptFilter::Resize { .. }
+                | ScriptFilter::Expand { .. }
+                | ScriptFilter::ImageLoop { .. }
+                | ScriptFilter::QuarterTurns(_)
+                | ScriptFilter::Mirror { .. }
+        ) {
+            return Err(host_error(vm, PIXEL_REQUEST_MARKER));
         }
         if matches!(
             filter,
@@ -2513,6 +2550,12 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         table_set(vm, effects, Value::Int(count + 1), data)?;
         return Ok(vm.nat_return(function, &[]));
     };
+    set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
+    // ExEdit skips filters on an empty object; dimensions alone may also
+    // be unknown (text or a cache), so check the actual pixel resource.
+    if PixelData::from_value(field(vm, current, "pixels")).is_some_and(|p| p.image.is_empty()) {
+        return Ok(vm.nat_return(function, &[]));
+    }
     // Only the initial filter materializes the current resource. Chained
     // filters can reuse the private slot after earlier draws have consumed it.
     if read_string(vm, current, "kind").as_deref() != Some("buffer")
@@ -2532,6 +2575,32 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         && h > 0
     {
         let (width, height) = filter.dimensions(w, h);
+        if width == 0 || height == 0 {
+            let empty = PixelData::new(vm, state, ScriptPixels::empty());
+            let resource = pixel_resource(vm, empty);
+            set_table_field(vm, state, "resource", resource)?;
+            set_table_field(vm, obj, "w", Value::Int(0))?;
+            set_table_field(vm, obj, "h", Value::Int(0))?;
+            return Ok(vm.nat_return(function, &[]));
+        }
+        if let ScriptFilter::ImageLoop { count, .. } = filter {
+            let tile_width = width / count[0];
+            if tile_width != w {
+                // Classic compensates a reduced tile with its 16.16 zoom.
+                let zoom = read_number(vm, obj, "zoom").unwrap_or(1.0);
+                let fixed = (zoom * 65536.0).trunc() * f64::from(w) / f64::from(tile_width);
+                set_table_field(vm, obj, "zoom", Value::Float(fixed.trunc() / 65536.0))?;
+            }
+        }
+        // Keep the original pixels anchored. Lua can explicitly cancel the
+        // half-pixel shift by editing obj.cx/cy after the operation.
+        let shift = filter.center_shift((w, h), (width, height));
+        for (key, shift) in ["cx", "cy"].into_iter().zip(shift) {
+            if shift != 0.0 {
+                let value = read_number(vm, obj, key).unwrap_or_default() + shift;
+                set_table_field(vm, obj, key, Value::Float(value))?;
+            }
+        }
         set_table_field(vm, obj, "w", Value::Int(width.into()))?;
         set_table_field(vm, obj, "h", Value::Int(height.into()))?;
         set_table_field(vm, buffer, "width", Value::Int(width.into()))?;
@@ -2541,7 +2610,6 @@ fn effect(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
         }
     }
     set_table_field(vm, state, "resource", resource)?;
-    set_table_field(vm, state, "named_effects", Value::Int(named + 1))?;
     Ok(vm.nat_return(function, &[]))
 }
 
@@ -2578,12 +2646,17 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             };
             set_table_field_str(vm, state, "blend", &blend)?;
         }
-        b"drawtarget" => {
+        b"drawtarget" | b"dst" => {
             let target = string_arg(vm, function, arguments, 1).ok_or_else(|| {
                 host_error(vm, "obj.setoption(\"drawtarget\") expects a target name")
             })?;
-            set_table_field_str(vm, state, "drawtarget", &target)?;
-            if matches!(target.as_str(), "temp" | "tempbuffer") && arguments > 2 {
+            let target = match target.as_str() {
+                "temp" | "tempbuffer" | "tmp" => "tempbuffer",
+                "frame" | "framebuffer" | "frm" => "frame",
+                _ => return Ok(0),
+            };
+            set_table_field_str(vm, state, "drawtarget", target)?;
+            if target == "tempbuffer" && arguments > 2 {
                 let [w, h] = [2, 3].map(|i| {
                     (number_arg(vm, function, arguments, i).unwrap_or_default() as i64)
                         .min(MAX_SCRIPT_DIMENSION)
@@ -2608,7 +2681,7 @@ fn setoption(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError
             }
         }
         _ => {
-            // Other options (billboard, antialias, dst, …) are recorded for the caller;
+            // Other options (billboard, antialias, …) are recorded for the caller;
             // drawing does not act on them yet.
             let options = match field(vm, state, "options") {
                 Value::Table(options) => options,
@@ -2882,7 +2955,7 @@ fn read_blend(vm: &mut Vm, table: Gc<Table>, target: ScriptDrawTarget) -> Script
 
 fn read_target(vm: &mut Vm, table: Gc<Table>) -> ScriptDrawTarget {
     match read_string(vm, table, "drawtarget").as_deref() {
-        Some("temp") | Some("tempbuffer") => ScriptDrawTarget::Temp,
+        Some("tempbuffer") => ScriptDrawTarget::Temp,
         _ => ScriptDrawTarget::Frame,
     }
 }
@@ -3276,6 +3349,33 @@ mod tests {
     }
 
     #[test]
+    fn dst_and_drawtarget_share_the_sized_canvas_and_frame_aliases() {
+        for (key, temp, frame) in [
+            ("dst", "tmp", "frm"),
+            ("drawtarget", "tmp", "framebuffer"),
+            ("dst", "tempbuffer", "frm"),
+        ] {
+            let output = evaluate(&format!(
+                "setoption('{key}','{temp}',7,9); load('figure','circle'); draw(); \
+                 setoption('{key}','unknown'); draw(); load('tempbuffer'); \
+                 assert(obj.w==7 and obj.h==9); setoption('{key}','{frame}'); draw()"
+            ))
+            .unwrap();
+            assert_eq!(output.draws.len(), 3);
+            assert_eq!(output.draws[0].target, ScriptDrawTarget::Temp);
+            assert_eq!(output.draws[1].target, ScriptDrawTarget::Temp);
+            assert_eq!(output.draws[2].target, ScriptDrawTarget::Frame);
+            assert!(matches!(
+                output.buffer_ops[0].transfer,
+                ScriptBufferTransfer::ClearTemp {
+                    width: 7,
+                    height: 9
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn setoption_blend_and_drawtarget_are_recorded_per_draw() {
         let output = evaluate(
             r#"
@@ -3370,6 +3470,96 @@ mod tests {
     }
 
     #[test]
+    fn image_loop_uses_host_frames_and_fits_whole_tiles_with_zoom_compensation() {
+        let output = evaluate_script_draw(
+            "load('figure','square',0,4); obj.frame=900; effect('Image loop'); \
+             assert(obj.w==8 and obj.h==8); \
+             effect('图像拼贴','横向数',2.9,'纵向数',0,'速度X',1.5,'速度Y',-0.5,'物件独立',0); \
+             assert(obj.w==16 and obj.h==8 and obj.zoom==1); \
+             effect('画像ループ','横回数',4,'縦回数',5,'speedX',-1001); \
+             assert(obj.w==64 and obj.h==40 and obj.cx==0 and obj.cy==0)",
+            &ScriptDrawContext {
+                frame: 3,
+                ..context()
+            },
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(output.buffer_ops.len(), 4);
+        for (op, (count, offset)) in output.buffer_ops[1..].iter().zip([
+            ([1, 1], [0, 0]),
+            ([2, 1], [4, -1]),
+            ([4, 5], [-3000, 0]),
+        ]) {
+            assert_eq!(
+                op.transfer,
+                ScriptBufferTransfer::FilterObject(ScriptFilter::ImageLoop { count, offset })
+            );
+        }
+        evaluate("load('figure','circle',0,32); obj.zoom=0.5; effect('图像拼贴','横向数',401); assert(obj.w==8000 and obj.h==20 and obj.zoom==104857/65536)").unwrap();
+        let filter = ScriptFilter::ImageLoop {
+            count: [2, 400],
+            offset: [0, 0],
+        };
+        assert_eq!(filter.dimensions(150, 100), (60, 8000));
+        assert_eq!(filter.dimensions(1, 300), (2, 8000));
+        assert_eq!(filter.dimensions(0, 100), (0, 0));
+        assert!(matches!(
+            evaluate("load('figure','circle'); effect('图像拼贴','物件独立',1)"),
+            Err(ScriptDrawError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn mirror_uses_the_adjusted_edge_and_optional_center_compensation() {
+        let output = evaluate(
+            "load('figure','square',0,4); effect('镜像','界限调整',-2); \
+             assert(obj.w==8 and obj.h==12 and obj.cy==-2 and obj.cx==0); \
+             effect('ミラー','type',2,'境界調整',1); \
+             assert(obj.w==18 and obj.h==12 and obj.cx==5 and obj.cy==-2); \
+             effect('镜像','type',0,'中心点实时变化',1,'淡化',501,'透明度',32.5); \
+             assert(obj.w==18 and obj.h==24 and obj.cx==5 and obj.cy==-2)",
+        )
+        .unwrap();
+        assert!(matches!(
+            output.buffer_ops.last().unwrap().transfer,
+            ScriptBufferTransfer::FilterObject(ScriptFilter::Mirror {
+                direction: 0,
+                move_center: true,
+                transparency: 325,
+                fade: 5000,
+                ..
+            })
+        ));
+        evaluate("load('figure','square',0,2); effect('Mirror','boundary',-4); assert(obj.w==0 and obj.h==0 and obj.cy==0)").unwrap();
+        evaluate("load('figure','square',0,2000); effect('Mirror','boundary',2000); assert(obj.h==8192 and obj.cy==-2096)").unwrap();
+        evaluate("load('figure','square',0,2500); effect('Mirror','boundary',-2000); assert(obj.h==5000 and obj.cy==0)").unwrap();
+    }
+
+    #[test]
+    fn resize_rounds_each_percentage_and_truncates_pixel_tracks() {
+        let output = evaluate(
+            "load('figure','circle',0,5); effect('尺寸调整','缩放率',50); assert(obj.w==5 and obj.h==5); \
+             effect('リサイズ','拡大率',50,'X',200,'Y',100); assert(obj.w==6 and obj.h==3); \
+             effect('Resize','scale',10,'pixels',1,'Y',3.75,'X',8.5,'nearest',true); assert(obj.w==8 and obj.h==3)",
+        ).unwrap();
+        assert!(matches!(
+            output.buffer_ops.last().unwrap().transfer,
+            ScriptBufferTransfer::FilterObject(ScriptFilter::Resize {
+                nearest: true,
+                pixels: true,
+                ..
+            })
+        ));
+        for body in ["effect('尺寸调整','X',50)", "effect('裁剪遮罩','上',2)"] {
+            assert!(matches!(
+                evaluate_script_animation(body, &context(), &Default::default()),
+                Err(ScriptDrawError::NeedsPixels { resource: None, .. })
+            ));
+        }
+    }
+
+    #[test]
     fn named_filters_need_a_resource_and_valid_parameters() {
         let output = evaluate("obj.effect()").unwrap();
         assert_eq!(output.effects, [ScriptEffectCall::ContinueStack]);
@@ -3382,6 +3572,8 @@ mod tests {
             "effect('Blur','size',0/0)",
             "effect('反转','上下翻转','yes')",
             "effect('反转','unknown',1)",
+            "effect('镜像','type',4)",
+            "effect('Mirror','type',-1)",
             "effect('渐变','blend',10)",
             "effect('渐变','type',2)",
             "effect('渐变','blend',0.5)",

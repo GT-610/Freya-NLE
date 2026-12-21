@@ -14,12 +14,13 @@ use std::sync::Arc;
 
 /// The caller retains the original frame and GPU passes until the whole
 /// prefix succeeds. In particular a failed retry must not publish its writes.
+/// `Ok(None)` means the prefix intentionally removed all pixels of the object.
 pub fn rasterize_animation(
     plan: &AnimationRasterPlan,
     frame: &VideoFrame,
     logical_size: Option<(u32, u32)>,
     text: &TextRasterizer,
-) -> Result<(VideoFrame, EvaluatedTransform), String> {
+) -> Result<Option<(VideoFrame, EvaluatedTransform)>, String> {
     let (w, h) = logical_size.unwrap_or((frame.width, frame.height));
     let max = freya_nle_core::exo::MAX_SCRIPT_DIMENSION as u32;
     if w == 0
@@ -69,6 +70,11 @@ pub fn rasterize_animation(
             delta = delta
                 .checked_script_animation(&mutation)
                 .ok_or("invalid animation transform")?;
+            delta.pivot_x += output.transform.cx as f32;
+            delta.pivot_y += output.transform.cy as f32;
+            if !delta.pivot_x.is_finite() || !delta.pivot_y.is_finite() {
+                return Err("invalid animation centre".into());
+            }
         }
         // Avoid premultiplying and rounding the untouched pixels of a direct
         // write, especially low-alpha colours and hidden RGB at alpha zero.
@@ -80,18 +86,26 @@ pub fn rasterize_animation(
         }
         let map = match implicit {
             Some(draw) => match draw.resource {
-                Some(ScriptResource::Buffer { name }) => render_sequence(
-                    &output.draws,
-                    &output.buffer_ops,
-                    remaining,
-                    screen,
-                    text,
-                    frame.timestamp_seconds,
-                )
-                .map_err(|e| e.to_string())?
-                .buffers
-                .remove(&name)
-                .ok_or("animation buffer has no image")?,
+                Some(ScriptResource::Buffer { name }) => {
+                    let mut rendered = render_sequence(
+                        &output.draws,
+                        &output.buffer_ops,
+                        remaining,
+                        screen,
+                        text,
+                        frame.timestamp_seconds,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let Some(map) = rendered
+                        .buffers
+                        .remove(&name)
+                        .ok_or("animation buffer has no image")?
+                    else {
+                        image = Arc::new(ScriptPixels::empty());
+                        continue;
+                    };
+                    map
+                }
                 Some(resource) => resource_pixmap(
                     &resource,
                     text,
@@ -124,7 +138,10 @@ pub fn rasterize_animation(
         });
     }
     let image = Arc::unwrap_or_clone(image);
-    Ok((
+    if image.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((
         VideoFrame {
             width: image.width as u32,
             height: image.height as u32,
@@ -132,7 +149,7 @@ pub fn rasterize_animation(
             timestamp_seconds: frame.timestamp_seconds,
         },
         plan.transform_delta(delta),
-    ))
+    )))
 }
 
 fn evaluate(

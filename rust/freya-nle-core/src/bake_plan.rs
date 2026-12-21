@@ -3055,7 +3055,14 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
                 ("blur".into(), Value::from(blur)),
             ]),
         ),
-        ScriptFilter::Clip { .. } => unreachable!("layer filters cannot crop the image"),
+        ScriptFilter::Clip { .. }
+        | ScriptFilter::Resize { .. }
+        | ScriptFilter::Expand { .. }
+        | ScriptFilter::ImageLoop { .. }
+        | ScriptFilter::Mirror { .. }
+        | ScriptFilter::QuarterTurns(_) => {
+            unreachable!("image geometry filters run on the decoded object")
+        }
     };
     EvaluatedEffect {
         effect_index,

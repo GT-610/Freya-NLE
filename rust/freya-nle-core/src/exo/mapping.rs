@@ -606,12 +606,12 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "image_loop",
-        aliases: &["图像拼贴", "イメージループ", "Image loop"],
+        aliases: &["图像拼贴", "画像ループ", "イメージループ", "Image loop"],
         tracks: &[
-            track(&["横向数", "横"], "countX", 1.0),
-            track(&["纵向数", "縦"], "countY", 1.0),
-            track(&["速度X", "速度X"], "intervalX", 1.0),
-            track(&["速度Y", "速度Y"], "intervalY", 1.0),
+            track(&["横向数", "横回数", "横"], "countX", 1.0),
+            track(&["纵向数", "縦回数", "縦"], "countY", 1.0),
+            track(&["速度X"], "intervalX", 1.0),
+            track(&["速度Y"], "intervalY", 1.0),
         ],
         colors: &[],
         integers: &[],

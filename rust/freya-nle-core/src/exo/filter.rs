@@ -29,8 +29,38 @@ const RGB_SPLIT: FilterMapping = FilterMapping {
     flags: &[],
 };
 
+const ROTATION: FilterMapping = FilterMapping {
+    effect_id: "aviutl_rotation",
+    aliases: &["直角旋转", "ローテーション", "Rotation"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[],
+};
+
+const EXPAND: FilterMapping = FilterMapping {
+    effect_id: "aviutl_expand",
+    aliases: &["区域扩展", "領域拡張", "Area expansion"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[(&["填充", "塗りつぶし"], "fill")],
+};
+
+const RESIZE: FilterMapping = FilterMapping {
+    effect_id: "aviutl_resize",
+    aliases: &["尺寸调整", "リサイズ", "Resize"],
+    tracks: &[],
+    colors: &[],
+    integers: &[],
+    flags: &[
+        (&["无插值", "无插补", "補間なし"], "nearest"),
+        (&["顶点数指定尺寸", "ドット数でサイズ指定"], "pixels"),
+    ],
+};
+
 pub(super) fn script_filter_mapping(name: &str) -> Option<&'static FilterMapping> {
-    [&INVERT, &RGB_SPLIT]
+    [&INVERT, &RGB_SPLIT, &RESIZE, &EXPAND, &ROTATION]
         .into_iter()
         .find(|mapping| mapping.aliases.contains(&name))
         .or_else(|| filter_mapping(name))
@@ -125,6 +155,35 @@ impl ScriptColorCorrection {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScriptFilter {
+    /// Clockwise quarter turns, normalized to 0..=3.
+    QuarterTurns(u8),
+    ImageLoop {
+        count: [u32; 2],
+        /// Source origin at the current frame, in whole pixels before wrapping.
+        offset: [i32; 2],
+    },
+    Mirror {
+        /// Reflection above, below, left or right, in that order.
+        direction: u8,
+        boundary: i32,
+        /// Both tracks use tenths of a percent.
+        transparency: u32,
+        fade: u32,
+        move_center: bool,
+    },
+    Expand {
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+        fill: bool,
+    },
+    Resize {
+        /// Overall scale, X and Y in hundredths of a percent (or pixel).
+        tracks: [u32; 3],
+        pixels: bool,
+        nearest: bool,
+    },
     RgbSplit(ScriptRgbSplit),
     DirectionalBlur {
         radius: u32,
@@ -176,6 +235,30 @@ pub enum ScriptFilter {
 impl ScriptFilter {
     pub(super) fn new(id: &str) -> Option<Self> {
         Some(match id {
+            "aviutl_rotation" => Self::QuarterTurns(0),
+            "image_loop" => Self::ImageLoop {
+                count: [1, 1],
+                offset: [0, 0],
+            },
+            "mirror" => Self::Mirror {
+                direction: 1,
+                boundary: 0,
+                transparency: 0,
+                fade: 0,
+                move_center: false,
+            },
+            "aviutl_expand" => Self::Expand {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+                fill: false,
+            },
+            "aviutl_resize" => Self::Resize {
+                tracks: [10_000; 3],
+                pixels: false,
+                nearest: false,
+            },
             "aviutl_rgb_split" => Self::RgbSplit(ScriptRgbSplit {
                 distance: 5,
                 angle: 0.0,
@@ -245,7 +328,13 @@ impl ScriptFilter {
         })
     }
 
-    pub(super) fn set(&mut self, mapping: &FilterMapping, key: &str, value: f64) -> bool {
+    pub(super) fn set(
+        &mut self,
+        mapping: &FilterMapping,
+        key: &str,
+        value: f64,
+        frame: i32,
+    ) -> bool {
         let param = mapping
             .tracks
             .iter()
@@ -267,6 +356,59 @@ impl ScriptFilter {
             })
             .unwrap_or(key);
         match (self, param) {
+            (Self::QuarterTurns(turns), "90度旋转" | "90度回転" | "turns") => {
+                *turns = (value.clamp(-4.0, 4.0) as i8).rem_euclid(4) as u8;
+            }
+            (Self::ImageLoop { count, .. }, "countX" | "countY") => {
+                count[usize::from(param == "countY")] = value.clamp(1.0, 400.0) as u32;
+            }
+            (Self::ImageLoop { offset, .. }, "intervalX" | "intervalY" | "speedX" | "speedY") => {
+                // Classic accumulates tenths over frames before truncating, even
+                // for negative speeds. The 32-bit multiply wraps on long clips.
+                let speed = (value.clamp(-1000.0, 1000.0) * 10.0) as i32;
+                offset[usize::from(param.ends_with('Y'))] = speed.wrapping_mul(frame) / 10;
+            }
+            // Independent copies run the downstream stack once per tile, not
+            // once on the combined texture. Do not approximate that as a loop.
+            (Self::ImageLoop { .. }, "物件独立" | "個別オブジェクト" | "independent") =>
+            {
+                return value == 0.0;
+            }
+            (Self::Mirror { direction, .. }, "type")
+                if value.fract() == 0.0 && (0.0..=3.0).contains(&value) =>
+            {
+                *direction = value as u8;
+            }
+            (Self::Mirror { boundary, .. }, "界限调整" | "境界調整" | "boundary") => {
+                *boundary = value.clamp(-2000.0, 2000.0) as i32;
+            }
+            (Self::Mirror { transparency, .. }, "transparency") => {
+                *transparency = (value.clamp(0.0, 100.0) * 10.0) as u32;
+            }
+            (Self::Mirror { fade, .. }, "decay" | "減衰" | "fade") => {
+                *fade = (value.clamp(0.0, 500.0) * 10.0) as u32;
+            }
+            (
+                Self::Mirror { move_center, .. },
+                "中心点实时变化" | "中心の位置を変更" | "moveCenter",
+            ) => {
+                *move_center = value != 0.0;
+            }
+            (Self::Expand { left, .. }, "左" | "left") => *left = (value as u32).min(4000),
+            (Self::Expand { top, .. }, "上" | "top") => *top = (value as u32).min(4000),
+            (Self::Expand { right, .. }, "右" | "right") => *right = (value as u32).min(4000),
+            (Self::Expand { bottom, .. }, "下" | "bottom") => *bottom = (value as u32).min(4000),
+            (Self::Expand { fill, .. }, "fill") => *fill = value != 0.0,
+            (Self::Resize { tracks, .. }, "缩放率" | "拡大率" | "scale" | "X" | "Y") => {
+                let i = match param {
+                    "X" => 1,
+                    "Y" => 2,
+                    _ => 0,
+                };
+                tracks[i] = (value.clamp(0.0, 5000.0) * 100.0).round() as u32;
+            }
+            (Self::Resize { pixels, .. }, "pixels") => *pixels = value != 0.0,
+            (Self::Resize { nearest, .. }, "nearest") => *nearest = value != 0.0,
             (Self::RgbSplit(s), "偏移度" | "偏移量" | "ずれ幅" | "offset") => {
                 s.distance = value.clamp(0.0, 2000.0) as u32
             }
@@ -383,9 +525,132 @@ impl ScriptFilter {
         [s, -c].map(|v| if v.abs() < 1e-6 { 0.0 } else { v })
     }
 
+    /// Reserve space for the leading margin first, then the trailing margin.
+    pub fn expansion(size: u32, before: u32, after: u32) -> (u32, u32) {
+        let space = (super::MAX_SCRIPT_DIMENSION as u32).saturating_sub(size);
+        let before = before.min(space);
+        (before, after.min(space - before))
+    }
+
+    /// Classic checks whether the unadjusted axis can double before cropping.
+    /// A mirror with no room is skipped, even with a negative boundary.
+    pub fn mirror_fits(direction: u8, width: u32, height: u32) -> bool {
+        let size = if direction < 2 { height } else { width };
+        size <= super::MAX_SCRIPT_DIMENSION as u32 / 2
+    }
+
+    /// Displacement of the old image centre in the new canvas, in pixels.
+    pub(super) fn center_shift(self, (width, height): (u32, u32), (w, h): (u32, u32)) -> [f64; 2] {
+        if w == 0 || h == 0 {
+            return [0.0; 2];
+        }
+        let diff = |a: u32, b: u32| (f64::from(a) - f64::from(b)) * 0.5;
+        match self {
+            Self::Mirror {
+                direction,
+                move_center: false,
+                ..
+            } => {
+                let sign = if direction.is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                [sign * diff(w, width), sign * diff(h, height)]
+            }
+            Self::Expand {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => {
+                let (l, r) = Self::expansion(width, left, right);
+                let (t, b) = Self::expansion(height, top, bottom);
+                [diff(l, r), diff(t, b)]
+            }
+            Self::Clip {
+                left,
+                top,
+                right,
+                bottom,
+            } => [diff(right, left), diff(bottom, top)],
+            _ => [0.0; 2],
+        }
+    }
+
     /// Known image sizes must change before Lua reads obj.w/obj.h again.
     pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::QuarterTurns(1 | 3) => (height, width),
+            Self::ImageLoop { count, .. } => {
+                if width == 0 || height == 0 {
+                    return (0, 0);
+                }
+                // Fit a whole number of copies. The limiting axis determines
+                // the size of one tile; round the other down, never to zero.
+                let [nx, ny] = count.map(|n| n.clamp(1, 400));
+                let max = super::MAX_SCRIPT_DIMENSION as u32;
+                let mut w = width.min(max / nx);
+                let mut h = height.min(max / ny);
+                let by_width = u64::from(w) * u64::from(height);
+                let by_height = u64::from(h) * u64::from(width);
+                if by_width > by_height {
+                    w = (by_height / u64::from(height)).max(1) as u32;
+                } else {
+                    h = (by_width / u64::from(width)).max(1) as u32;
+                }
+                (w * nx, h * ny)
+            }
+            Self::Mirror {
+                direction,
+                boundary,
+                ..
+            } => {
+                if !Self::mirror_fits(direction, width, height) {
+                    return (width, height);
+                }
+                let size = if direction < 2 { height } else { width };
+                let limit = super::MAX_SCRIPT_DIMENSION as u32 / 2;
+                let half = size.saturating_add_signed(boundary).min(limit);
+                if half == 0 {
+                    (0, 0)
+                } else if direction < 2 {
+                    (width, half * 2)
+                } else {
+                    (half * 2, height)
+                }
+            }
+            Self::Expand {
+                left,
+                top,
+                right,
+                bottom,
+                ..
+            } => {
+                let (l, r) = Self::expansion(width, left, right);
+                let (t, b) = Self::expansion(height, top, bottom);
+                (width + l + r, height + t + b)
+            }
+            Self::Resize {
+                tracks: [scale, x, y],
+                pixels,
+                ..
+            } => {
+                if pixels {
+                    return (x / 100, y / 100);
+                }
+                // ExEdit rounds each axis twice: once after the common scale
+                // and again after the axis-specific percentage.
+                let scaled = |size: u32, rate: u32| {
+                    ((u64::from(size) * u64::from(rate) + 5000) / 10_000).min(u64::from(u32::MAX))
+                        as u32
+                };
+                (
+                    scaled(scaled(width, scale), x),
+                    scaled(scaled(height, scale), y),
+                )
+            }
             Self::RgbSplit(split) => {
                 let [x, y] = split.displacement().map(i32::unsigned_abs);
                 (width.saturating_add(2 * x), height.saturating_add(2 * y))

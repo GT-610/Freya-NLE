@@ -794,11 +794,16 @@ fn decode_scene(
                             _ => None,
                         };
                         match freya_nle_render::rasterize_animation(plan, &frame, size, text) {
-                            Ok((next, delta)) if *passes <= effects.len() => {
+                            Ok(None) => continue,
+                            Ok(Some((next, delta))) if *passes <= effects.len() => {
                                 frame = Arc::new(next);
                                 effects.drain(..*passes);
-                                transform.x += delta.x;
-                                transform.y += delta.y;
+                                // LayerTransform adds the pivot back after rotation.
+                                // ExEdit's image centre instead maps to the draw origin.
+                                transform.x += delta.x - delta.pivot_x;
+                                transform.y += delta.y - delta.pivot_y;
+                                transform.pivot_x += delta.pivot_x;
+                                transform.pivot_y += delta.pivot_y;
                                 transform.z += delta.z;
                                 transform.rotation_x_degrees += delta.rotation_x;
                                 transform.rotation_y_degrees += delta.rotation_y;
@@ -1061,6 +1066,158 @@ mod tests {
     }
 
     #[test]
+    fn empty_animation_objects_disappear_without_restoring_the_unfiltered_source() {
+        for body in [
+            "effect('镜像','界限调整',-6)",
+            "effect('Clipping','left',8)",
+            "effect('Resize','Y',0)",
+            "copybuffer('cache:src','obj'); copybuffer('obj','cache:src'); effect('Clipping','top',6)",
+            "effect('Resize','X',0); copybuffer('cache:empty','obj'); copybuffer('obj','cache:empty'); local w,h=getpixel(); assert(w==0 and h==0)",
+        ] {
+            let scene = animation_scene(&[body, "effect('Invert','alpha',1)"]);
+            let mut errors = Vec::new();
+            let result = decode_scene(
+                scene,
+                &mut HashMap::new(),
+                &mut ImageCache::default(),
+                &mut HashMap::new(),
+                &TextRasterizer::new(),
+                &mut errors,
+            );
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+            assert!(result.layers.is_empty(), "{body}");
+        }
+        let mut errors = Vec::new();
+        let scene = animation_scene(&["copybuffer('obj','cache:absent')"]);
+        let layer = decode_animation(scene, &mut errors);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("buffer has no image"));
+        assert!(matches!(layer.content, DecodedContent::Frame(_)));
+    }
+
+    #[test]
+    fn later_scripts_can_read_and_replace_an_empty_object() {
+        let scene = animation_scene(&[
+            "effect('Resize','X',0); assert(obj.w==0 and obj.h==0); effect('Blur','size',1); local w,h=getpixel(); assert(w==0 and h==0)",
+            "local p,w,h=getpixeldata(); assert(#p==0 and w==0 and h==0 and obj.w==0 and obj.h==0); putpixel(0,0,0xff0000,1); local c,a=getpixel(0,0); assert(c==0 and a==0); load('figure','square',0x00ff00,2)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (4, 4));
+        assert_eq!(frame.rgba.as_chunks::<4>().0[5], [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn animation_image_loop_repeats_the_scrolling_object_not_the_scene() {
+        let scene = animation_scene(&[
+            "putpixel(1,1,0x00ff00,1); effect('图像拼贴','横向数',2,'纵向数',3,'速度X',1.5,'速度Y',-0.5); \
+             assert(obj.w==16 and obj.h==18 and getpixel(13,14)==0x00ff00)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.x, layer.transform.y), (10.0, 0.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (16, 18));
+        for (i, pixel) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let green = i % 8 == 5 && i / 16 % 6 == 2;
+            assert_eq!(
+                *pixel,
+                if green {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn animation_mirror_anchors_the_original_and_exposes_the_faded_copy() {
+        let scene = animation_scene(&[
+            "putpixel(1,4,0x00ff00,1); effect('镜像','界限调整',-1,'透明度',50,'淡化',300); assert(obj.h==10 and obj.cy==-2); local r,g,b,a=getpixel(1,5,'rgb'); assert(g==255 and a==128)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((layer.transform.y, layer.transform.pivot_y), (2.0, -2.0));
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (8, 10));
+        let pixels = frame.rgba.as_chunks::<4>().0;
+        assert_eq!(pixels[4 * 8 + 1], [0, 255, 0, 255]);
+        assert_eq!(pixels[5 * 8 + 1], [0, 255, 0, 128]);
+        assert_eq!(pixels[6 * 8 + 1], [255, 0, 0, 96]);
+        assert_eq!(pixels[9 * 8 + 1], [0; 4]);
+    }
+
+    #[test]
+    fn animation_quarter_turns_update_dimensions_and_keep_the_pivot() {
+        for (turns, x, y, w, h) in [
+            (-4, 1, 2, 8, 6),
+            (-3, 3, 1, 6, 8),
+            (-2, 6, 3, 8, 6),
+            (-1, 2, 6, 6, 8),
+            (0, 1, 2, 8, 6),
+            (1, 3, 1, 6, 8),
+            (2, 6, 3, 8, 6),
+            (3, 2, 6, 6, 8),
+            (4, 1, 2, 8, 6),
+        ] {
+            let scene = animation_scene(&[
+                "putpixel(1,2,0x00ff00,1)",
+                &format!(
+                    "obj.cx=1.5; obj.cy=-2; effect('ローテーション','90度回転',{turns}); assert(obj.w=={w} and obj.h=={h} and obj.cx==1.5 and obj.cy==-2); assert(getpixel({x},{y})==0x00ff00)"
+                ),
+            ]);
+            let mut errors = Vec::new();
+            let layer = decode_animation(scene, &mut errors);
+            assert!(errors.is_empty(), "turns={turns}: {errors:?}");
+            let DecodedContent::Frame(frame) = layer.content else {
+                unreachable!()
+            };
+            assert_eq!((frame.width, frame.height), (w, h));
+            let i = ((y * w + x) * 4) as usize;
+            assert_eq!(&frame.rgba[i..i + 4], &[0, 255, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn animation_resize_and_crop_change_the_object_before_implicit_drawing() {
+        let scene = animation_scene(&[
+            "effect('裁剪遮罩','左',2,'下',2); assert(obj.w==6 and obj.h==4); effect('尺寸调整','X',50,'无插补',1)",
+            "local w,h=getpixel(); assert(w==3 and h==4); putpixel(1,2,0x00ff00,1)",
+            "effect('尺寸调整','X',6,'Y',8,'顶点数指定尺寸',1,'无插值',1)",
+        ]);
+        let mut errors = Vec::new();
+        let layer = decode_animation(scene, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(layer.effects.is_empty());
+        let DecodedContent::Frame(frame) = layer.content else {
+            unreachable!()
+        };
+        assert_eq!((frame.width, frame.height), (6, 8));
+        for (i, &pixel) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+            let green = (2..4).contains(&(i % 6)) && (4..6).contains(&(i / 6));
+            assert_eq!(
+                pixel,
+                if green {
+                    [0, 255, 0, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            );
+        }
+    }
+
+    #[test]
     fn animation_pixels_retry_after_a_filter_and_preserve_draw_snapshots() {
         let scene = animation_scene(&[
             "effect('Monochrome','color',0x0000ff,'preserveLuma',false); assert(getpixel(4,3)==0x0000ff); draw(-5,0); putpixel(4,3,0x00ff00,1); draw(5,0)",
@@ -1161,6 +1318,19 @@ mod tests {
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&painted[center..center + 4], &[255, 0, 0, 255]);
         assert_eq!(render("", ""), original);
+        let tiled = render(
+            "putpixel(3,4,0xff0000,1)",
+            "effect('Image loop','countX',2,'countY',2)",
+        );
+        for (x, y) in [(3, 4), (19, 4), (3, 20), (19, 20)] {
+            let i = (y * 32 + x) * 4;
+            assert_eq!(&tiled[i..i + 4], &[255, 0, 0, 255]);
+        }
+        let mirrored = render("putpixel(3,4,0xff0000,1)", "effect('镜像','界限调整',-8)");
+        for y in [12, 19] {
+            let i = (y * 32 + 11) * 4;
+            assert_eq!(&mirrored[i..i + 4], &[255, 0, 0, 255]);
+        }
         // The same calls on the CPU sprite and on the layer must see the
         // filtered object, not the result of blending previous draws.
         for mode in 0..=9 {
@@ -1190,6 +1360,30 @@ mod tests {
         // high enough threshold to leave the synthetic circle visible.
         if let Some(root) = std::env::var_os("AVIUTL_SAMPLES") {
             use freya_nle_core::exo::{ScriptFile, ScriptFormat, TextEncoding};
+            let plaid = std::path::Path::new(&root).join("script/过时效果/@自定义物件.obj");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(plaid).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let entry = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "格子花呢")
+                .unwrap();
+            let body = format!(
+                "obj.track0=2; obj.track1=2; local col0,col1=0x8080ff,0xffffff;\n{}\nassert(obj.w==208 and obj.h==208); obj.zoom=1/13",
+                entry.source(&source).unwrap()
+            );
+            let plaid = render(&body, "");
+            let pixel = |x: usize, y: usize| plaid.as_chunks::<4>().0[(y + 8) * 32 + x + 8];
+            for y in 0..8 {
+                for x in 0..8 {
+                    assert_eq!(pixel(x, y), pixel(x + 8, y));
+                    assert_eq!(pixel(x, y), pixel(x, y + 8));
+                }
+            }
+            assert!(pixel(2, 5)[0] > pixel(6, 1)[0]);
             let tiles = std::path::Path::new(&root).join("script/[Auls]/@Auls动画效果.anm");
             let (script, source) = ScriptFile::parse_with_classic_encoding(
                 &std::fs::read(tiles).unwrap(),
@@ -1209,6 +1403,72 @@ mod tests {
             let red = |x: usize| flipped[((8 + 5) * 32 + 8 + x) * 4];
             assert_eq!(red(5), 255);
             assert!(red(2) < 100);
+            let expand = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "裁剪&区域扩展")
+                .unwrap();
+            for (change_center, x) in [(false, 8usize), (true, 10)] {
+                let body = format!(
+                    "obj.track0=0; obj.track1=0; obj.track2=2; obj.track3=-2; obj.check0={change_center}; local draw=1;\n{}",
+                    expand.source(&source).unwrap()
+                );
+                let frame = render("putpixel(0,5,0xff0000,1)", &body);
+                let red = |x: usize| frame[(13 * 32 + x) * 4];
+                assert_eq!(red(x - 2), 255);
+                assert_eq!(red(x), 255);
+                assert!(red(x + 1) < 100);
+            }
+            let mosaic = script
+                .entries
+                .iter()
+                .find(|entry| entry.name == "块数指定马赛克")
+                .unwrap();
+            let body = format!(
+                "obj.track0=2; obj.track1=2; obj.check0=true;\n{}",
+                mosaic.source(&source).unwrap()
+            );
+            let blocks = render(
+                "for y=0,7 do for x=0,7 do putpixel(x,y,0xff0000,1) end end",
+                &body,
+            );
+            let channel = |x: usize, y: usize| blocks[((8 + y) * 32 + 8 + x) * 4];
+            assert_eq!(channel(0, 0), channel(7, 7));
+            assert!(channel(7, 7) > channel(8, 7));
+            // The vertical mode rotates the object, samples it in strips on a
+            // wider tempbuffer and rotates it back. The left strip moves down.
+            let raster = std::path::Path::new(&root).join("script/[ティム]/块光栅.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(raster).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=8; obj.track1=2; obj.track2=32; obj.track3=0; obj.check0=true;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            let shifted = render("putpixel(2,5,0xff0000,1)", &body);
+            let red = |y: usize| shifted[((8 + y) * 32 + 10) * 4];
+            assert_eq!(red(7), 255);
+            assert!(red(5) < 100);
+            let arrow = std::path::Path::new(&root).join("script/基础预设/环状箭头.anm");
+            let (script, source) = ScriptFile::parse_with_classic_encoding(
+                &std::fs::read(arrow).unwrap(),
+                ScriptFormat::Classic,
+                Some(TextEncoding::Gbk),
+            );
+            let body = format!(
+                "obj.track0=12; obj.track1=2; obj.track2=4; obj.track3=260; local col,fig,jgh,syh,cc,siri=0xffff00,'三角形',0,0,0,0;\n{}",
+                script.entries[0].source(&source).unwrap()
+            );
+            let arrow = render("", &body);
+            assert!(
+                arrow
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] > 200 && p[1] > 200 && p[2] == 0)
+            );
             for name in [
                 "MBL flare风",
                 "MBL flare风 ver2",
