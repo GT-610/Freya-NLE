@@ -4,6 +4,15 @@ All notable changes to Freya NLE are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+0.9 runs ExEdit's own scripts. A custom object or animation effect whose Lua the
+configured AviUtl package carries now evaluates its own code every frame instead
+of importing as a read-only placeholder, and the draws it emits are composited
+under the object's transform and effect stack. Scripts reach the pixels, the
+timeline audio and local movie frames through the same sandbox the `.tra` motions
+proved, so a large part of the classic corpus produces a picture.
+
 ### Added
 - ExEdit scripts run. A `.exo` object whose own filter is カスタムオブジェクト /
   自定义物件 imports as a running script clip. アニメーション効果 filters also
@@ -116,6 +125,11 @@ All notable changes to Freya NLE are documented in this file.
   unsupported context (such as a midpoint chain), or exhausted budget falls
   back to native interpolation and preserves the original motion data.
   No AviUtl files are written.
+
+### Fixed
+- An export stops on the first frame whose animation cannot be replayed instead
+  of encoding that frame with the animation missing and reporting success.
+  Preview keeps showing the warning and the layer as it is.
 
 ### Known issues
 
