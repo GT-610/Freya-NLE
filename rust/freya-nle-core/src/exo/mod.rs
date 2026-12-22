@@ -8,24 +8,34 @@
 //! The reader exposes typed fields and retains unmodeled keys for import into Freya NLE.
 //! It does not serialize or export AviUtl object files.
 //!
-//! Facts taken from `exedit.auf` (see `notes/exo-format.md` outside the repository):
+//! Facts taken from classic ExEdit's own behavior:
 //! frames and layers are 1-based on disk, `duration = end - start + 1`, and the filter
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
 mod draw;
 mod encoding;
+mod filter;
+mod globals;
+pub mod mapping;
 mod motion;
 mod script;
 mod track;
 
+pub(crate) use draw::{Input as ScriptInput, RasterInputs, ScriptStack, evaluate_with_rasters};
 pub use draw::{
-    MAX_SCRIPT_BODY_BYTES, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
+    MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_DIMENSION, Pixel as ScriptPixel, ScriptAnimationBatch,
+    ScriptAudio, ScriptBaseValues, ScriptBlend, ScriptBufferOp, ScriptBufferRequest,
     ScriptBufferTransfer, ScriptCamera, ScriptCurve, ScriptDraw, ScriptDrawBudget,
     ScriptDrawContext, ScriptDrawError, ScriptDrawOutput, ScriptDrawTarget, ScriptEffectCall,
-    ScriptEffectValue, ScriptFont, ScriptPixels, ScriptQuad, ScriptResource, ScriptTransform,
-    evaluate_script_draw,
+    ScriptEffectValue, ScriptFont, ScriptMovie, ScriptOptions, ScriptPixels, ScriptQuad,
+    ScriptResource, ScriptTextMeasure, ScriptTransform, Yc as ScriptYc, evaluate_script_animation,
+    evaluate_script_animation_with_size, evaluate_script_draw,
 };
 pub use encoding::TextEncoding;
+pub use filter::{
+    ScriptColorCorrection, ScriptFilter, ScriptGlow, ScriptGradient, ScriptMask, ScriptNoise,
+    ScriptRadialBlur, ScriptRgbSplit,
+};
 pub use motion::{MotionBudget, MotionContext, MotionError, MotionSample, evaluate_motion};
 pub use script::{
     DialogKind, DialogParam, MAX_SCRIPT_BYTES, ScriptCheck, ScriptEntry, ScriptFile, ScriptFormat,
@@ -35,6 +45,23 @@ pub use track::TrackValue;
 
 use serde_json::Value;
 use std::fmt::{Display, Formatter};
+
+/// Signed 32-bit mixer shared by classic obj.rand and the noise lattice.
+/// The unsigned oscillators use a different shift and remainder.
+pub fn exedit_random_step(state: i32) -> i32 {
+    let n = (state.wrapping_mul(73) ^ 0x137b_d137)
+        .wrapping_add(state)
+        .wrapping_add(state % 0x1c2d);
+    n ^ (n << 7) ^ (n >> 2)
+}
+
+/// Unsigned mixer shared by raster displacement and vibration amplitudes.
+pub fn exedit_oscillator_step(state: u32) -> u32 {
+    let n = (state.wrapping_mul(73) ^ 0x137b_d137)
+        .wrapping_add(state)
+        .wrapping_add(state % 0x1c2d);
+    n ^ (n << 7) ^ (n >> 2)
+}
 
 /// Trackbar values off a script effect's `exoTracks`. Object files store every value
 /// as text and the importer keeps them verbatim, so a trackbar arrives as "15" as
@@ -599,7 +626,7 @@ fn parse_rate(value: &str) -> Option<(f64, bool)> {
 mod tests {
     use super::*;
 
-    /// The first two objects of `script/[Undofish]/exo/uf_easing_obj.exo`, byte for byte,
+    /// The first two objects of its own script, byte for byte,
     /// with the Chinese filter name kept as GBK.
     fn sample_gbk() -> Vec<u8> {
         let mut bytes = Vec::new();

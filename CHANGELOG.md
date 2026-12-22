@@ -6,28 +6,99 @@ All notable changes to Freya NLE are documented in this file.
 
 ### Added
 - ExEdit scripts run. A `.exo` object whose own filter is カスタムオブジェクト /
-  自定义物件 imports as a running script clip, and an アニメーション効果 filter
-  whose script resolves runs as a transform mutation, when the configured AviUtl
-  package carries the script. Evaluation is per-frame Lua 5.1 in a budgeted
+  自定义物件 imports as a running script clip. アニメーション効果 filters also
+  run when the configured AviUtl package carries the script. Evaluation is
+  per-frame Lua 5.1 in a budgeted
   sandbox (the contract the `.tra` motion runtime proved), and the draws
   rasterize to a scene-sized texture under the object's own transform and effect
   stack.
   - Imported controls keep declared defaults and editable keyframe ranges. Nonzero
     integer checkboxes, including `100`, also work in older saved projects.
-  - Scripts can read base coordinates, camera parameters, current trackbars
-    and time-sampled transforms including expressions. Supported drawing calls work with or without
-    the `obj.` prefix. Preview reports image load success to Lua and accepts
-    Windows-style relative paths. Text alignment 0–8 uses both axes.
+  - Declared `nil` dialog defaults remain nil rather than becoming the string
+    `"nil"`, and `obj.load` with an omitted type treats a single non-keyword
+    string as text, so computed labels and message strings can be drawn.
+    After a text load, `obj.w`/`obj.h` report the measured text texture size in
+    the renderer and preview planning paths, using the current font, speed/time
+    prefix, spacing and decorations. Vertical text (`align >= 9`) still leaves
+    these fields at zero; the size follows Freya's font layout rather than
+    Windows GDI rounding.
+  - Scripts can read base coordinates, camera parameters, current trackbars and
+    time-sampled transforms including expressions. Supported drawing calls work
+    with or without the `obj.` prefix. Preview reports image load success to Lua
+    and accepts Windows-style relative paths. Text alignment 0–8 uses both axes.
   - `getpixeldata` returns compact RGBA userdata. `putpixeldata` updates the
     current image for subsequent reads, draws, textured quads and buffer copies
     without changing earlier draws. Buffer reads replay prior draws and copies.
     Figure, text and buffer reads share one raster retry and the layer's
     instruction budget.
-  - Animation effects add offsets and multiply zoom and alpha. Scripts that
-    fail, draw or produce non-finite transforms leave the layer untouched.
+  - `load("framebuffer")`, `copybuffer` and `pixeloption` can sample the
+    composite of earlier layers and preceding draws. Single-pixel reads and
+    writes select the object or frame independently. Frame writes stay in
+    screen coordinates, including in scaled previews and video exports.
+  - `getaudio` reads the timeline mix (`audiobuffer`) or a local media file
+    as signed mono PCM, a frequency spectrum or 1,024 Fourier bins. Files use
+    the object's time and the source sample rate. Video exports share the
+    same timeline mix block between script drawing and audio encoding.
+  - `load("movie", path[, time, alpha])` draws frames from local video files,
+    selecting the nearest source frame at object time or explicit seconds.
+    It reports frame dimensions and duration, and can keep a source alpha
+    channel. Distinct decoded frames are bounded per layer and cached across
+    pixel retries.
+  - Animation effects can change the transform, filter the input, draw or
+    edit pixels. Failed raster passes leave the original layer intact.
     ExEdit2 scripts and scripts over the import limits remain placeholders.
-    Named effects, non-affine or nonzero-depth quads, timed trackbar queries, frame-buffer
-    access, movie loading, audio reads and native DLL calls are unsupported.
+  - Animation effects on one object share Lua globals, loaded modules and a
+    random stream within each frame. Mobject's receiver can read its point,
+    and later scripts can use values computed from pixels or audio. Retrying
+    a read does not advance script counters or random numbers twice.
+    Cached `require` calls look for new modules in the current script's
+    directories. Invalid input or an exhausted Lua budget resets the stack's
+    shared state.
+  - A script can produce up to 16,384 draws and 1,024 effect calls per layer
+    evaluation, leaving room for dense procedural meshes and colour ramps
+    while the instruction budget still bounds each frame. Classic has no
+    per-frame draw cap, and a preset that stamps thousands of figures across
+    the scene width (a dense procedural preset draws eight curves) was cut off
+    at the old 4,096 limit and rendered nothing.
+  - Classic `rand` returns integers including both endpoints. Negative seeds
+    share the classic sequence; other seeds use Freya clip IDs.
+  - Classic `发光`/`発光`/`Emission` is the thresholded diffusion filter, with
+    `扩散度` accepted as its radius key. `辉光`/`グロー`/`Glow` is a separate
+    filter and remains unsupported rather than being approximated by emission.
+  - `obj.setoption("blend", …)` follows ExEdit's own conversion: a numeric
+    string counts as a mode, fractions truncate, values clamp to the stored
+    four bits, and a nil, boolean or table value leaves the current mode alone
+    instead of failing the script. An `obj.effect` parameter is read the same
+    way, so text that is not a number selects zero. `obj.load` with no type and
+    `obj.setfont` with no name return without touching the object, as do a
+    pathless `obj.load("image" | "movie")` (which clears the image so later
+    filters act on it), instead of aborting the script.
+  - `dofile(path)` runs a Lua helper from the script's own directory or the
+    package's script directory and returns its results, the way ExEdit's base
+    library does. Reads stay inside those two roots, so a path that resolves
+    elsewhere is refused instead of executed.
+  - `obj.setoption("antialias", 0)` turns edge smoothing off for the draws that
+    follow it, and any other value turns it back on. The default stays smooth.
+    `obj.setoption("culling", 1)` drops the back face of an `obj.drawpoly`
+    quad, where a clockwise vertex order is the front face. The other object
+    options (`billboard`, `shadow`, `focus_mode`) are recorded but do not
+    change the 2D picture yet.
+  - `obj.drawpoly` reads its trailing argument as ExEdit does: a 12-bit
+    transparency, so `0` is opaque and `1` is clear. A partial texture
+    coordinate list is accepted and leaves the unnamed corners at zero, where
+    it used to fail the evaluation. Every argument is read like `lua_tonumber`,
+    so a table or string counts as zero instead of erroring: a script that
+    passes a vertex list records a degenerate quad, and a face with no area
+    paints nothing rather than failing the object's other draws. Classic's
+    rasterizer leaves those pixels untouched for the same reason.
+  - Custom objects can apply object-space filters to a loaded image before
+    drawing or copying it: blur, mask, noise, edge detection, bevel, sharpen,
+    border and border blur, polar transform, raster, resize, expand, image
+    loop, mirror, radial blur, clipping, mosaic, inversion, colour correction
+    and gradients.
+    These CPU approximations run once per call, and the filtered image is reused
+    across the frame's draws. Filters outside that set, non-affine or
+    nonzero-depth textured quads and native DLL calls remain unsupported.
 - Set `aviutlPackageRoot` in Freya's JSON settings to the absolute path of an
   AviUtl package. When importing `.exo`, Freya reads the package's ExEdit script
   declarations (including ExEdit2 variants) to label preserved trackbars and
@@ -45,6 +116,41 @@ All notable changes to Freya NLE are documented in this file.
   unsupported context (such as a midpoint chain), or exhausted budget falls
   back to native interpolation and preserves the original motion data.
   No AviUtl files are written.
+
+### Known issues
+
+Measured against a reference AviUtl package: 1,034 script entries, 549 evaluate, 311
+report a runtime error and 3 exhaust the instruction allowance. Of the 292
+entries that emit draws, 227 rasterize; the rest are the limits below, each
+measured rather than guessed.
+
+- A `obj.drawpoly` face with a non-zero z is refused, and the refusal fails the
+  object's entire raster pass, so an object that mixes depth-bearing and
+  zero-depth faces renders nothing (61 entries). ExEdit copies the four (x, y, z)
+  corners into its object and hands them to AviUtl's frame-buffer draw, where the
+  projection happens; Freya's raster has no camera and no perspective texture
+  mapping yet.
+- Lua globals do not span a script file's entries. Classic runs every object
+  that uses one script file in a single Lua state, which is why sections share
+  helpers (`Tools`, `ap21Objects`, `GVA`, the `Bezier_flow` table) and reset
+  them with `if obj.index==0 then ... end`. Freya evaluates each entry on its
+  own, so a section that only uses another section's setup reports nil. This is
+  most of the remaining runtime errors.
+- Native DLL modules are unavailable. `package.loadlib` and the native modules
+  that ship with the corpus cannot be loaded, so scripts that draw only through
+  them produce nothing.
+- Mobject point reads are missing from draw scripts: `obj.getpoint` answers in
+  `.tra` motions but is nil here, so the multi-point presets (Mobject,
+  多锚点贝塞尔) cannot query their points.
+- Some object options are recorded but do not change the 2D picture:
+  `billboard`, `shadow`, `focus_mode` and `setoption("camera_param")` writes,
+  and blend modes 10-15 have no drawing mode to map onto.
+- These entry points are accepted but do nothing: `obj.filter` (a whole-screen
+  effect object), `obj.getfont`, `obj.setcolor`, `obj.setregion`,
+  `obj.multiobject` and `obj.mes`. A filter outside the implemented set is
+  reported as unsupported instead of being approximated.
+- ExEdit2 scripts, Scene and NativeCanvas animations, and animations after a
+  GPU effect stay placeholders.
 
 ## [0.8.3] - 2026-12-07
 

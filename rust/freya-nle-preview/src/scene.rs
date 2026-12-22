@@ -1,5 +1,5 @@
 use crate::decode::{
-    DecodeKind, PreviewContent, PreviewScene, PreviewSource, frame_buffer_scene,
+    DecodeKind, PreviewContent, PreviewScene, PreviewSource, ScriptAudioPlan, frame_buffer_scene,
     upper_object_mask_scene,
 };
 use freya_nle_core::api::{
@@ -7,7 +7,8 @@ use freya_nle_core::api::{
     RenderLayerPlan, SceneRenderPlan,
 };
 use freya_nle_render::{
-    BlendMode, LayerCrop, LayerTransform, NativeRenderDefinition, VisualEffect,
+    BlendMode, LayerCrop, LayerTransform, NativeRenderDefinition, TextRasterizer, VisualEffect,
+    script_text_measure,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,25 @@ pub struct PlannedPreview {
     pub scene: PreviewScene,
     pub audio: Vec<AudioLayerPlan>,
     pub warnings: Vec<String>,
+    /// Visual work the planner refused and the decoder will never receive, so
+    /// an export cannot publish those frames as a complete result.
+    pub omitted_animation: Vec<String>,
+}
+
+/// One audio planning walk: the document it reads plus the interval and the
+/// accumulators it carries down through nested scenes.
+struct AudioWalk<'a> {
+    document: &'a ProjectDocument,
+    /// The root scene's frame rate, which nested scenes convert through.
+    root_fps: f64,
+    /// Where the current output interval starts.
+    start: f64,
+    /// The interval end, shortened as each scene advances a frame.
+    end: &'a mut f64,
+    /// Scenes above this one, so a cycle cannot recurse forever.
+    stack: &'a mut Vec<i32>,
+    /// The plans collected so far.
+    audio: &'a mut Vec<AudioLayerPlan>,
 }
 
 #[derive(Clone, Copy)]
@@ -27,6 +47,7 @@ struct SceneAudioClock {
 }
 
 pub struct PreviewPlanner {
+    saving: bool,
     plans: BTreeMap<i32, SceneRenderPlan>,
     project_directory: Option<PathBuf>,
     native_definitions: BTreeMap<String, NativeRenderDefinition>,
@@ -41,6 +62,8 @@ pub struct PreviewPlanner {
     /// export that plans every frame does not repeat one broken reference
     /// hundreds of times and push the earlier records out of the log window.
     warned_scene_problems: BTreeSet<String>,
+    /// Shared with each scene plan so animation scripts can measure text.
+    text: TextRasterizer,
 }
 
 impl PreviewPlanner {
@@ -58,6 +81,7 @@ impl PreviewPlanner {
     /// project the backup was taken from.
     pub fn with_media_directory(_document: &ProjectDocument, directory: Option<PathBuf>) -> Self {
         Self {
+            saving: false,
             plans: BTreeMap::new(),
             project_directory: directory,
             native_definitions: BTreeMap::new(),
@@ -65,6 +89,15 @@ impl PreviewPlanner {
             warned_effects: BTreeSet::new(),
             warned_objects: BTreeSet::new(),
             warned_scene_problems: BTreeSet::new(),
+            text: TextRasterizer::new(),
+        }
+    }
+
+    /// Export planners use the output path even for nested scenes and retries.
+    pub fn set_exporting(&mut self, saving: bool) {
+        self.saving = saving;
+        for plan in self.plans.values_mut() {
+            plan.set_exporting(saving);
         }
     }
 
@@ -115,7 +148,9 @@ impl PreviewPlanner {
         match self.plans.entry(scene_id) {
             std::collections::btree_map::Entry::Occupied(entry) => Some(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let plan = SceneRenderPlan::from_document(document, scene_id).ok()?;
+                let mut plan = SceneRenderPlan::from_document(document, scene_id).ok()?;
+                plan.set_exporting(self.saving);
+                plan.set_text_measure(script_text_measure(self.text.clone()));
                 Some(entry.insert(plan))
             }
         }
@@ -129,20 +164,50 @@ impl PreviewPlanner {
     ) -> Option<PlannedPreview> {
         let mut stack = vec![scene_id];
         let mut warnings = Vec::new();
+        let mut omitted_animation = Vec::new();
         let root_key = scene_instance_key(0, scene_id, scene_id);
-        let scene = self.build_scene(
+        let mut scene = self.build_scene(
             document,
             scene_id,
             frame,
             root_key,
             &mut stack,
             &mut warnings,
+            &mut omitted_animation,
         )?;
         let audio = self.build_audio_segments(document, scene_id, frame, root_key, &mut warnings);
+        // One root mix for the whole tree. A module can call getaudio without
+        // that name appearing anywhere in the object's own script body.
+        if scene.has_scripts() {
+            let fps = document.scenes.iter().find(|s| s.id == scene_id)?.fps;
+            let sources = audio
+                .iter()
+                .filter_map(|plan| {
+                    let path = resolve_project_path(
+                        self.project_directory.as_deref(),
+                        plan.source_path.as_deref()?,
+                    );
+                    Some(freya_nle_audio::TimelineAudioSource {
+                        path,
+                        plan: plan.clone(),
+                    })
+                })
+                .collect();
+            scene.script_audio = Some(
+                ScriptAudioPlan {
+                    frame,
+                    fps,
+                    sample_rate: document.settings.sample_rate.max(1) as u32,
+                    sources,
+                }
+                .into(),
+            );
+        }
         Some(PlannedPreview {
             scene,
             audio,
             warnings,
+            omitted_animation,
         })
     }
 
@@ -174,18 +239,20 @@ impl PreviewPlanner {
             let mut end = 1.0;
             let mut interval = Vec::new();
             self.collect_audio_interval(
-                document,
                 scene_id,
                 instance_key,
                 SceneAudioClock {
                     frame: f64::from(frame) + start,
                     rate: 1.0,
                 },
-                root_fps,
-                start,
-                &mut end,
-                &mut vec![scene_id],
-                &mut interval,
+                &mut AudioWalk {
+                    document,
+                    root_fps,
+                    start,
+                    end: &mut end,
+                    stack: &mut vec![scene_id],
+                    audio: &mut interval,
+                },
             );
             // Rounding at a scene boundary must not trap planning in one interval.
             if end <= start + 1e-12 {
@@ -210,19 +277,15 @@ impl PreviewPlanner {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_audio_interval(
         &mut self,
-        document: &ProjectDocument,
         scene_id: i32,
         instance_key: u64,
         clock: SceneAudioClock,
-        root_fps: f64,
-        start: f64,
-        end: &mut f64,
-        stack: &mut Vec<i32>,
-        audio: &mut Vec<AudioLayerPlan>,
+        walk: &mut AudioWalk<'_>,
     ) {
+        let document = walk.document;
+        let (root_fps, start) = (walk.root_fps, walk.start);
         let Some(scene) = document.scenes.iter().find(|scene| scene.id == scene_id) else {
             return;
         };
@@ -240,14 +303,15 @@ impl PreviewPlanner {
             return;
         }
         if clock.frame < 0.0 {
-            *end = (*end).min(start + -clock.frame / frames_per_output_frame);
+            *walk.end = (*walk.end).min(start + -clock.frame / frames_per_output_frame);
             return;
         }
         if clock.frame >= f64::from(scene.duration) {
             return;
         }
         let current = clock.frame.floor();
-        *end = (*end).min(start + (current + 1.0 - clock.frame) / frames_per_output_frame);
+        *walk.end =
+            (*walk.end).min(start + (current + 1.0 - clock.frame) / frames_per_output_frame);
         let Some(plan) = self.scene_plan(document, scene_id) else {
             return;
         };
@@ -261,13 +325,13 @@ impl PreviewPlanner {
                 start_fraction: start,
                 end_fraction: 1.0,
             });
-            audio.push(layer);
+            walk.audio.push(layer);
         }
         for layer in evaluated.layers {
             let Some(nested) = layer.nested_scene else {
                 continue;
             };
-            if stack.len() >= 32 || stack.contains(&nested.target_scene_id) {
+            if walk.stack.len() >= 32 || walk.stack.contains(&nested.target_scene_id) {
                 continue;
             }
             let Some(child) = document
@@ -283,19 +347,14 @@ impl PreviewPlanner {
                 frame: child_frame,
                 rate: clock.rate * nested.speed,
             };
-            stack.push(nested.target_scene_id);
+            walk.stack.push(nested.target_scene_id);
             self.collect_audio_interval(
-                document,
                 nested.target_scene_id,
                 scene_instance_key(instance_key, layer.clip_id, nested.target_scene_id),
                 child_clock,
-                root_fps,
-                start,
-                end,
-                stack,
-                audio,
+                walk,
             );
-            stack.pop();
+            walk.stack.pop();
         }
     }
 
@@ -306,6 +365,7 @@ impl PreviewPlanner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_scene(
         &mut self,
         document: &ProjectDocument,
@@ -314,6 +374,7 @@ impl PreviewPlanner {
         instance_key: u64,
         stack: &mut Vec<i32>,
         warnings: &mut Vec<String>,
+        omitted_animation: &mut Vec<String>,
     ) -> Option<PreviewScene> {
         let (width, height, fps, hidden_layers) = document
             .scenes
@@ -453,6 +514,7 @@ impl PreviewPlanner {
                     nested_key,
                     stack,
                     warnings,
+                    omitted_animation,
                 );
                 stack.pop();
                 let Some(nested_scene) = nested_scene else {
@@ -521,8 +583,52 @@ impl PreviewPlanner {
             } else {
                 None
             };
+            let animation = layer.animation.and_then(|plan| {
+                let last = plan.scripts.last()?.effect_index();
+                let mut passes = 0;
+                for effect in layer.effects.iter().take_while(|e| e.effect_index <= last) {
+                    let count = layer_visual_effects(
+                        std::slice::from_ref(effect),
+                        layer.relative_frame,
+                        layer.duration_frames,
+                        fps,
+                        &self.native_definitions,
+                        &mut Vec::new(),
+                    )
+                    .len();
+                    if count != 0
+                        && !plan
+                            .scripts
+                            .iter()
+                            .any(|s| s.effect_index() == effect.effect_index)
+                    {
+                        let message = format!(
+                            "clip #{} animation needs pixels after GPU effect {}",
+                            layer.clip_id, effect.id
+                        );
+                        omitted_animation.push(message.clone());
+                        self.warn_once(warnings, message);
+                        return None;
+                    }
+                    passes += count;
+                }
+                if matches!(
+                    content,
+                    PreviewContent::Scene { .. } | PreviewContent::NativeCanvas { .. }
+                ) {
+                    let message = format!(
+                        "clip #{} animation needs a GPU-rendered object",
+                        layer.clip_id
+                    );
+                    omitted_animation.push(message.clone());
+                    self.warn_once(warnings, message);
+                    return None;
+                }
+                Some((plan, passes))
+            });
             sources.push(PreviewSource {
                 clip_id: layer.clip_id,
+                animation,
                 content,
                 timeline_layer: layer.timeline_layer,
                 transform: LayerTransform {
@@ -548,6 +654,7 @@ impl PreviewPlanner {
         }
         Some(PreviewScene {
             instance_key,
+            script_audio: None,
             width,
             height,
             camera,
@@ -719,6 +826,39 @@ fn layer_visual_effects(
                 preserve_luma: evaluated_effect_bool(effect, "preserveLuma", true),
                 color: evaluated_effect_color(effect, "color", "#ffffff"),
             }),
+            "aviutl_draw" => Some(VisualEffect::ExEditDraw {
+                blend: evaluated_effect_number(effect, "blend", 0.0) as u8,
+                alpha: evaluated_effect_number(effect, "alpha", 1.0).clamp(0.0, 1.0),
+                first: evaluated_effect_bool(effect, "first", true),
+                last: evaluated_effect_bool(effect, "last", true),
+            }),
+            "aviutl_blur" => Some(VisualEffect::ExEditBlur {
+                radii: ["radiusX", "radiusY"]
+                    .map(|key| evaluated_effect_number(effect, key, 5.0).clamp(0.0, 1000.0) as u32),
+                glow: evaluated_effect_number(effect, "glow", 0.0).clamp(0.0, 60.0) as u32,
+                fixed: evaluated_effect_bool(effect, "fixed", false),
+            }),
+            "aviutl_rgb_split" => Some(VisualEffect::ExEditRgbSplit {
+                displacement: ["dx", "dy"]
+                    .map(|k| evaluated_effect_number(effect, k, 0.0).clamp(-2000.0, 2000.0) as i32),
+                strength: evaluated_effect_number(effect, "strength", 1.0).clamp(0.0, 1.0),
+                mode: evaluated_effect_number(effect, "mode", 0.0) as u8,
+            }),
+            "aviutl_directional_blur" => Some(VisualEffect::ExEditDirectionalBlur {
+                radius: evaluated_effect_number(effect, "radius", 20.0).clamp(0.0, 500.0) as u32,
+                angle: evaluated_effect_number(effect, "angle", 50.0),
+                fixed: evaluated_effect_bool(effect, "fixed", false),
+            }),
+            "aviutl_luma_key" => Some(VisualEffect::ExEditLumaKey {
+                threshold: evaluated_effect_number(effect, "threshold", 2048.0),
+                feather: evaluated_effect_number(effect, "feather", 512.0),
+                mode: evaluated_effect_number(effect, "mode", 0.0) as u8,
+            }),
+            "aviutl_color_correction" => effect
+                .params
+                .get("coefficients")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .map(VisualEffect::ExEditColorCorrection),
             "color_correction" => Some(VisualEffect::ColorCorrection {
                 brightness: evaluated_effect_number(effect, "brightness", 100.0) / 100.0 - 1.0,
                 contrast: evaluated_effect_number(effect, "contrast", 100.0) / 100.0 - 1.0,
@@ -765,6 +905,11 @@ fn layer_visual_effects(
                 strength: evaluated_effect_number(effect, "strength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
             }),
+            "aviutl_gradient" => effect
+                .params
+                .get("gradient")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .map(VisualEffect::ExEditGradient),
             "gradient" => Some(VisualEffect::Gradient {
                 strength: evaluated_effect_number(effect, "strength", 100.0) / 100.0,
                 center: [
@@ -819,6 +964,22 @@ fn layer_visual_effects(
                 invert: evaluated_effect_bool(effect, "invertMask", false),
                 strength: evaluated_effect_number(effect, "maskStrength", 100.0).clamp(0.0, 100.0)
                     / 100.0,
+            }),
+            "aviutl_invert" => Some(VisualEffect::ExEditInvert {
+                flip_x: evaluated_effect_bool(effect, "flipX", false),
+                flip_y: evaluated_effect_bool(effect, "flipY", false),
+                luma: evaluated_effect_bool(effect, "luma", false),
+                chroma: evaluated_effect_bool(effect, "chroma", false),
+                alpha: evaluated_effect_bool(effect, "alpha", false),
+            }),
+            "aviutl_diagonal_clip" => Some(VisualEffect::ExEditDiagonalClip {
+                center: [
+                    evaluated_effect_number(effect, "centerX", 0.0),
+                    evaluated_effect_number(effect, "centerY", 0.0),
+                ],
+                angle: evaluated_effect_number(effect, "angle", 0.0),
+                width: evaluated_effect_number(effect, "width", 0.0),
+                blur: evaluated_effect_number(effect, "blur", 1.0),
             }),
             "diagonal_clipping" => Some(VisualEffect::DiagonalClipping {
                 center: [
@@ -982,6 +1143,10 @@ fn layer_visual_effects(
                 decay: evaluated_effect_number(effect, "decay", 0.0) / 100.0,
                 direction: evaluated_effect_number(effect, "direction", 0.0) as i32,
                 center_offset: evaluated_effect_number(effect, "centerOffset", 0.0) / 100.0,
+            }),
+            "aviutl_mosaic" => Some(VisualEffect::ExEditMosaic {
+                size: evaluated_effect_number(effect, "size", 12.0).clamp(1.0, 2000.0) as u32,
+                tile: evaluated_effect_bool(effect, "tile", false),
             }),
             "mosaic" => Some(VisualEffect::Mosaic {
                 size: evaluated_effect_number(effect, "size", 10.0).max(1.0),
@@ -1897,6 +2062,211 @@ mod tests {
     }
 
     #[test]
+    fn script_cache_is_invalidated_by_edits_on_a_referenced_layer() {
+        let mut doc = document(json!({
+            "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"layer":0,
+                "effects":[{"id":"aviutl_script","params":{"scriptBody":"obj.oy=getvalue('layer2.x')"}}]},
+                {"id":2,"sceneId":1,"type":"rect","duration":30,"layer":1,"effects":[{"id":"transform","params":{"x":4}},{"id":"rect"}]}]
+        }));
+        let mut planner = PreviewPlanner::new(&doc, None);
+        let mut keys = Vec::new();
+        for x in [4, 4, 9] {
+            doc.clips
+                .iter_mut()
+                .find(|c| c.id == 2)
+                .unwrap()
+                .effects
+                .iter_mut()
+                .find(|e| e.id == "transform")
+                .unwrap()
+                .params
+                .insert("x".into(), json!(x));
+            planner.rebuild(&doc, None);
+            let planned = planner.build(&doc, 1, 0).unwrap();
+            let source = planned
+                .scene
+                .layers
+                .iter()
+                .find(|l| l.clip_id == 1)
+                .unwrap();
+            keys.push(source.render_cache_key());
+            let PreviewContent::Script { plan } = &source.content else {
+                panic!()
+            };
+            assert_eq!(
+                plan.evaluate(&Default::default()).unwrap().transform.oy,
+                f64::from(x)
+            );
+        }
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
+    }
+
+    #[test]
+    fn getinfo_saving_tracks_the_planner_mode_for_both_script_kinds() {
+        let document = document(json!({
+            "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"aviutl_script","duration":30,"layer":0,
+                "effects":[{"id":"aviutl_script","params":{"scriptBody":"obj.oy=getinfo('saving') and 15 or 3"}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=obj.getinfo('saving') and 10 or 2"}}]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for (saving, rebuild) in [(false, false), (true, false), (true, true), (false, false)] {
+            planner.set_exporting(saving);
+            if rebuild {
+                planner.rebuild(&document, None);
+            }
+            let frame = planner.build(&document, 1, 0).unwrap();
+            let layer = &frame.scene.layers[0];
+            assert_eq!(layer.transform.x, if saving { 10.0 } else { 2.0 });
+            let PreviewContent::Script { plan } = &layer.content else {
+                panic!()
+            };
+            assert_eq!(
+                plan.evaluate(&Default::default()).unwrap().transform.oy,
+                if saving { 15.0 } else { 3.0 }
+            );
+        }
+    }
+
+    #[test]
+    fn animation_inversion_accepts_the_five_classic_flags() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,
+                "effects":[{"id":"rect"},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('反转','上下翻转',obj.frame%2,'左右翻转','1','亮度反转',1,'色相反转',0,'透明度反转',true)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for frame in [0, 1] {
+            let plan = planner.build(&document, 1, frame).unwrap();
+            assert_eq!(
+                plan.scene.layers[0].effects,
+                [VisualEffect::ExEditInvert {
+                    flip_x: true,
+                    flip_y: frame == 1,
+                    luma: true,
+                    chroma: false,
+                    alpha: true,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn diagonal_clip_uses_the_shapes_own_unscaled_dimensions() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"rect","duration":30,"layer":0,
+                "effects":[
+                    {"id":"rect","params":{"sizeW":80,"sizeH":40}},
+                    {"id":"transform","params":{"scale":150}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"effect('斜向裁剪','中心X',obj.w/2-3,'中心Y',-obj.h/2,'角度',270,'宽',-5,'模糊',6)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let plan = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(
+            plan.scene.layers[0].effects,
+            [VisualEffect::ExEditDiagonalClip {
+                center: [37.0, -20.0],
+                angle: 270.0,
+                width: -5.0,
+                blur: 6.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn animation_filters_keep_stack_order_and_follow_the_frame() {
+        let document = document(json!({
+            "version":3, "settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+            "scenes":[{"id":1,"duration":60}],
+            "clips":[{"id":1,"sceneId":1,"type":"text","duration":30,"layer":0,
+                "effects":[
+                    {"id":"text","params":{"text":"M"}},
+                    {"id":"mosaic","params":{"size":3}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=7; obj.effect('单色化','color',0x00ff00,'strength',25,'亮度保持',false); effect('模糊','size',obj.frame+1)"}},
+                    {"id":"blur","params":{"size":8}},
+                    {"id":"aviutl_anm_script","params":{"scriptBody":"obj.effect('モザイク','タイル風',1)"}}
+                ]}]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        for frame in [0, 15, 0] {
+            let plan = planner.build(&document, 1, frame).unwrap();
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+            let layer = &plan.scene.layers[0];
+            assert_eq!(layer.transform.x, 7.0);
+            assert_eq!(
+                layer.effects,
+                [
+                    VisualEffect::Mosaic { size: 3.0 },
+                    VisualEffect::Monochrome {
+                        color: [0.0, 1.0, 0.0],
+                        strength: 0.25,
+                        preserve_luma: false
+                    },
+                    VisualEffect::ExEditBlur {
+                        radii: [(frame + 1) as u32; 2],
+                        glow: 0,
+                        fixed: false
+                    },
+                    VisualEffect::Blur {
+                        size: 8.0,
+                        quality: 1.0
+                    },
+                    VisualEffect::ExEditMosaic {
+                        size: 12,
+                        tile: true
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_animation_drops_its_filters_and_transform_but_not_its_neighbors() {
+        for tail in [
+            "error('broken')",
+            "obj.effect('unknown')",
+            "obj.draw()",
+            "obj.ox=0/0",
+            "obj.effect('模糊','aspect',0/0)",
+            "for i=1,1025 do effect() end",
+        ] {
+            let body = format!("obj.ox=55; obj.effect('单色化'); {tail}");
+            let document = document(json!({
+                "version":3,"settings":{"width":640,"height":360,"fps":30,"sampleRate":48000},
+                "scenes":[{"id":1,"duration":60}],
+                "clips":[{"id":1,"sceneId":1,"type":"text","duration":30,"layer":0,
+                    "effects":[{"id":"text","params":{"text":"M"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=4"}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":body}},
+                        {"id":"aviutl_anm_script","params":{"scriptBody":"obj.ox=2; effect('模糊','size',4)"}}]}]
+            }));
+            let mut planner = PreviewPlanner::new(&document, None);
+            let plan = planner.build(&document, 1, 0).unwrap();
+            let layer = &plan.scene.layers[0];
+            assert_eq!(layer.transform.x, 6.0, "{tail}");
+            assert_eq!(
+                layer.effects,
+                [VisualEffect::ExEditBlur {
+                    radii: [4; 2],
+                    glow: 0,
+                    fixed: false
+                }],
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
     fn only_visible_animations_spend_the_shared_frame_budget() {
         let clip = |id, layer, body: &str| {
             json!({
@@ -1917,6 +2287,33 @@ mod tests {
         let visible = planner.build(&document, 1, 0).unwrap();
         assert_eq!(visible.scene.layers.len(), 1);
         assert_eq!(visible.scene.layers[0].transform.x, 27.0);
+    }
+
+    #[test]
+    fn a_refused_animation_is_reported_as_omitted_work() {
+        // The animation sits after a native effect, so replaying it would need
+        // that effect's pixels; the planner refuses it, and the plan records
+        // the omission so an export cannot present the result as complete.
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 320, "height": 180, "fps": 30, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 1, "sceneId": 1, "type": "text", "start": 0, "duration": 60, "layer": 0,
+                "effects": [
+                    {"id": "text", "params": {"text": "M"}},
+                    {"id": "blur", "params": {"size": 8}},
+                    {"id": "aviutl_anm_script", "params": {"scriptBody":
+                        "obj.load('figure','円',0xffffff,10); obj.draw(); obj.ox=5"}}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).unwrap();
+        assert_eq!(
+            planned.omitted_animation,
+            ["clip #1 animation needs pixels after GPU effect blur"]
+        );
     }
 
     #[test]
@@ -1950,6 +2347,36 @@ mod tests {
         assert_eq!(transform.x, 34.0);
         assert!((transform.scale_percent - 200.0).abs() < 1e-6);
         assert!((transform.opacity - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_planned_animation_text_load_measures_before_positioning() {
+        let document = document(json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30.0, "sampleRate": 48000},
+            "scenes": [{"id": 1, "name": "Root", "duration": 60}],
+            "clips": [{
+                "id": 1,
+                "sceneId": 1,
+                "type": "rect",
+                "start": 0,
+                "duration": 30,
+                "layer": 0,
+                "effects": [
+                    {"id": "rect", "params": {"sizeW": 20, "sizeH": 20}},
+                    {"id": "aviutl_anm_script", "params": {
+                        "scriptBody": "local ok=obj.load('text', 'MM'); assert(ok); assert(obj.w>0, 'w='..obj.w); obj.ox=obj.w; obj.oy=obj.h"
+                    }}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+        assert!(planned.warnings.is_empty(), "{:?}", planned.warnings);
+        // The loaded text becomes an implicit draw, so its position is applied by
+        // the CPU animation pass. Its presence proves the script's asserts saw
+        // measured dimensions during planning.
+        assert!(planned.scene.layers[0].animation.is_some());
     }
 
     #[test]

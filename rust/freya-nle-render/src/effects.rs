@@ -38,6 +38,38 @@ pub struct NativeRenderDefinition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VisualEffect {
+    ExEditDraw {
+        blend: u8,
+        alpha: f32,
+        first: bool,
+        last: bool,
+    },
+    ExEditBlur {
+        radii: [u32; 2],
+        glow: u32,
+        fixed: bool,
+    },
+    ExEditMosaic {
+        size: u32,
+        tile: bool,
+    },
+    ExEditRgbSplit {
+        displacement: [i32; 2],
+        strength: f32,
+        mode: u8,
+    },
+    ExEditDirectionalBlur {
+        radius: u32,
+        angle: f32,
+        fixed: bool,
+    },
+    ExEditLumaKey {
+        threshold: f32,
+        feather: f32,
+        mode: u8,
+    },
+    ExEditColorCorrection([f32; 5]),
+    ExEditGradient(freya_nle_core::exo::ScriptGradient),
     Fade {
         opacity: f32,
     },
@@ -127,6 +159,19 @@ pub enum VisualEffect {
     DiagonalClipping {
         center: [f32; 2],
         angle_degrees: f32,
+        width: f32,
+        blur: f32,
+    },
+    ExEditInvert {
+        flip_x: bool,
+        flip_y: bool,
+        luma: bool,
+        chroma: bool,
+        alpha: bool,
+    },
+    ExEditDiagonalClip {
+        center: [f32; 2],
+        angle: f32,
         width: f32,
         blur: f32,
     },
@@ -307,11 +352,19 @@ impl VisualEffect {
         matches!(
             self,
             Self::Sharpen { .. }
+                | Self::ExEditDiagonalClip { .. }
+                | Self::ExEditInvert { flip_x: true, .. }
+                | Self::ExEditInvert { flip_y: true, .. }
                 | Self::Emboss { .. }
                 | Self::EdgeDetection { .. }
                 | Self::Blur { .. }
                 | Self::BorderBlur { .. }
                 | Self::DirectionalBlur { .. }
+                | Self::ExEditDirectionalBlur { .. }
+                | Self::ExEditBlur { .. }
+                | Self::ExEditMosaic { .. }
+                | Self::ExEditDraw { .. }
+                | Self::ExEditRgbSplit { .. }
                 | Self::RadialBlur { .. }
                 | Self::MotionBlur { .. }
                 | Self::LensBlur { .. }
@@ -337,6 +390,8 @@ impl VisualEffect {
 
     pub(crate) fn pass_count(&self) -> usize {
         match self {
+            Self::ExEditBlur { radii, .. } => blur_passes(*radii).count().max(1),
+            Self::ExEditMosaic { .. } => 3,
             Self::Blur { .. } => 2,
             Self::BorderBlur { .. } => 3,
             Self::Glow { .. } | Self::DropShadow { .. } => 2,
@@ -347,6 +402,74 @@ impl VisualEffect {
     pub(crate) fn encoded(&self) -> [f32; 16] {
         let mut values = [0.0; 16];
         match self.clone() {
+            Self::ExEditMosaic { size, tile } => {
+                values[..3].copy_from_slice(&[51.0, size.clamp(1, 2000) as f32, f32::from(tile)]);
+            }
+            Self::ExEditDraw {
+                blend,
+                alpha,
+                first,
+                ..
+            } => {
+                values[..4].copy_from_slice(&[50.0, f32::from(blend), alpha, f32::from(first)]);
+            }
+            Self::ExEditBlur { glow, fixed, .. } => {
+                values[0] = 49.0;
+                values[3] = blur_exponent(glow);
+                values[4] = f32::from(fixed);
+            }
+            Self::ExEditRgbSplit {
+                displacement,
+                strength,
+                mode,
+            } => {
+                let offset = displacement.map(|v| v.clamp(-2000, 2000));
+                values[0] = 48.0;
+                values[1] = strength;
+                values[2] = f32::from(mode >= 3);
+                for (i, channel) in freya_nle_core::exo::ScriptRgbSplit::offsets(offset, mode)
+                    .into_iter()
+                    .enumerate()
+                {
+                    values[8 + 2 * i..10 + 2 * i].copy_from_slice(&channel.map(|v| v as f32));
+                }
+            }
+            Self::ExEditDirectionalBlur {
+                radius,
+                angle,
+                fixed,
+            } => {
+                let ([dx, dy], half) = directional_kernel(radius, angle);
+                values[..5].copy_from_slice(&[
+                    47.0,
+                    dx as f32,
+                    dy as f32,
+                    half as f32,
+                    f32::from(fixed),
+                ]);
+            }
+            Self::ExEditLumaKey {
+                threshold,
+                feather,
+                mode,
+            } => {
+                values[..4].copy_from_slice(&[46.0, threshold, feather, f32::from(mode)]);
+            }
+            Self::ExEditColorCorrection(coefficients) => {
+                values[0] = 45.0;
+                values[1..6].copy_from_slice(&coefficients);
+            }
+            Self::ExEditGradient(g) => {
+                let [start, end] = g.stops();
+                values[0] = 44.0;
+                values[1..3].copy_from_slice(&g.center);
+                values[3] = g.width;
+                values[4..6]
+                    .copy_from_slice(&freya_nle_core::exo::ScriptFilter::clip_normal(g.angle));
+                values[6] = f32::from(g.blend) + if g.radial { 16.0 } else { 0.0 };
+                values[8..12].copy_from_slice(&start);
+                values[12..16].copy_from_slice(&end);
+            }
             Self::Fade { opacity } => {
                 values[0] = 1.0;
                 values[1] = opacity;
@@ -516,6 +639,31 @@ impl VisualEffect {
                 values[1] = kind as f32;
                 values[2] = f32::from(u8::from(invert));
                 values[3] = strength;
+            }
+            Self::ExEditInvert {
+                flip_x,
+                flip_y,
+                luma,
+                chroma,
+                alpha,
+            } => {
+                values[0] = 43.0;
+                values[1..6].copy_from_slice(&[flip_x, flip_y, luma, chroma, alpha].map(f32::from));
+            }
+            Self::ExEditDiagonalClip {
+                center,
+                angle,
+                width,
+                blur,
+            } => {
+                let (normal, span) = diagonal_kernel(angle, blur);
+                values[0] = 42.0;
+                values[1..3].copy_from_slice(&center.map(|v| v.clamp(-2000.0, 2000.0)));
+                values[3] = width.clamp(-2000.0, 2000.0);
+                values[4..6].copy_from_slice(&normal.map(|v| v as f32));
+                // A 2001-pixel span needs more than a float's 24 significant bits.
+                values[6] = (span >> 16) as f32;
+                values[8] = (span & 0xffff) as f32;
             }
             Self::DiagonalClipping {
                 center,
@@ -830,6 +978,49 @@ impl VisualEffect {
     }
 }
 
+/// Classic blur splits each radius into two boxes, vertical first per round.
+pub(crate) fn blur_passes([x, y]: [u32; 2]) -> impl Iterator<Item = (u32, bool)> {
+    let (x, y) = (x.min(1000), y.min(1000));
+    [
+        (y.div_ceil(2), true),
+        (x.div_ceil(2), false),
+        (y / 2, true),
+        (x / 2, false),
+    ]
+    .into_iter()
+    .filter(|(r, _)| *r != 0)
+}
+
+/// The classic glow transform is (1 + glow/1000)^(Y12/16).
+pub(crate) fn blur_exponent(glow: u32) -> f32 {
+    (256.0 * (f64::from(glow.min(60)) * 0.001).ln_1p()) as f32
+}
+
+/// Classic truncates the normal to 16.16 *before* measuring the feather.
+/// Even a zero blur track spans one pixel. The angle has already been
+/// truncated to tenths by the script host; recover that integer from f32.
+pub(crate) fn diagonal_kernel(angle: f32, blur: f32) -> ([i32; 2], i32) {
+    let tenths = (f64::from(angle) * 10.0).round();
+    let (s, c) = (tenths * (std::f64::consts::PI / 1800.0)).sin_cos();
+    let [x, y] = [s, -c].map(|v| (v * 65536.0) as i32);
+    let span = f64::from(x).hypot(f64::from(y)) * f64::from(blur.clamp(0.0, 2000.0) as i32 + 1);
+    ([x, y], (span as i32).max(1))
+}
+
+/// Classic direction blur uses 16.16 displacements. Oversample short lines
+/// and increase the stride for long lines so the kernel has at most 257 taps.
+pub(crate) fn directional_kernel(radius: u32, angle: f32) -> ([i32; 2], i32) {
+    let radius = radius.min(500) as i32;
+    let half = match radius {
+        0..=15 => radius * 4,
+        16..=31 => radius * 2,
+        _ => radius.min(128),
+    };
+    let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+    let step = [-sin, cos].map(|v| (v * 65536.0) as i32 * radius / half.max(1));
+    (step, half)
+}
+
 pub(crate) fn encode_effect_pass(effect: &VisualEffect, pass_index: usize) -> Vec<f32> {
     if let VisualEffect::Native {
         parameters,
@@ -847,6 +1038,12 @@ pub(crate) fn encode_effect_pass(effect: &VisualEffect, pass_index: usize) -> Ve
     let mut values = Vec::with_capacity(20);
     values.extend_from_slice(&[1.0, 0.0, 0.0, 0.0]);
     let mut encoded = effect.encoded();
+    if let VisualEffect::ExEditBlur { radii, .. } = effect {
+        let (radius, vertical) = blur_passes(*radii).nth(pass_index).unwrap_or_default();
+        encoded[1] = radius as f32;
+        encoded[2] = f32::from(vertical);
+        encoded[8] = f32::from(pass_index + 1 == effect.pass_count());
+    }
     encoded[7] = pass_index as f32;
     values.extend_from_slice(&encoded);
     values

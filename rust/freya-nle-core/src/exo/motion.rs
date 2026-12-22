@@ -5,6 +5,7 @@
 //! fabricated values: an unsupported call lets the importer fall back instead.
 
 use super::encoding::TextEncoding;
+use super::globals::{RandomStream, lua_number};
 use luna_core::runtime::Value;
 use luna_core::version::LuaVersion;
 use luna_core::vm::{LuaError, Vm};
@@ -121,6 +122,7 @@ pub fn evaluate_motion(
     let count = context.duration.min(MAX_SAMPLES);
     let last_frame = i64::from(context.duration - 1);
     let intervals = i64::from((count - 1).max(1));
+    let random = RandomStream::default();
     (0..count)
         .map(|index| {
             let frame = ((i64::from(index) * last_frame + intervals / 2) / intervals) as i32;
@@ -135,7 +137,7 @@ pub fn evaluate_motion(
                 .build();
             vm.set_jit_enabled(false);
             vm.set_loader_input_budget(MAX_LUA_BYTES);
-            let result = evaluate_frame(&mut vm, body, context, search, frame);
+            let result = evaluate_frame(&mut vm, body, context, search, frame, random.clone());
             let left = vm.instr_budget_remaining().unwrap_or(0);
             budget.finish_sample(allowance - left.max(0));
             if left <= 0 {
@@ -147,27 +149,103 @@ pub fn evaluate_motion(
 }
 
 /// Do not use luna's package library: its live `package.path` allows unrestricted
-/// file reads, and its loader byte limit applies only after those reads.
-pub(super) const MODULE_LOADER: &str = r#"
+/// file reads, and its loader byte limit applies only after those reads. Share
+/// the per-VM cache with Lua, never the native search paths or a DLL loader.
+const MODULE_LOADER: &str = r#"
     local read_module, type, error = _read_motion_module, type, error
     _read_motion_module, load, loadstring, print, collectgarbage = nil, nil, nil, nil, nil
-    -- This VM disarms its instruction budget when exhausted. A motion must not catch that error.
+    -- The VM disarms its instruction budget when exhausted. Never catch errors.
     pcall, xpcall, newproxy, getfenv, setfenv = nil, nil, nil, nil, nil
-    math.random, math.randomseed = nil, nil
-    local loaded, loading, requests = {}, {}, 0
-    function require(name)
+    math.random, math.randomseed = _exedit_random, _exedit_randomseed
+    _exedit_random, _exedit_randomseed = nil, nil
+    local loaded = { _G = _G, math = math, string = string, table = table }
+    local preload = {}
+    local loading, requests = {}, 0
+    package = { loaded = loaded, preload = preload, path = '', cpath = '' }
+    loaded.package = package
+    local function resolve(name)
         if type(name) ~= 'string' then error('expected a Lua module name') end
-        if loaded[name] ~= nil then return loaded[name] end
+        if loaded[name] then return true, loaded[name] end
         if loading[name] then error('recursive Lua module load') end
         requests = requests + 1
         if requests > 8 then error('too many Lua module loads') end
+        local loader, reason = preload[name]
+        if loader == nil then loader, reason = read_module(name) end
+        if loader == nil then return false, reason end
         loading[name] = true
-        local value = read_module(name)(name)
-        if value == nil then value = true end
+        loaded[name] = nil
+        local value = loader(name)
+        if value == nil then
+            value = loaded[name]
+            if value == nil then value = true end
+        end
         loading[name], loaded[name] = nil, value
+        return true, value
+    end
+    local function required(name)
+        local ok, value = resolve(name)
+        if not ok then error(value, 0) end
         return value
     end
+    require = required
+    -- Draw scripts probe for optional modules with pcall(require, name).
+    -- Only lookup misses are recoverable, not errors from executing a module.
+    if _allow_module_probes then
+        _allow_module_probes = nil
+        function pcall(fn, name)
+            if fn ~= required then error('unsupported:pcall', 0) end
+            return resolve(name)
+        end
+        -- Some drawing modules probe for optional settings and use their
+        -- built-in curves if opening the file fails. No path is ever looked
+        -- up, including in the module directories, and no handle is created.
+        io = { open = function(path)
+            if type(path) ~= 'string' and type(path) ~= 'number' then
+                error('io.open expects a file name')
+            end
+            return nil, 'Permission denied', 13
+        end }
+        loaded.io = io
+    end
+    -- A module may cache require or pcall. Switch their shared upvalues,
+    -- not just the globals, and discard the previous entry's failed loads.
+    local probe, pkg = pcall, package
+    return function(reader)
+        read_module, loading, requests = reader, {}, 0
+        require, pcall, package = required, probe, pkg
+    end
 "#;
+
+pub(super) fn module_reader(
+    vm: &mut Vm,
+    search: [Option<&Path>; 2],
+    encoding: Option<TextEncoding>,
+) -> Value {
+    let search = search.map(|directory| {
+        directory
+            .and_then(Path::to_str)
+            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
+    });
+    let [local, root] = search;
+    let code_page = encoding
+        .and_then(TextEncoding::legacy_code_page)
+        .map_or(Value::Nil, Value::Int);
+    vm.native_with(read_module, Box::new([local, root, code_page]))
+}
+
+/// Bootstrap a fresh VM once. Only the host receives the entry-switch closure.
+pub(super) fn install_module_loader(
+    vm: &mut Vm,
+    loader: Value,
+    allow_probes: bool,
+) -> Result<Value, LuaError> {
+    vm.set_global("_read_motion_module", loader)?;
+    if allow_probes {
+        vm.set_global("_allow_module_probes", true)?;
+    }
+    let values = vm.eval_chunk(MODULE_LOADER, "ExEdit module setup")?;
+    Ok(values[0])
+}
 
 fn evaluate_frame(
     vm: &mut Vm,
@@ -175,21 +253,12 @@ fn evaluate_frame(
     context: &MotionContext<'_>,
     search: [Option<&Path>; 2],
     frame: i32,
+    random: RandomStream,
 ) -> Result<f64, MotionError> {
-    let search = search.map(|directory| {
-        directory
-            .and_then(Path::to_str)
-            .map_or(Value::Nil, |path| Value::Str(vm.intern_str(path)))
-    });
-    let [local, root] = search;
-    let code_page = context
-        .module_encoding
-        .and_then(TextEncoding::legacy_code_page)
-        .map_or(Value::Nil, Value::Int);
-    let loader = vm.native_with(read_module, Box::new([local, root, code_page]));
-    vm.set_global("_read_motion_module", loader)
+    super::globals::install(vm, frame, context.duration, random)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
-    vm.eval_chunk(MODULE_LOADER, "ExEdit motion setup")
+    let reader = module_reader(vm, search, context.module_encoding);
+    install_module_loader(vm, reader, false)
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
 
     let getpoint = vm.native_with(
@@ -217,13 +286,13 @@ fn evaluate_frame(
     let result = vm
         .eval_chunk(body, "ExEdit motion entry")
         .map_err(|error| MotionError::Runtime(vm.error_text(&error)))?;
-    numeric(result.first().copied().unwrap_or(Value::Nil)).ok_or(MotionError::NoResult)
+    lua_number(result.first().copied().unwrap_or(Value::Nil)).ok_or(MotionError::NoResult)
 }
 
 /// Reads a required AviUtl Lua module from the script's own directory or the package's
 /// script root, the two roots ExEdit's own `package.path` template searches. Shared with
 /// the custom-object runtime, which resolves modules under the same rules.
-pub(super) fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
     let Value::Str(name) = vm.nat_arg(function, arguments, 0) else {
         return Err(host_error(vm, "expected a Lua module name"));
     };
@@ -290,10 +359,10 @@ pub(super) fn read_module(vm: &mut Vm, function: u32, arguments: u32) -> Result<
             return Ok(vm.nat_return(function, &[Value::Closure(chunk)]));
         }
     }
-    Err(host_error(
-        vm,
-        "AviUtl Lua module not available in the module directory",
-    ))
+    let reason = vm.intern_str(&format!(
+        "AviUtl Lua module '{name}' not available in the module directory"
+    ));
+    Ok(vm.nat_return(function, &[Value::Nil, Value::Str(reason)]))
 }
 
 /// Charges Lua source bytes to the VM's instruction budget, so compilation and repeated
@@ -323,8 +392,8 @@ fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             },
             b"time" => match option {
                 Value::Nil => vm.nat_upval(function, 3),
-                _ if numeric(option) == Some(0.0) => Value::Float(0.0),
-                _ if numeric(option) == Some(1.0) => vm.nat_upval(function, 4),
+                _ if lua_number(option) == Some(0.0) => Value::Float(0.0),
+                _ if lua_number(option) == Some(1.0) => vm.nat_upval(function, 4),
                 _ => {
                     return Err(host_error(
                         vm,
@@ -343,12 +412,12 @@ fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
             }
         },
         point => {
-            if !(option.is_nil() || numeric(option) == Some(0.0))
-                || !(component_count.is_nil() || numeric(component_count) == Some(1.0))
+            if !(option.is_nil() || lua_number(option) == Some(0.0))
+                || !(component_count.is_nil() || lua_number(component_count) == Some(1.0))
             {
                 return Err(host_error(vm, "linked motion components are unavailable"));
             }
-            let index = match numeric(point) {
+            let index = match lua_number(point) {
                 Some(0.0) => 0,
                 Some(1.0) => 1,
                 _ => return Err(host_error(vm, "motion point is outside the imported range")),
@@ -359,46 +428,53 @@ fn getpoint(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError>
     Ok(vm.nat_return(function, &[value]))
 }
 
-fn numeric(value: Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(value as f64),
-        Value::Float(value) if value.is_finite() => Some(value),
-        _ => None,
-    }
-}
-
 /// `obj.interpolation(t, p0, p1, p2, p3)` with one to three components per point.
-fn interpolation(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+pub(super) fn interpolation(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> {
+    // The overload is selected by thresholds. Scripts can pass extra values
+    // (for example, from an unparenthesized multiple return).
     let width = match arguments {
-        5 => 1,
-        9 => 2,
-        13 => 3,
-        _ => {
-            return Err(host_error(
-                vm,
-                "obj.interpolation expects four matching points",
-            ));
+        13.. => 3,
+        9.. => 2,
+        _ => 1,
+    };
+    let mut read = |index| {
+        let n = super::globals::number(vm, function, arguments, index)?;
+        if n.is_finite() {
+            Ok(n)
+        } else {
+            Err(host_error(vm, "non-finite interpolation argument"))
         }
     };
-    let read = |index| numeric(vm.nat_arg(function, arguments, index));
-    let Some(t) = read(0).filter(|t| (0.0..=1.0).contains(t)) else {
-        return Err(host_error(vm, "invalid interpolation position"));
-    };
-    let mut output = [Value::Nil; 3];
-    for component in 0..width {
-        let [Some(p0), Some(p1), Some(p2), Some(p3)] =
-            [0, 1, 2, 3].map(|point| read(1 + point * width + component))
-        else {
-            return Err(host_error(vm, "invalid interpolation point"));
-        };
-        output[component as usize] = Value::Float(
-            0.5 * (2.0 * p1
-                + (-p0 + p2) * t
-                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
-                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t),
-        );
+    let t = read(0)?;
+    let mut points = [[0.0; 3]; 4];
+    for (i, component) in points.iter_mut().flat_map(|p| &mut p[..width]).enumerate() {
+        *component = read(1 + i as u32)?;
     }
-    Ok(vm.nat_return(function, &output[..width as usize]))
+    let result = interpolate(t, points);
+    if !result.iter().all(|n| n.is_finite()) {
+        return Err(host_error(vm, "non-finite interpolation result"));
+    }
+    Ok(vm.nat_return(function, &result.map(Value::Float)[..width]))
+}
+
+/// ExEdit uses a cubic Bézier with handles weighted by adjacent 3D chord
+/// lengths. Keep t unclamped: direction scripts look one frame past t=1.
+fn interpolate(t: f64, points: [[f64; 3]; 4]) -> [f64; 3] {
+    let delta = [0, 1, 2].map(|i| [0, 1, 2].map(|j| points[i + 1][j] - points[i][j]));
+    let lengths = delta.map(|[x, y, z]| (x * x + y * y + z * z).sqrt());
+    if lengths[1] == 0.0 {
+        return points[1];
+    }
+    let s = 1.0 - t;
+    [0, 1, 2].map(|axis| {
+        let handle = |i: usize| {
+            (lengths[i] * delta[i + 1][axis] + lengths[i + 1] * delta[i][axis])
+                / (2.0 * (lengths[i] + lengths[i + 1]))
+        };
+        let a = points[1][axis];
+        let b = points[2][axis];
+        s * s * (s * a + 3.0 * t * (a + handle(0))) + t * t * (t * b + 3.0 * s * (b - handle(1)))
+    })
 }
 
 fn host_error(vm: &mut Vm, message: &str) -> LuaError {
@@ -461,6 +537,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(samples[0].value, 0.5);
+    }
+
+    #[test]
+    fn scalar_motion_handles_depend_on_the_neighbouring_chords() {
+        let samples = evaluate_motion(
+            "return obj.interpolation(obj.getpoint('index'), -1,0,3,9)",
+            &context(),
+            &MotionBudget::default(),
+        )
+        .unwrap();
+        // The two inner handles are 0.75 and 1, not Catmull-Rom tangents.
+        assert_eq!(samples[5].value, 1.03125);
+    }
+
+    #[test]
+    fn motion_colors_share_the_drawing_scripts_object_clock() {
+        let samples = evaluate_motion(
+            "local r,g,b=RGB(HSV(0,100,100,240,100,100)); return g",
+            &context(),
+            &MotionBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(samples[0].value, 0.0);
+        assert_eq!(samples[5].value, 255.0);
+        assert_eq!(samples[9].value, 102.0);
+    }
+
+    #[test]
+    fn motion_random_stream_advances_across_samples_but_not_imports() {
+        let sample = || {
+            evaluate_motion(
+                "return math.random(0,32766)",
+                &context(),
+                &MotionBudget::default(),
+            )
+            .unwrap()
+        };
+        let values = sample();
+        assert_eq!(values, sample());
+        assert_eq!(
+            values.iter().take(4).map(|s| s.value).collect::<Vec<_>>(),
+            [41.0, 18467.0, 6334.0, 26500.0]
+        );
+    }
+
+    #[test]
+    fn motion_modules_have_a_fresh_cache_for_each_sample() {
+        let samples = evaluate_motion(
+            "assert(not package.loaded.helper and not _read_motion_module and not _allow_module_probes); \
+             package.preload.helper=function() return { value=obj.getpoint('time') } end; \
+             local h=require('helper'); assert(package.loaded.helper==h); return h.value",
+            &context(),
+            &MotionBudget::default(),
+        ).unwrap();
+        assert_eq!(samples[5].value, 0.25);
     }
 
     #[test]

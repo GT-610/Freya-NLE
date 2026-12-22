@@ -100,6 +100,7 @@ impl ExportPlannerRuntime {
                         .media_directory()
                         .map(std::path::Path::to_path_buf),
                 );
+                planner.set_exporting(true);
                 planner.set_native_definitions(effect_catalog.native_definitions());
                 self.planner = Some(planner);
             }
@@ -1198,6 +1199,15 @@ pub(super) fn update_export(
         Ok((planned, project_path)) => {
             for warning in planned.warnings {
                 log::warn!(target: "export", "Export planning warning: {warning}");
+            }
+            // The planner refused this animation, so the decoder never receives
+            // the replay it would need. Encoding the frames anyway would publish
+            // a file without that animation and still report success.
+            if let Some(reason) = planned.omitted_animation.first() {
+                manager.borrow_mut().fail_current_frame(format!(
+                    "Frame render error: {reason}; the export would omit it"
+                ));
+                return;
             }
             manager.borrow_mut().submit_scene(
                 planned.scene,

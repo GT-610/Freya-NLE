@@ -7,7 +7,9 @@ pub mod easing;
 pub mod effect_catalog;
 pub mod effect_selection;
 pub mod exo_import;
-pub mod exo_mapping;
+/// The localized ExEdit name tables. They live in `freya-nle-core`, which the script
+/// runtime reads too; the alias keeps this crate's public path unchanged.
+pub use freya_nle_core::exo::mapping as exo_mapping;
 mod file_io;
 pub mod fragment;
 pub mod lifecycle;

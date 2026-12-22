@@ -443,7 +443,7 @@ fn preserved_clip_extras(object: &ExoObject) -> BTreeMap<String, Value> {
 
 /// Translates ExEdit's 図形 object, which is a solid regular polygon.
 ///
-/// `FUN_10073470` hands the object's size to the rasteriser as the polygon's half-extent:
+/// Classic ExEdit hands the object's size to the rasteriser as the polygon's half-extent:
 /// the vertex loops run from `-size` to `+size`, so a figure is `2 * 大小` across. A positive
 /// `长宽比` shrinks the vertical axis by that percentage and a negative one shrinks the
 /// horizontal axis, which maps onto our width and height.
@@ -832,7 +832,60 @@ impl ScriptMetadataBudget {
     }
 }
 
-/// Composes the `--dialog` value block an ExEdit object carries: every dialog
+/// Classic --color, --file and --param are alternatives to --dialog.
+/// Re-emit typed values, not arbitrary source from a path or colour.
+fn single_control_values(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
+    if let Some(default) = entry.color {
+        let stored = filter.script_parameter().and_then(|block| {
+            let pairs = parse_dialog_values(block);
+            let value = pairs.get("color").map_or(block, String::as_str).trim();
+            let value = value.trim_matches(['\'', '"']);
+            if let Some(hex) = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                value.parse().ok()
+            }
+        });
+        let color = stored.or_else(|| filter.color("color")).unwrap_or(default);
+        return Some(format!("color=0x{color:06x}"));
+    }
+    if entry.file {
+        if let Some(block) = filter.script_parameter() {
+            let pairs = parse_dialog_values(block);
+            let value = pairs.get("file").map_or(block, String::as_str).trim();
+            if value.starts_with(['\'', '"', '[']) && is_dialog_literal(value) {
+                return Some(format!("file={value}"));
+            }
+            if !pairs.contains_key("file") {
+                return Some(format!("file={}", Value::from(block)));
+            }
+        }
+        return filter
+            .value("file")
+            .map(|path| format!("file={}", Value::from(path)));
+    }
+    let mut params = parse_dialog_values(entry.param.as_deref()?);
+    if let Some(block) = filter.script_parameter() {
+        params.extend(parse_dialog_values(block));
+    }
+    let items = params
+        .into_iter()
+        .filter_map(|(name, value)| {
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            Some(format!("{name}={}", literal_default(&value)?))
+        })
+        .collect::<Vec<_>>();
+    (!items.is_empty()).then(|| items.join(";\n"))
+}
+
+/// Composes the parameter block an ExEdit object carries: every dialog
 /// variable with the value the object file stored, or the entry's declared default
 /// when it stored none. ExEdit sets these as globals before the script runs.
 ///
@@ -840,7 +893,7 @@ impl ScriptMetadataBudget {
 /// expressions are not defaults; an explicit stored value takes precedence.
 pub fn compose_dialog(entry: &ScriptEntry, filter: &ExoFilter) -> Option<String> {
     if entry.dialog.is_empty() {
-        return None;
+        return single_control_values(entry, filter);
     }
     let stored = filter
         .script_parameter()
@@ -897,6 +950,9 @@ fn literal_default(default: &str) -> Option<String> {
         return None;
     }
     // Numbers and colours keep their written form; booleans normalize.
+    if trimmed.eq_ignore_ascii_case("nil") {
+        return Some("nil".to_owned());
+    }
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return Some(trimmed.to_ascii_lowercase());
     }
@@ -2471,7 +2527,45 @@ mod tests {
     }
 
     #[test]
+    fn classic_single_control_parameters_reach_the_script_as_typed_values() {
+        use freya_nle_core::exo::ScriptFile;
+        let compose = |declaration: &str, key: &str, value: &str| {
+            let script =
+                ScriptFile::parse(format!("@example\n--{declaration}\nobj.draw()").as_bytes());
+            let filter = ExoFilter::new([(key.into(), value.into())]);
+            compose_dialog(&script.entries[0], &filter)
+        };
+        for (key, value, expected) in [
+            ("param", "", "color=0x001122"),
+            ("param", "local color=0x00ff00;", "color=0x00ff00"),
+            ("param", "color=255;", "color=0x0000ff"),
+            ("color", "010203", "color=0x010203"),
+            ("param", "color=fn()", "color=0x001122"),
+        ] {
+            assert_eq!(
+                compose("color:0x001122", key, value).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            compose("file:", "param", r#"local file="a;b.png";"#).as_deref(),
+            Some(r#"file="a;b.png""#)
+        );
+        assert_eq!(
+            compose("file:", "file", r#"C:\x\a"b.png"#).as_deref(),
+            Some(r#"file="C:\\x\\a\"b.png""#)
+        );
+        assert_eq!(compose("file:", "param", "file=fn()").as_deref(), None);
+        assert_eq!(
+            compose("param:dx=10;dy=20;bad=f()", "param", "local dx=-5;obj.x=7").as_deref(),
+            Some("dx=-5;\ndy=20")
+        );
+    }
+
+    #[test]
     fn dialog_defaults_exclude_computed_values() {
+        assert_eq!(literal_default("nil"), Some("nil".to_owned()));
+        assert_eq!(literal_default(" NIL "), Some("nil".to_owned()));
         for value in [
             "{fn()}",
             "{1 + 2}",
@@ -2494,7 +2588,8 @@ mod tests {
 --dialog:Artist's style,style=plain;Title,title="default";Options,options={1;2};Size,size={1;2;bounds={min=-4;max=5};[4]="a;b"}
 --dialog:A,a={} -- note
 --dialog:B,b=2
-assert(type(a) == "table" and b == 2)
+--dialog:C,c=nil
+assert(type(a) == "table" and b == 2 and c == nil)
 assert(style == "plain" and title == "a;b" and options[2] == "c;d")
 assert(size[2] == 2 and size.bounds.min == -4 and size[4] == "a;b")
 assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
@@ -2518,6 +2613,16 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         let mut plan =
             freya_nle_core::api::SceneRenderPlan::from_document(&document, document.scenes[0].id)
                 .unwrap();
+        let dialog = &document.clips[0].effects[0].params["scriptDialog"];
+        assert!(
+            dialog.as_str().is_some_and(|value| value.contains("c=nil")),
+            "{dialog}"
+        );
+        assert!(
+            !dialog
+                .as_str()
+                .is_some_and(|value| value.contains("c=\"nil\""))
+        );
         let frame = plan.evaluate(0);
         frame.layers[0]
             .script
@@ -2576,14 +2681,14 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/zoom.anm"),
-            "--track0:倍率,0,400,100\nobj.zoom = obj.track0 / 100\n",
+            "--track0:倍率,0,400,100\nassert(getoption('track_mode',0)==1 and getoption('track_mode',1)==5)\nassert(getvalue(0,0,0)==150 and getvalue(0,-1/obj.framerate,-1)==206)\nobj.zoom = obj.track0 / 100\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
         let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
                     [0]\nstart=1\nend=30\nlayer=1\n\
                     [0.0]\n_name=テキスト\ntext=4F4D4F4D\nsize=2\n\
-                    [0.1]\n_name=アニメーション効果\nname=zoom\ntrack0=150,208,1\n\
+                    [0.1]\n_name=アニメーション効果\nname=zoom\ntrack0=150,208,1\ntrack1=3,3,37\n\
                     [0.2]\n_name=標準描画\nX=0.0\nY=0.0\n";
         let file = ExoFile::parse(data.as_bytes()).unwrap();
         let (catalog, _) = EffectCatalog::load();
@@ -2636,13 +2741,13 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
         std::fs::create_dir_all(package.path().join("script")).unwrap();
         std::fs::write(
             package.path().join("script/dot.obj"),
-            "--track0:半径,0,100,20\nobj.load(\"figure\",\"円\",0xff0000,obj.track0)\nobj.draw()\n",
+            "--track0:半径,0,100,20\n--color:0x123456\nassert(getoption('track_mode')==1 and getvalue(0,0,-1)==73)\nobj.load(\"figure\",\"円\",color,obj.track0)\nobj.draw()\n",
         )
         .unwrap();
         let scripts = ScriptCatalog::scan(package.path());
         let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
                     [0]\nstart=1\nend=30\nlayer=2\n\
-                    [0.0]\n_name=カスタムオブジェクト\nname=dot\ntrack0=15,73,1\ncheck0=100\n\
+                    [0.0]\n_name=カスタムオブジェクト\nname=dot\ntrack0=15,73,1\ncheck0=100\nparam=color=0xff0000;\n\
                     [0.1]\n_name=標準描画\nX=10.0\nY=20.0\n";
         let file = ExoFile::parse(data.as_bytes()).unwrap();
         let (catalog, _) = EffectCatalog::load();

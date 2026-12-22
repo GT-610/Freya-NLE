@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn reads_a_value_with_a_precision_artifact() {
-        // As written by ExEdit in `script/[ティム]/1280_720_6.exo`.
+        // As ExEdit writes it for a 1280x720 project.
         let track = TrackValue::parse("180.0,90.00000000000001.0,1").unwrap();
         assert_eq!(track.start, 180.0);
         assert_eq!(track.end, Some(90.00000000000001));

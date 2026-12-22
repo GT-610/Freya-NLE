@@ -165,6 +165,23 @@ struct AudioChunk {
     samples: Vec<f32>,
 }
 
+/// Script-selected media must be a regular file, not a URL, a playlist,
+/// an image sequence or a demuxer that treats arbitrary bytes as raw PCM.
+fn local_media_input(path: &Path) -> Result<ffmpeg::format::context::Input, MediaError> {
+    ffmpeg::init()?;
+    let path = path.canonicalize()?;
+    if !path.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+    }
+    let mut options = ffmpeg::Dictionary::new();
+    options.set("protocol_whitelist", "file");
+    options.set(
+        "format_whitelist",
+        "wav,aiff,flac,ogg,mp3,aac,ac3,wv,ape,asf,avi,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mpeg,mpegts,flv,yuv4mpegpipe",
+    );
+    Ok(ffmpeg::format::input_with_dictionary(path, options)?)
+}
+
 /// Stateful, seekable audio decoder with a bounded four-second PCM cache.
 pub struct AudioDecoder {
     input: ffmpeg::format::context::Input,
@@ -182,7 +199,18 @@ impl AudioDecoder {
             return Err(MediaError::InvalidSampleRate);
         }
         ffmpeg::init()?;
-        let input = ffmpeg::format::input(path)?;
+        Self::from_input(ffmpeg::format::input(path)?, Some(sample_rate))
+    }
+
+    /// Open script-selected audio without converting it to the project rate.
+    pub fn open_local_native(path: &Path) -> Result<Self, MediaError> {
+        Self::from_input(local_media_input(path)?, None)
+    }
+
+    fn from_input(
+        input: ffmpeg::format::context::Input,
+        output_rate: Option<u32>,
+    ) -> Result<Self, MediaError> {
         let stream = input
             .streams()
             .best(Type::Audio)
@@ -198,6 +226,10 @@ impl AudioDecoder {
         };
         let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
         let decoder = context.decoder().audio()?;
+        let sample_rate = output_rate.unwrap_or_else(|| decoder.rate());
+        if sample_rate == 0 {
+            return Err(MediaError::InvalidSampleRate);
+        }
         Ok(Self {
             input,
             stream_index,
@@ -211,6 +243,21 @@ impl AudioDecoder {
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    pub fn source_channels(&self) -> u32 {
+        self.decoder.ch_layout().channels()
+    }
+
+    /// One short, sample-aligned read without filling the playback cache.
+    /// Start a little early for codecs that need preceding packets to prime.
+    pub fn decode_window(&mut self, start: i64, count: usize) -> Result<AudioSamples, MediaError> {
+        if start < 0 || count > audio_chunk_frames(self.sample_rate) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        let seek = (start - i64::from(self.sample_rate / 10)).max(0);
+        let samples = self.decode_span(start, count, seek)?;
+        Ok(AudioSamples { samples })
     }
 
     /// Decodes `frame_count` stereo sample frames beginning at `start_seconds`.
@@ -267,12 +314,20 @@ impl AudioDecoder {
     fn decode_chunk(&mut self, index: i64) -> Result<Vec<f32>, MediaError> {
         let chunk_frames = audio_chunk_frames(self.sample_rate);
         let chunk_start_frame = index.saturating_mul(chunk_frames as i64);
-        let chunk_start_seconds = chunk_start_frame as f64 / f64::from(self.sample_rate);
+        self.decode_span(chunk_start_frame, chunk_frames, chunk_start_frame)
+    }
+
+    fn decode_span(
+        &mut self,
+        chunk_start_frame: i64,
+        chunk_frames: usize,
+        seek_frame: i64,
+    ) -> Result<Vec<f32>, MediaError> {
         let chunk_end_frame = chunk_start_frame.saturating_add(chunk_frames as i64);
-        self.seek_to(chunk_start_seconds)?;
+        self.seek_to(seek_frame as f64 / f64::from(self.sample_rate))?;
         let mut resampler = None;
         let mut output = vec![0.0; chunk_frames * 2];
-        let mut fallback_frame = chunk_start_frame;
+        let mut fallback_frame = seek_frame;
         let mut reached_end = false;
 
         while !reached_end {
@@ -459,12 +514,24 @@ pub struct VideoDecoder {
     last_frame: Option<VideoFrame>,
     cache: VecDeque<(i64, VideoFrame)>,
     cache_bytes: usize,
+    duration_seconds: Option<f64>,
 }
 
 impl VideoDecoder {
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         ffmpeg::init()?;
-        let input = ffmpeg::format::input(path)?;
+        Self::from_input(path.to_path_buf(), ffmpeg::format::input(path)?)
+    }
+
+    /// Open a script-selected local video without allowing network or playlist inputs.
+    pub fn open_local(path: &Path) -> Result<Self, MediaError> {
+        Self::from_input(path.canonicalize()?, local_media_input(path)?)
+    }
+
+    fn from_input(
+        path: PathBuf,
+        input: ffmpeg::format::context::Input,
+    ) -> Result<Self, MediaError> {
         let stream = input
             .streams()
             .best(Type::Video)
@@ -478,6 +545,15 @@ impl VideoDecoder {
         } else {
             stream_start as f64 * time_base
         };
+        let stream_seconds = if stream.duration() > 0 {
+            stream.duration() as f64 * time_base
+        } else if input.duration() > 0 {
+            input.duration() as f64 / 1_000_000.0
+        } else {
+            0.0
+        };
+        let duration_seconds =
+            (stream_seconds.is_finite() && stream_seconds > 0.0).then_some(stream_seconds);
         let frame_rate = stream.avg_frame_rate();
         let source_fps = if frame_rate.denominator() == 0 {
             0.0
@@ -496,7 +572,7 @@ impl VideoDecoder {
             Flags::BILINEAR,
         )?;
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             input,
             stream_index,
             time_base,
@@ -509,12 +585,40 @@ impl VideoDecoder {
             last_frame: None,
             cache: VecDeque::new(),
             cache_bytes: 0,
+            duration_seconds,
         })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.decoder.width(), self.decoder.height())
+    }
+
+    /// Presentation duration of the selected video stream, if the container
+    /// reports it. Frame selection uses the rounded source frame index.
+    pub fn duration_seconds(&self) -> Option<f64> {
+        self.duration_seconds
     }
 
     /// Returns the average source frame rate reported by the video stream.
     pub fn source_fps(&self) -> f64 {
         self.source_fps
+    }
+
+    pub fn decode_nearest(&mut self, seconds: f64) -> Result<VideoFrame, MediaError> {
+        if !self.source_fps.is_finite() || self.source_fps <= 0.0 {
+            return self.decode_at(seconds.max(0.0));
+        }
+        let mut index = (seconds.max(0.0) * self.source_fps + 0.5).floor();
+        if let Some(duration) = self.duration_seconds {
+            // Container durations can be a few ULPs above the last frame's
+            // end; do not invent an extra trailing frame from that rounding.
+            let last = (duration * self.source_fps - 1e-6).floor();
+            index = index.min(last.max(0.0));
+        }
+        // The threshold lies halfway between the previous frame and the
+        // selected one, so decode_at returns the first frame at or above it.
+        let threshold = ((index - 0.5).max(0.0) / self.source_fps).max(0.0);
+        self.decode_at(threshold)
     }
 
     pub fn decode_at(&mut self, timestamp_seconds: f64) -> Result<VideoFrame, MediaError> {
@@ -722,6 +826,39 @@ mod tests {
     }
 
     #[test]
+    fn local_video_selects_the_nearest_frame_and_keeps_its_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.y4m");
+        let mut video = b"YUV4MPEG2 W4 H4 F10:1 Ip A1:1 C420jpeg\n".to_vec();
+        for luma in [16_u8, 128, 235] {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend(std::iter::repeat_n(luma, 16));
+            video.extend(std::iter::repeat_n(128, 8));
+        }
+        std::fs::write(&path, video).unwrap();
+        let mut decoder = VideoDecoder::open_local(&path).unwrap();
+        assert_eq!(decoder.dimensions(), (4, 4));
+        assert_eq!(decoder.source_fps(), 10.0);
+        assert!((decoder.duration_seconds().unwrap() - 0.3).abs() < 1e-6);
+        let mut seen = Vec::new();
+        // 0.05 is the midpoint: half up picks frame 1, just below picks 0.
+        for time in [0.049, 0.05, 0.149, 0.15, 0.9, 0.0] {
+            let frame = decoder
+                .decode_nearest(time)
+                .unwrap_or_else(|error| panic!("at {time}: {error:?}"));
+            assert_eq!((frame.width, frame.height), (4, 4));
+            assert!(frame.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            seen.push((time, frame.rgba[0]));
+        }
+        assert!(seen[0].1 < seen[1].1 && seen[3].1 > seen[0].1);
+        assert_eq!(seen[1].1, seen[2].1);
+        assert_eq!(seen[3].1, seen[4].1);
+        assert_eq!(seen[5].1, seen[0].1);
+        assert!(VideoDecoder::open_local(dir.path().join("levels.y4m").as_path()).is_ok());
+        assert!(VideoDecoder::open_local(Path::new("http://127.0.0.1/no.y4m")).is_err());
+    }
+
+    #[test]
     #[ignore = "requires an ffmpeg binary on PATH"]
     fn decodes_a_real_generated_video_when_ffmpeg_cli_is_available() {
         if Command::new("ffmpeg").arg("-version").output().is_err() {
@@ -765,6 +902,9 @@ mod tests {
         assert_eq!(decoder.decode_at(0.0).expect("frame is cached"), first);
         let later = decoder.decode_at(0.15).expect("later frame decodes");
         assert!(later.timestamp_seconds >= 0.1);
+        let mut local = VideoDecoder::open_local(&path).expect("script media policy allows mkv");
+        let nearest = local.decode_nearest(0.15).expect("nearest frame decodes");
+        assert_eq!(nearest.timestamp_seconds, later.timestamp_seconds);
         let rewound = decoder.decode_at(0.0).expect("backward request seeks");
         assert_eq!((rewound.width, rewound.height), (16, 8));
         assert_eq!(
@@ -813,6 +953,18 @@ mod tests {
             .expect("generated audio duration probes")
             .expect("generated audio reports a duration");
         assert!((duration - 0.3).abs() < 0.02);
+
+        let mut native = AudioDecoder::open_local_native(&path).unwrap();
+        assert_eq!(
+            (native.source_channels(), native.sample_rate()),
+            (1, 24_000)
+        );
+        let window = native.decode_window(5_111, 800).unwrap();
+        assert!(native.cache.is_empty());
+        assert_eq!(native.decode_range(5_111. / 24_000., 800).unwrap(), window);
+        let past = native.decode_window(48_000, 800).unwrap();
+        assert_eq!(past.samples, vec![0.; 1600]);
+        drop(native);
 
         let mut decoder = AudioDecoder::open(&path, 48_000).expect("generated audio opens");
         assert_eq!(decoder.sample_rate(), 48_000);

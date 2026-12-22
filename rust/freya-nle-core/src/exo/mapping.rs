@@ -1,15 +1,16 @@
-//! Translation tables between ExEdit object files and AviQtl-Plus catalogue entries.
+//! Localized ExEdit names shared by the object-file importer and script host.
+//! Track scales and offsets apply to serialized fields, not Lua arguments.
 //!
 //! ExEdit identifies an object or filter by its localized display name (`_name`), because
-//! that name is a pointer into the running `exedit.auf`'s own table. The Chinese translation
+//! that name is a pointer into classic ExEdit's own table. The Chinese translation
 //! pack therefore rewrote every built-in name, while script-backed objects keep an ASCII
 //! `name=` identifier. A reader has to accept every localization that exists in the wild, so
 //! each table below lists the Chinese names of the pack this work targets, the original
 //! Japanese names, and the English names some tools emit.
 //!
-//! Parameter tables follow the same idea: `轨` entries name the parameter in each language and
-//! describe the linear conversion into our units. Anything not listed here is preserved by the
-//! importer as a disabled placeholder instead of being guessed at.
+//! Parameter tables follow the same idea: entries name the parameter in each language and
+//! describe the linear conversion into the host effect units. Anything not listed here is
+//! preserved by the importer as a disabled placeholder instead of being guessed at.
 
 /// How one ExEdit trackbar maps onto a catalogue parameter.
 #[derive(Debug, Clone, Copy)]
@@ -193,7 +194,7 @@ pub const OBJECTS: &[ObjectMapping] = &[
 
 /// ExEdit's 図形 object and its built-in figure types.
 ///
-/// `FUN_10073470` turns the stored figure type into a vertex count:
+/// classic ExEdit turns the stored figure type into a vertex count:
 ///
 /// ```text
 /// if (type == 1) { fill the whole object rectangle }
@@ -316,7 +317,10 @@ pub const FILTERS: &[FilterMapping] = &[
             param: "color",
         }],
         integers: &[],
-        flags: &[(&["保持亮度", "輝度を保持"], "preserveLuma")],
+        flags: &[(
+            &["保持亮度", "亮度保持", "輝度を保持", "preserveLuma"],
+            "preserveLuma",
+        )],
     },
     FilterMapping {
         effect_id: "diffuse_light",
@@ -375,7 +379,7 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "color_correction",
-        aliases: &["色调修正", "色調補正", "Color correction"],
+        aliases: &["色调修正", "色彩修正", "色調補正", "Color correction"],
         tracks: &[
             // Both sides store these as percentages against 100, so the values carry over
             // unchanged. The Japanese names were on the wrong pair: 明るさ is brightness and
@@ -392,7 +396,7 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "emission",
-        aliases: &["辉光", "発光", "Emission"],
+        aliases: &["发光", "発光", "Emission"],
         tracks: &[
             track(&["强度", "強さ", "strength"], "strength", 0.1),
             track(&["扩散度", "拡散", "diffusion"], "diffusion", 0.1),
@@ -521,7 +525,7 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "glow",
-        aliases: &["发光", "グロー", "Glow"],
+        aliases: &["辉光", "グロー", "Glow"],
         tracks: &[
             track(&["强度", "強さ", "intensity"], "intensity", 0.1),
             track(&["扩散度", "拡散", "radius"], "radius", 0.1),
@@ -602,12 +606,12 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "image_loop",
-        aliases: &["图像拼贴", "イメージループ", "Image loop"],
+        aliases: &["图像拼贴", "画像ループ", "イメージループ", "Image loop"],
         tracks: &[
-            track(&["横向数", "横"], "countX", 1.0),
-            track(&["纵向数", "縦"], "countY", 1.0),
-            track(&["速度X", "速度X"], "intervalX", 1.0),
-            track(&["速度Y", "速度Y"], "intervalY", 1.0),
+            track(&["横向数", "横回数", "横"], "countX", 1.0),
+            track(&["纵向数", "縦回数", "縦"], "countY", 1.0),
+            track(&["速度X"], "intervalX", 1.0),
+            track(&["速度Y"], "intervalY", 1.0),
         ],
         colors: &[],
         integers: &[],

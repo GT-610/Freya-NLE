@@ -1,6 +1,7 @@
 //! wgpu composition independent of egui and window-system types.
 
 mod effects;
+mod pixels;
 mod procedural;
 mod script;
 mod shape;
@@ -9,7 +10,9 @@ mod text;
 pub use effects::{NativeEffectMode, NativeRenderDefinition, VisualEffect};
 pub use procedural::{ProceduralRasterError, rasterize_procedural_object};
 pub use script::{
-    ScriptRasterError, evaluate_script_layer, pixels_for_plan, rasterize_script_object,
+    ScriptFrameBuffer, ScriptRasterError, evaluate_script_layer, pixels_for_plan,
+    rasterize_animation, rasterize_animation_with_frame, rasterize_script_layer,
+    rasterize_script_object, script_text_measure,
 };
 pub use shape::{ShapeRasterError, rasterize_shape};
 pub use text::{TextRasterError, TextRasterizer, set_emoji_directories};
@@ -492,15 +495,43 @@ fn apply_visual_effects(
                 color.a *= first.y;
             }
             case 2u: {
-                let luma = dot(color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-                var gray = vec3<f32>(luma);
-                if first.z <= 0.5 {
-                    let base_luma = dot(third.rgb, vec3<f32>(0.299, 0.587, 0.114));
-                    if base_luma > 0.001 {
-                        gray = third.rgb * (luma / base_luma);
-                    }
+                var delta = third.rgb - color.rgb;
+                if first.z > 0.5 {
+                    // In preserve mode ExEdit mixes only Cb/Cr, leaving Y intact.
+                    delta -= vec3<f32>(dot(delta, vec3<f32>(0.299, 0.587, 0.114)));
                 }
-                color = vec4<f32>(mix(color.rgb, gray, first.y), color.a);
+                color = vec4<f32>(clamp(color.rgb + delta * first.y, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
+            }
+            case 46u: {
+                let dy = round(4096.0 * dot(color.rgb, vec3<f32>(0.299,0.587,0.114))) - first.y;
+                let distance = select(select(dy, -dy, first.w == 1.0), -abs(dy), first.w >= 2.0);
+                var coverage = step(-first.z, distance);
+                if first.z > 0.0 && first.w != 3.0 {
+                    coverage = clamp(1.0 + distance / first.z, 0.0, 1.0);
+                }
+                color.a *= coverage;
+            }
+            case 45u: {
+                // Classic ExEdit adjusts 12-bit Y and the two signed colour
+                // differences. Its hue rotation uses the larger component,
+                // not the Euclidean length, as the new radius.
+                let y = dot(color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                var c = round((color.br - y) * vec2<f32>(4096.0 / 1.772, 4096.0 / 1.402));
+                let radius = max(abs(c.x), abs(c.y));
+                if second.x != 0.0 && radius > 0.0 {
+                    let phase = trunc(atan2(c.y, c.x) * 10430.37835) + second.x;
+                    let angle = phase * 0.000095873799;
+                    c = trunc(vec2<f32>(cos(angle), sin(angle)) * radius);
+                }
+                c = floor(c * first.w / 256.0);
+                var light = floor(round(y * 4096.0) * first.z / 256.0) + first.y;
+                if second.y > 0.5 {
+                    let roll = min(1.0 + light / 1024.0, 3.0 - light / 4096.0);
+                    c = floor(c * clamp(roll, 0.0, 1.0));
+                    light = clamp(light, 0.0, 8192.0);
+                }
+                let delta = vec3<f32>(1.402 * c.y, -0.344136 * c.x - 0.714136 * c.y, 1.772 * c.x);
+                color = vec4<f32>((light + delta) / 4096.0, color.a);
             }
             case 3u: {
                 var hsl = effect_rgb_to_hsl(color.rgb);
@@ -561,6 +592,31 @@ fn apply_visual_effects(
                 }
                 let range_mask = smoothstep(first.z, first.z * 0.5, hue_difference);
                 color = vec4<f32>(mix(color.rgb, third.rgb, range_mask * first.w), color.a);
+            }
+            case 44u: {
+                let delta = (uv - 0.5) * target_size - first.yz;
+                let radial = second.z >= 16.0;
+                let mode = u32(second.z) & 15u;
+                let distance = select(-dot(delta, second.xy), length(delta), radial);
+                var t = step(0.0, distance);
+                if first.w > 0.0 {
+                    t = clamp(distance / first.w + select(0.5, 0.0, radial), 0.0, 1.0);
+                }
+                let tint = mix(third, fourth, t);
+                let base_rgb = color.rgb;
+                var blended = tint.rgb;
+                switch mode {
+                    case 1u: { blended = base_rgb + tint.rgb; }
+                    case 2u: { blended = base_rgb - tint.rgb; }
+                    case 3u: { blended = base_rgb * tint.rgb; }
+                    case 4u: { blended = 1.0 - (1.0 - base_rgb) * (1.0 - tint.rgb); }
+                    case 5u, 6u, 7u, 8u, 9u: { blended = exedit_mix(mode, base_rgb, tint.rgb); }
+                    case 10u: { blended = max(base_rgb + tint.rgb - 1.0, vec3<f32>(0.0)); }
+                    case 11u: { blended = clamp(base_rgb + 2.0 * tint.rgb - 1.0, vec3<f32>(0.0), vec3<f32>(2.0)); }
+                    case 12u: { blended = abs(base_rgb - tint.rgb); }
+                    default: {}
+                }
+                color = vec4<f32>(mix(base_rgb, blended, tint.a), color.a);
             }
             case 9u: {
                 let offset = uv - first.zw;
@@ -654,6 +710,43 @@ fn apply_visual_effects(
                     alpha_factor = smoothstep(0.0, blur, abs(distance) - (-second.x * 0.5));
                 }
                 color *= alpha_factor;
+            }
+            case 43u: {
+                // A flip samples the preceding pass; colour-only inversion can
+                // stay inline and must use the accumulated colour instead.
+                if any(first.yz > vec2<f32>(0.5)) {
+                    let source = select(uv, 1.0 - uv, first.yz > vec2<f32>(0.5));
+                    color = textureSample(layer_texture, layer_sampler, source);
+                }
+                let y = dot(color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                let light = select(y, 1.0 - y, first.w > 0.5);
+                let chroma = (color.rgb - y) * select(1.0, -1.0, second.x > 0.5);
+                let alpha = select(color.a, 1.0 - color.a, second.y > 0.5);
+                color = vec4<f32>(light + chroma, alpha);
+            }
+            case 42u: {
+                // Object pixels, integer centre and a 16.16 normal. Signed
+                // bands feather from the edge, not symmetrically across it.
+                let p = vec2<i32>(uv * target_size) - vec2<i32>(target_size * 0.5) - vec2<i32>(first.yz);
+                let d = p.x * i32(second.x) + p.y * i32(second.y);
+                let span = (i32(second.z) << 16u) + i32(third.x);
+                let half_width = i32(first.w) << 15u;
+                var edge = d + span / 2;
+                if half_width > 0 {
+                    edge = half_width - abs(d);
+                } else if half_width < 0 {
+                    edge = abs(d) + half_width;
+                }
+                if edge <= 0 {
+                    color.a = 0.0;
+                } else if edge < span {
+                    let phase = edge * 16 / ((span + 255) >> 8u);
+                    let cosine = cos(f32(phase) * (3.141592653589793 / 4096.0));
+                    // The classic table truncates just below the midpoint.
+                    let keep = select(i32(2048.0 * (1.0 - cosine)), 2047, phase == 2048);
+                    let alpha = i32(round(color.a * 4096.0)) * keep >> 12u;
+                    color.a = f32((alpha * 255 + 2048) >> 12u) / 255.0;
+                }
             }
             case 16u: {
                 var pixel = uv * target_size;
@@ -1333,8 +1426,208 @@ fn effect_vertex(@builtin(vertex_index) index: u32) -> VertexOutput {
     return output;
 }
 
+fn split_sample(pos: vec2<i32>) -> vec4<f32> {
+    if any(pos < vec2<i32>(0)) || any(pos >= vec2<i32>(textureDimensions(layer_texture))) {
+        return vec4<f32>(0.0);
+    }
+    let p = textureLoad(layer_texture,pos,0);
+    return vec4<f32>(p.rgb*p.a,p.a);
+}
+
+fn mosaic_bytes(pos: vec2<i32>) -> vec4<i32> {
+    return vec4<i32>(round(textureLoad(layer_texture, pos, 0) * 255.0));
+}
+
+// Match ScriptPixel's signed YC conversion before weighting by coverage.
+fn mosaic_sample(pos: vec2<i32>) -> vec4<i32> {
+    let p = mosaic_bytes(pos);
+    let a = ((p.a * 64 + 1) * 16448) >> 16u;
+    let rgb = p.rgb * 64 + vec3<i32>(18);
+    let yc = ((rgb.r * vec3<i32>(4918, -2775, 8224)) >> vec3<u32>(16u))
+           + ((rgb.g * vec3<i32>(9655, -5449, -6887)) >> vec3<u32>(16u))
+           + ((rgb.b * vec3<i32>(1875, 8224, -1337)) >> vec3<u32>(16u))
+           + vec3<i32>(-3, 1, 1);
+    return vec4<i32>((yc * a) >> vec3<u32>(12u), a);
+}
+
+fn mosaic_pack(v: vec4<i32>, index: i32) -> vec4<f32> {
+    return vec4<f32>((v >> vec4<u32>(u32(index) * 8u)) & vec4<i32>(255)) / 255.0;
+}
+
+fn mosaic_row(start: vec2<i32>, width: i32) -> vec4<i32> {
+    if width < 3 {
+        var sum = mosaic_sample(start);
+        if width == 2 { sum += mosaic_sample(start + vec2<i32>(1, 0)); }
+        return sum;
+    }
+    let low = mosaic_bytes(start);
+    let mid = mosaic_bytes(start + vec2<i32>(1, 0));
+    let high = mosaic_bytes(start + vec2<i32>(2, 0));
+    return low + mid * 256 + ((high << vec4<u32>(24u)) >> vec4<u32>(8u));
+}
+
+fn exedit_mosaic(p: vec2<i32>, size: i32, tile: bool, stage: i32) -> vec4<f32> {
+    if size <= 1 { return textureLoad(layer_texture, p, 0); }
+    let dims = vec2<i32>(textureDimensions(layer_texture));
+    let step = vec2<i32>(size);
+    let edge = p - (p + step - (dims / 2) % step) % step;
+    let lo = max(edge, vec2<i32>(0));
+    let hi = min(edge + step, dims);
+    let span = hi - lo;
+    let count = span.x * span.y;
+    if stage == 0 {
+        // A row of up to 2000 pixels fits in signed 24 bits. Keep its sum
+        // in three unorm texels so sparse highlights survive both axes.
+        if span.x < 3 { return textureLoad(layer_texture, p, 0); }
+        if p.x - lo.x >= 3 { return vec4<f32>(0.0); }
+        var sum = vec4<i32>(0);
+        for (var x = lo.x; x < hi.x; x++) { sum += mosaic_sample(vec2<i32>(x, p.y)); }
+        return mosaic_pack(sum, p.x - lo.x);
+    }
+    // Store the block mean in two adjacent texels, vertically for a narrow
+    // edge. A one-pixel corner needs no intermediate representation.
+    let next = lo + select(vec2<i32>(1, 0), vec2<i32>(0, 1), span.x == 1);
+    if stage == 1 {
+        if count == 1 { return textureLoad(layer_texture, p, 0); }
+        if any(p != lo) && any(p != next) { return vec4<f32>(0.0); }
+        var total = vec4<f32>(0.0);
+        for (var y = lo.y; y < hi.y; y++) {
+            total += vec4<f32>(mosaic_row(vec2<i32>(lo.x, y), span.x));
+        }
+        let mean = vec4<f32>(total.xyz * 4096.0 / max(total.w, 1.0), total.w / f32(count));
+        return mosaic_pack(vec4<i32>(mean), i32(all(p == next)));
+    }
+    var yc: vec4<i32>;
+    if count == 1 {
+        let s = mosaic_sample(p);
+        yc = vec4<i32>(s.xyz * 4096 / max(s.w, 1), s.w);
+    } else {
+        let high = mosaic_bytes(next);
+        yc = mosaic_bytes(lo) + ((high << vec4<u32>(24u)) >> vec4<u32>(16u));
+    }
+    if tile && any(p + vec2<i32>(1) == edge + step) {
+        yc = vec4<i32>(yc.xyz - (yc.xyz >> vec3<u32>(2u)), yc.w);
+    } else if tile && any(p == edge) {
+        yc.x += yc.x >> 2u;
+    }
+    let y = (yc.x * 16320) >> 16u;
+    let rgb = vec3<i32>(y + ((yc.z * 22881) >> 16u),
+        y + ((yc.y * -5616) >> 16u) + ((yc.z * -11655) >> 16u), y + ((yc.y * 28919) >> 16u));
+    let rgba = vec4<i32>(rgb, (yc.w * 16320) >> 16u);
+    return vec4<f32>((rgba + vec4<i32>(3)) >> vec4<u32>(2u)) / 255.0;
+}
+
 @fragment
 fn effect_fragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    let first = effect_chain.values[0];
+    if first.x == 51.0 {
+        return exedit_mosaic(vec2<i32>(input.position.xy), i32(first.y), first.z > 0.5,
+                             i32(effect_chain.values[1].w));
+    }
+    if first.x == 50.0 {
+        let pos = vec2<i32>(input.position.xy);
+        let src = textureLoad(layer_texture,pos,0);
+        let a = src.a * first.z;
+        var dst = vec4<f32>(0.0);
+        if first.w == 0.0 {
+            // A later blur can grow the object. Centre the saved canvas in
+            // the larger texture rather than stretching it over the halo.
+            let size = vec2<i32>(textureDimensions(mask_texture));
+            let q = pos - (vec2<i32>(textureDimensions(layer_texture)) - size)/2;
+            if all(q >= vec2<i32>(0)) && all(q < size) {
+                dst = textureLoad(mask_texture,q,0);
+            }
+        }
+        let s = src.rgb*a;
+        let d = dst.rgb*dst.a;
+        var rgb = s + d*(1.0-a);
+        var alpha = a + dst.a*(1.0-a);
+        switch u32(first.y) {
+            case 1u: { rgb = s+d; alpha = min(a+dst.a,1.0); }
+            case 2u, 5u, 6u, 7u, 8u, 9u: {
+                let blended = exedit_mix(u32(first.y), dst.rgb, src.rgb);
+                rgb = s*(1.0-dst.a)+d*(1.0-a)+blended*a*dst.a;
+            }
+            case 3u: { rgb = s*(1.0-dst.a)+d*(1.0-a)+s*d; }
+            case 4u: { rgb = s+d-s*d; }
+            default: {}
+        }
+        return vec4<f32>(rgb/max(alpha,0.000001),alpha);
+    }
+    if first.x == 49.0 {
+        let second = effect_chain.values[1];
+        let origin = vec2<i32>(input.position.xy) - vec2<i32>(second.yz);
+        let radius = i32(first.y);
+        if radius == 0 { return textureLoad(layer_texture, origin, 0); }
+        let axis = select(vec2<i32>(1,0), vec2<i32>(0,1), first.z > 0.5);
+        let size = vec2<i32>(textureDimensions(layer_texture));
+        var total = vec4<f32>(0.0);
+        var count = 0.0;
+        for (var i = -radius; i <= radius; i++) {
+            let pos = origin + i*axis;
+            if all(pos >= vec2<i32>(0)) && all(pos < size) {
+                let p = textureLoad(layer_texture,pos,0);
+                var rgb = p.rgb;
+                if first.w > 0.0 {
+                    // Keep logarithmic luma and signed chroma in the unorm
+                    // intermediates; converting back to RGB here clips highlights.
+                    if second.w == 0.0 {
+                        let y = dot(rgb,vec3<f32>(0.299,0.587,0.114));
+                        let c = round((rgb.br-y)*vec2<f32>(256.0/1.772,256.0/1.402));
+                        rgb = vec3<f32>(y,min(c+128.0,vec2<f32>(255.0))/255.0);
+                    }
+                    rgb.x = exp(first.w * rgb.x);
+                }
+                total += vec4<f32>(rgb*p.a,p.a);
+                count += 1.0;
+            }
+        }
+        if total.a == 0.0 { return vec4<f32>(0.0); }
+        var rgb = total.rgb/total.a;
+        if first.w > 0.0 {
+            rgb.x = log(rgb.x)/first.w;
+            if effect_chain.values[2].x > 0.5 {
+                let c = (rgb.yz*255.0-128.0)/256.0;
+                rgb = rgb.x + vec3<f32>(1.402*c.y,-0.344136*c.x-0.714136*c.y,1.772*c.x);
+            }
+        }
+        let divisor = select(2.0*first.y+1.0,count,second.x>0.5);
+        return vec4<f32>(rgb,total.a/divisor);
+    }
+    if first.x == 48.0 {
+        let origin = vec2<i32>(input.position.xy) - vec2<i32>(effect_chain.values[1].yz);
+        let offsets = effect_chain.values[2];
+        if all(offsets == vec4<f32>(0.0)) {
+            return textureLoad(layer_texture, origin, 0);
+        }
+        let red = split_sample(origin + vec2<i32>(offsets.xy));
+        let green = split_sample(origin + vec2<i32>(offsets.zw));
+        let blue = split_sample(origin + vec2<i32>(effect_chain.values[3].xy));
+        let base = split_sample(origin);
+        let rgb = mix(base.rgb,vec3<f32>(red.r,green.g,blue.b),first.y);
+        let alpha = mix(base.a,(red.a+green.a+blue.a)/3.0,first.y);
+        let divisor = select(min(3.0*alpha,1.0),alpha,first.z > 0.5);
+        return vec4<f32>(rgb / max(divisor,0.000001),alpha);
+    }
+    if first.x == 47.0 {
+        let second = effect_chain.values[1];
+        let size = vec2<i32>(textureDimensions(layer_texture));
+        let origin = vec2<i32>(input.position.xy) - vec2<i32>(second.yz);
+        let half_count = i32(first.w);
+        var total = vec4<f32>(0.0);
+        var count = 0.0;
+        for (var i = -half_count; i <= half_count; i++) {
+            let offset = (vec2<i32>(first.yz) * i + vec2<i32>(32768)) >> vec2<u32>(16u);
+            let pos = origin + offset;
+            if all(pos >= vec2<i32>(0)) && all(pos < size) {
+                let p = textureLoad(layer_texture, pos, 0);
+                total += vec4<f32>(p.rgb * p.a, p.a);
+                count += 1.0;
+            }
+        }
+        let divisor = select(2.0 * first.w + 1.0, count, second.x > 0.5);
+        return vec4<f32>(total.rgb / max(total.a, 0.000001), total.a / max(divisor, 1.0));
+    }
     let target_size = vec2<f32>(textureDimensions(layer_texture));
     return apply_visual_effects(
         textureSample(layer_texture, layer_sampler, input.uv),
@@ -1376,6 +1669,20 @@ fn blend_overlay(base: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
         1.0 - 2.0 * (1.0 - base) * (1.0 - blend),
         base >= vec3<f32>(0.5)
     );
+}
+
+fn exedit_mix(mode: u32, base: vec3<f32>, src: vec3<f32>) -> vec3<f32> {
+    switch mode {
+        case 2u: { return max(base - src, vec3<f32>(0.0)); }
+        case 5u: { return blend_overlay(base, src); }
+        case 6u: { return max(base, src); }
+        case 7u: { return min(base, src); }
+        case 8u, 9u: {
+            let delta_y = dot(src - base, vec3<f32>(0.299, 0.587, 0.114));
+            return select(base + delta_y, src - delta_y, mode == 9u);
+        }
+        default: { return src; }
+    }
 }
 
 fn blend_soft_light_channel(base: f32, blend: f32) -> f32 {
@@ -1683,6 +1990,11 @@ impl CompositionSource<'_> {
 pub struct CompositionLayer<'a> {
     /// Stable for one clip and media source while the preview is alive.
     pub cache_key: u64,
+    /// A script that samples the composite must draw after its sources.
+    /// Camera and timeline sorting apply within each consecutive group.
+    pub group: u32,
+    /// Already projected onto the frame; do not project again through the scene camera.
+    pub screen_space: bool,
     pub source: CompositionSource<'a>,
     pub timeline_layer: i32,
     pub transform: LayerTransform,
@@ -1753,6 +2065,9 @@ fn ordered_composition_layers<'layers, 'source>(
         .unwrap_or_else(|| default_camera(projection.logical_size.1.max(1) as f32));
     let mut ordered = layers.iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
+        if left.group != right.group {
+            return left.group.cmp(&right.group);
+        }
         let left_depth = qt_transparent_camera_depth(left.transform, camera);
         let right_depth = qt_transparent_camera_depth(right.transform, camera);
         right_depth
@@ -2202,6 +2517,14 @@ impl Compositor {
             target_format: self.target_format,
         };
         for layer in &ordered {
+            let projection = if layer.screen_space {
+                ProjectionContext {
+                    camera: None,
+                    ..projection
+                }
+            } else {
+                projection
+            };
             if let Some(gpu_layer) = self.layers.get_mut(&layer.cache_key) {
                 gpu_layer.update(gpu, layer, projection);
             } else {
@@ -2565,14 +2888,44 @@ struct EffectPassPlan {
     destination: usize,
 }
 
+fn draw_boundaries(effect: &VisualEffect) -> Option<(bool, bool)> {
+    match effect {
+        VisualEffect::ExEditDraw { first, last, .. } => Some((*first, *last)),
+        _ => None,
+    }
+}
+
 fn effect_pass_plan(effects: &[VisualEffect]) -> Vec<EffectPassPlan> {
     let mut plan = Vec::with_capacity(effects.iter().map(VisualEffect::pass_count).sum());
     let mut current_source = None;
+    let mut canvas = None;
     for (effect_index, effect) in effects.iter().enumerate() {
+        // A live drawing canvas occupies a fourth slot alongside the filter's
+        // input and two ping-pong destinations. Draws do not mutate the input.
+        if let Some((first, last)) = draw_boundaries(effect) {
+            let original = if first { None } else { canvas };
+            let destination = (0..3)
+                .find(|&slot| Some(slot) != current_source && Some(slot) != original)
+                .unwrap();
+            plan.push(EffectPassPlan {
+                effect_index,
+                pass_index: 0,
+                source: current_source,
+                original,
+                destination,
+            });
+            if last {
+                current_source = Some(destination);
+                canvas = None;
+            } else {
+                canvas = Some(destination);
+            }
+            continue;
+        }
         let original = current_source;
-        let available_destinations = [0, 1, 2]
-            .into_iter()
-            .filter(|candidate| Some(*candidate) != original)
+        let available_destinations = (0..4)
+            .filter(|candidate| Some(*candidate) != original && Some(*candidate) != canvas)
+            .take(2)
             .collect::<Vec<_>>();
         for pass_index in 0..effect.pass_count() {
             let destination = available_destinations[pass_index % available_destinations.len()];
@@ -2589,15 +2942,76 @@ fn effect_pass_plan(effects: &[VisualEffect]) -> Vec<EffectPassPlan> {
     plan
 }
 
+/// Keep ping-pong reuse within a size, but never stretch the input to a
+/// growing filter or rescale an earlier effect's pixel coordinates.
+fn effect_targets(
+    plan: &mut [EffectPassPlan],
+    padding: &[[u32; 2]],
+    mut size: (u32, u32),
+) -> Vec<(u32, u32)> {
+    let mut slots = [None; 4];
+    let mut sizes = Vec::new();
+    for pass in plan {
+        pass.source = pass
+            .source
+            .map(|i| slots[i].expect("previous pass wrote this slot"));
+        pass.original = pass
+            .original
+            .map(|i| slots[i].expect("previous effect wrote this slot"));
+        let [x, y] = padding[pass.effect_index];
+        if pass.pass_index == 0 {
+            size = (size.0 + 2 * x, size.1 + 2 * y);
+        }
+        let slot = &mut slots[pass.destination];
+        if slot.is_none_or(|i| sizes[i] != size) {
+            *slot = Some(sizes.len());
+            sizes.push(size);
+        }
+        pass.destination = slot.unwrap();
+    }
+    sizes
+}
+
+fn effect_pass_values(effect: &VisualEffect, index: usize, cropped: bool) -> Vec<f32> {
+    let mut values = encode_effect_pass(effect, index);
+    let padding = effect_padding(effect);
+    if !cropped && index == 0 && padding != [0, 0] {
+        // second.yz is the origin shift for growing script effects.
+        values[9..11].copy_from_slice(&padding.map(|v| v as f32));
+    }
+    values
+}
+
+fn effect_padding(effect: &VisualEffect) -> [u32; 2] {
+    match effect {
+        VisualEffect::ExEditBlur {
+            radii,
+            fixed: false,
+            ..
+        } => radii.map(|v| v.min(1000)),
+        VisualEffect::ExEditRgbSplit { displacement, .. } => {
+            displacement.map(|v| v.unsigned_abs().min(2000))
+        }
+        VisualEffect::ExEditDirectionalBlur {
+            radius,
+            fixed: false,
+            ..
+        } => [(*radius).min(500); 2],
+        _ => [0, 0],
+    }
+}
+
 struct GpuEffectPasses {
-    _textures: [wgpu::Texture; 3],
-    views: [wgpu::TextureView; 3],
+    _textures: Vec<wgpu::Texture>,
+    views: Vec<wgpu::TextureView>,
+    padding: Vec<[u32; 2]>,
+    cropped: bool,
     uniforms: Vec<wgpu::Buffer>,
     bind_groups: Vec<wgpu::BindGroup>,
     native_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     compute_passes: Vec<Option<ComputeEffectPass>>,
     destinations: Vec<usize>,
-    effect_pass_counts: Vec<usize>,
+    effect_layouts: Vec<(usize, Option<(bool, bool)>)>,
     native_shader_hashes: Vec<Option<u64>>,
     size: (u32, u32),
     output_index: usize,
@@ -2678,6 +3092,7 @@ struct ComputeDispatch {
 }
 
 struct ComputeEffectPass {
+    size: (u32, u32),
     pipeline: wgpu::ComputePipeline,
     workgroup: [u32; 2],
     dispatches: Vec<ComputeDispatch>,
@@ -2712,17 +3127,29 @@ impl GpuEffectPasses {
         effects: &[VisualEffect],
     ) -> Self {
         debug_assert!(effects.iter().any(VisualEffect::requires_sequential_passes));
-        let textures = [
-            create_composition_texture(gpu.device, gpu.target_format, size),
-            create_composition_texture(gpu.device, gpu.target_format, size),
-            create_composition_texture(gpu.device, gpu.target_format, size),
-        ];
-        let views = [
-            textures[0].create_view(&wgpu::TextureViewDescriptor::default()),
-            textures[1].create_view(&wgpu::TextureViewDescriptor::default()),
-            textures[2].create_view(&wgpu::TextureViewDescriptor::default()),
-        ];
-        let plan = effect_pass_plan(effects);
+        let padding = effects.iter().map(effect_padding).collect::<Vec<_>>();
+        let mut plan = effect_pass_plan(effects);
+        let mut sizes = effect_targets(&mut plan, &padding, size);
+        // A script can chain many growing effects. Above the device limit or
+        // scratch budget keep the kernels but crop their halos to the layer.
+        let limit = gpu.device.limits().max_texture_dimension_2d.min(8192);
+        let pixels = sizes
+            .iter()
+            .map(|&(w, h)| u64::from(w) * u64::from(h))
+            .sum::<u64>();
+        let cropped = sizes.iter().any(|&(w, h)| w.max(h) > limit) || pixels > 128 * 1024 * 1024;
+        if cropped {
+            plan = effect_pass_plan(effects);
+            sizes = effect_targets(&mut plan, &vec![[0, 0]; effects.len()], size);
+        }
+        let textures = sizes
+            .iter()
+            .map(|&s| create_composition_texture(gpu.device, gpu.target_format, s))
+            .collect::<Vec<_>>();
+        let views = textures
+            .iter()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect::<Vec<_>>();
         let mut uniforms = Vec::with_capacity(plan.len());
         let mut bind_groups = Vec::with_capacity(plan.len());
         let mut native_pipelines = Vec::with_capacity(plan.len());
@@ -2731,16 +3158,21 @@ impl GpuEffectPasses {
         // Storage textures are writable on every format the compositor is
         // instantiated with today; anything else keeps the render pipeline.
         let compute_supported = gpu.target_format == wgpu::TextureFormat::Rgba8Unorm;
-        let effect_pass_counts = effects
+        let effect_layouts = effects
             .iter()
-            .map(VisualEffect::pass_count)
+            .map(|e| (e.pass_count(), draw_boundaries(e)))
             .collect::<Vec<_>>();
         for pass_plan in &plan {
+            let size = sizes[pass_plan.destination];
             let input_view = pass_plan.source.map_or(source_view, |index| &views[index]);
             let original_view = pass_plan
                 .original
                 .map_or(source_view, |index| &views[index]);
-            let values = encode_effect_pass(&effects[pass_plan.effect_index], pass_plan.pass_index);
+            let values = effect_pass_values(
+                &effects[pass_plan.effect_index],
+                pass_plan.pass_index,
+                cropped,
+            );
             uniforms.push(
                 gpu.device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2883,6 +3315,7 @@ impl GpuEffectPasses {
                             })
                             .collect();
                         Some(ComputeEffectPass {
+                            size,
                             pipeline,
                             workgroup,
                             dispatches,
@@ -2896,13 +3329,15 @@ impl GpuEffectPasses {
         Self {
             _textures: textures,
             views,
+            padding,
+            cropped,
+            size: sizes[*destinations.last().unwrap()],
             uniforms,
             bind_groups,
             native_pipelines,
             compute_passes,
             destinations,
-            effect_pass_counts,
-            size,
+            effect_layouts,
             native_shader_hashes: effects
                 .iter()
                 .map(VisualEffect::native_shader_hash)
@@ -2919,7 +3354,7 @@ impl GpuEffectPasses {
         let mut uniform_index = 0;
         for effect in effects {
             for pass_index in 0..effect.pass_count() {
-                let values = encode_effect_pass(effect, pass_index);
+                let values = effect_pass_values(effect, pass_index, self.cropped);
                 queue.write_buffer(&self.uniforms[uniform_index], 0, &f32_slice_bytes(&values));
                 if let Some(compute) = self
                     .compute_passes
@@ -2942,10 +3377,15 @@ impl GpuEffectPasses {
     }
 
     fn matches_effects(&self, effects: &[VisualEffect]) -> bool {
-        self.effect_pass_counts
+        self.padding
             .iter()
             .copied()
-            .eq(effects.iter().map(VisualEffect::pass_count))
+            .eq(effects.iter().map(effect_padding))
+            && self
+                .effect_layouts
+                .iter()
+                .copied()
+                .eq(effects.iter().map(|e| (e.pass_count(), draw_boundaries(e))))
             && self
                 .native_shader_hashes
                 .iter()
@@ -2989,8 +3429,8 @@ impl GpuEffectPasses {
                 for dispatch in &compute.dispatches {
                     pass.set_bind_group(0, &dispatch.bind_group, &[]);
                     pass.dispatch_workgroups(
-                        self.size.0.div_ceil(compute.workgroup[0]).max(1),
-                        self.size.1.div_ceil(compute.workgroup[1]).max(1),
+                        compute.size.0.div_ceil(compute.workgroup[0]).max(1),
+                        compute.size.1.div_ceil(compute.workgroup[1]).max(1),
                         1,
                     );
                 }
@@ -3062,22 +3502,12 @@ impl GpuLayer {
                 texture.create_view(&wgpu::TextureViewDescriptor::default()),
             ),
         };
-        let uniform_values = layer_uniform(
-            projection.logical_size,
-            layer.source.size(),
-            layer.transform,
-            layer.crop,
-            layer.blend_mode,
-            projection.camera,
-            layer.mask.is_some(),
-        );
-        let uniform = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("freya-nle-compositor-layer-uniform"),
-                contents: &f32_bytes(uniform_values),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("freya-nle-compositor-layer-uniform"),
+            size: std::mem::size_of::<[f32; 24]>() as u64,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let effect_passes = layer
             .effects
             .iter()
@@ -3085,6 +3515,21 @@ impl GpuLayer {
             .then(|| {
                 GpuEffectPasses::new(gpu, layer.source.size(), &view, &uniform, layer.effects)
             });
+        gpu.queue.write_buffer(
+            &uniform,
+            0,
+            &f32_bytes(layer_uniform(
+                projection.logical_size,
+                effect_passes
+                    .as_ref()
+                    .map_or(layer.source.size(), |passes| passes.size),
+                layer.transform,
+                layer.crop,
+                layer.blend_mode,
+                projection.camera,
+                layer.mask.is_some(),
+            )),
+        );
         let effect_values = if effect_passes.is_some() {
             encode_effect_chain(&[])
         } else {
@@ -3198,7 +3643,9 @@ impl GpuLayer {
             0,
             &f32_bytes(layer_uniform(
                 projection.logical_size,
-                layer.source.size(),
+                self.effect_passes
+                    .as_ref()
+                    .map_or(layer.source.size(), |passes| passes.size),
                 layer.transform,
                 layer.crop,
                 layer.blend_mode,
@@ -3530,6 +3977,8 @@ mod tests {
     ) -> CompositionLayer<'_> {
         CompositionLayer {
             cache_key,
+            group: 0,
+            screen_space: false,
             source: CompositionSource::Frame(frame),
             timeline_layer,
             transform,
@@ -3643,6 +4092,68 @@ mod tests {
             field_of_view_degrees: 30.0,
         };
         assert_eq!(ordered_cache_keys(&layers, Some(&side_camera)), vec![1, 2]);
+    }
+
+    #[test]
+    fn repeated_draws_preserve_both_the_canvas_and_the_filtered_input() {
+        let draw = |first, last| VisualEffect::ExEditDraw {
+            blend: 1,
+            alpha: 1.0,
+            first,
+            last,
+        };
+        let blur = VisualEffect::ExEditBlur {
+            radii: [4, 3],
+            fixed: false,
+            glow: 60,
+        };
+        let effects = [
+            VisualEffect::Fade { opacity: 0.6 },
+            draw(true, false),
+            blur.clone(),
+            draw(false, false),
+            blur,
+            draw(false, true),
+            VisualEffect::Fade { opacity: 0.1 },
+        ];
+        let mut plan = effect_pass_plan(&effects);
+        let padding = effects.iter().map(effect_padding).collect::<Vec<_>>();
+        let sizes = effect_targets(&mut plan, &padding, (16, 12));
+        for (start, end) in [(1, 6), (6, 11)] {
+            assert_eq!(plan[start + 1].source, plan[start].source);
+            assert_eq!(plan[end].original, Some(plan[start].destination));
+            assert!(
+                plan[start + 1..=end]
+                    .iter()
+                    .all(|p| p.destination != plan[start].destination)
+            );
+        }
+        assert_eq!(plan[12].source, Some(plan[11].destination));
+        assert_eq!(sizes[plan[12].destination], (32, 24));
+        assert!(
+            plan.iter()
+                .all(|p| p.source != Some(p.destination) && p.original != Some(p.destination))
+        );
+    }
+
+    #[test]
+    fn growing_effects_keep_their_input_geometry_and_reuse_equal_targets() {
+        let blur = VisualEffect::ExEditDirectionalBlur {
+            radius: 3,
+            angle: 25.0,
+            fixed: false,
+        };
+        let fade = VisualEffect::Fade { opacity: 0.5 };
+        let effects = [fade.clone(), blur.clone(), fade.clone(), fade, blur];
+        let mut plan = effect_pass_plan(&effects);
+        let padding = effects.iter().map(effect_padding).collect::<Vec<_>>();
+        let sizes = effect_targets(&mut plan, &padding, (16, 12));
+        assert_eq!(sizes, [(16, 12), (22, 18), (22, 18), (28, 24)]);
+        assert_eq!(plan[1].destination, plan[3].destination);
+        for pair in plan.windows(2) {
+            assert_eq!(pair[1].source, Some(pair[0].destination));
+            assert_ne!(pair[1].source, Some(pair[1].destination));
+        }
     }
 
     #[test]

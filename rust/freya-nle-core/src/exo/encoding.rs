@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn detects_and_decodes_gbk_from_the_chinese_pack() {
-        // "标准属性" and "缩放率", as stored by the AviUtl CN packs.
+        // "标准属性" and "缩放率", as ExEdit stores them.
         let bytes = [0xb1, 0xea, 0xd7, 0xbc, 0xca, 0xf4, 0xd0, 0xd4];
         assert_eq!(TextEncoding::detect(&bytes), TextEncoding::Gbk);
         assert_eq!(TextEncoding::Gbk.decode(&bytes), "标准属性");
