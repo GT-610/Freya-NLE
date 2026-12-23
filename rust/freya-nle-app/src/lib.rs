@@ -1,6 +1,8 @@
 //! Framework-neutral application state shared by desktop frontends.
 
 pub mod audio_plugin;
+pub mod aup2_import;
+pub mod aup_import;
 pub mod backup;
 pub mod clip_insert;
 pub mod easing;

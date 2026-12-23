@@ -570,6 +570,19 @@ fn build_object_effect(
         if let Some(text) = filter.utf16_text("text") {
             effect.params.insert("text".to_owned(), Value::from(text));
         }
+        // ExEdit writes the text spacing as the byte it stores, so a negative spacing
+        // arrives as 252 and has to come back as -4 before it reaches the layout.
+        for (key, param) in [("spacing_x", "letterSpacing"), ("spacing_y", "lineSpacing")] {
+            if let Some(value) = filter.named_integer(key) {
+                let signed = match value {
+                    128..=255 => value - 256,
+                    _ => value,
+                };
+                effect
+                    .params
+                    .insert(param.to_owned(), Value::from(signed as f64));
+            }
+        }
         if let Some(font) = filter.value("font").filter(|font| !font.is_empty()) {
             effect
                 .params
@@ -1808,6 +1821,33 @@ mod tests {
             track["points"][0]["interp"],
             Value::from("ease_in_out_quint")
         );
+    }
+
+    #[test]
+    fn a_negative_text_spacing_written_as_a_byte_becomes_signed() {
+        let (catalog, _) = EffectCatalog::load();
+        // AviUtl writes the two spacing bytes as unsigned digits; -4 arrives as 252 and
+        // -100 as 156.
+        let data = "[exedit]\r\nwidth=1280\r\nheight=720\r\nrate=30\r\nscale=1\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n[0.0]\r\n_name=テキスト\r\n\
+                    spacing_x=252\r\nspacing_y=156\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("text object file");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let text = outcome
+            .clips
+            .iter()
+            .flat_map(|clip| &clip.effects)
+            .find(|effect| effect.id == "text")
+            .expect("a text effect");
+        assert_eq!(text.params["letterSpacing"], Value::from(-4.0));
+        assert_eq!(text.params["lineSpacing"], Value::from(-100.0));
     }
 
     #[test]
