@@ -35,7 +35,7 @@ See [AviUtl Operability Targets](https://aviqtl.gt610.dpdns.org/developer/operab
 
 - UI closely resembling AviUtl
 - **Fragments (.freyafrag)** save a block of clips and insert it elsewhere, losslessly; `.aviqtlfrag` files still open
-- **AviUtl ExEdit object files (.exo)** can be imported, bringing existing AviUtl material into a project
+- **AviUtl ExEdit object files (.exo)** and **projects (.aup, AviUtl2 .aup2)** can be imported, bringing existing AviUtl material into a project
 - **ExEdit scripts run**: a custom object or animation effect evaluates its Lua in a sandbox with access to pixels, audio and local movie files
 - **Fast and powerful GPU-accelerated effects**
 - Support for **audio effects** such as VST3 and LV2
