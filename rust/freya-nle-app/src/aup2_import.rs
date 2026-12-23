@@ -183,10 +183,10 @@ fn object_clip(
     // グループ制御 affects the layers below it (`対象レイヤー数` of them), and this project's
     // GroupControl affects the same following layer range, so the item names map directly.
     if input.name == "グループ制御" {
-        return group_control_clip(object, input, scene_id, clip_id, catalog, notes);
+        return group_control_clip(object, input, scene_id, clip_id, catalog, fps, notes);
     }
     if input.name == "カメラ制御" {
-        return camera_control_clip(object, input, scene_id, clip_id, catalog, notes);
+        return camera_control_clip(object, input, scene_id, clip_id, catalog, fps, notes);
     }
     // An AviUtl2 animation entry used as a filter object animates the composition below;
     // the classic sandbox runs it when the entry stays inside the API both formats share.
@@ -197,6 +197,8 @@ fn object_clip(
         script.enabled = !input.disabled;
         let metadata = catalog.find("frame_buffer")?;
         let buffer = effect_from(metadata);
+        let mut effects = vec![buffer, script];
+        append_remaining_effects(object, 1, &mut effects, catalog, Some(scripts), fps, notes);
         return Some(ClipDocument {
             id: clip_id,
             scene_id,
@@ -208,7 +210,7 @@ fn object_clip(
             group: None,
             params: Map::new(),
             audio_plugins: Vec::new(),
-            effects: vec![buffer, script],
+            effects,
             extra: BTreeMap::new(),
         });
     }
@@ -287,6 +289,15 @@ fn object_clip(
         ));
     }
     effects.extend(placeholders);
+    if input.name == "映像再生"
+        && let Some(metadata) = catalog.find("audio")
+    {
+        // The video object's path is played by the audio planner as well. A muted audio
+        // effect keeps playback silent until the audio stream is actually imported.
+        let mut mute = effect_from(metadata);
+        mute.params.insert("mute".to_owned(), Value::Bool(true));
+        effects.push(mute);
+    }
     effects.push(object_effect);
     let mut extra = BTreeMap::new();
     if !object.sections.is_empty() {
@@ -489,6 +500,7 @@ fn group_control_clip(
     scene_id: i32,
     clip_id: i32,
     catalog: &EffectCatalog,
+    fps: f64,
     notes: &mut Vec<String>,
 ) -> Option<ClipDocument> {
     let metadata = catalog.find("GroupControl")?;
@@ -518,6 +530,8 @@ fn group_control_clip(
             object.id
         ));
     }
+    let mut effects = vec![document];
+    append_remaining_effects(object, 1, &mut effects, catalog, None, fps, notes);
     Some(ClipDocument {
         id: clip_id,
         scene_id,
@@ -529,7 +543,7 @@ fn group_control_clip(
         group: None,
         params: Map::new(),
         audio_plugins: Vec::new(),
-        effects: vec![document],
+        effects,
         extra: BTreeMap::new(),
     })
 }
@@ -547,6 +561,7 @@ fn camera_control_clip(
     scene_id: i32,
     clip_id: i32,
     catalog: &EffectCatalog,
+    fps: f64,
     notes: &mut Vec<String>,
 ) -> Option<ClipDocument> {
     let metadata = catalog.find("camera_control")?;
@@ -577,6 +592,8 @@ fn camera_control_clip(
     }
     document.enabled = !effect.disabled;
     capture_items(&mut document, effect);
+    let mut effects = vec![document];
+    append_remaining_effects(object, 1, &mut effects, catalog, None, fps, notes);
     Some(ClipDocument {
         id: clip_id,
         scene_id,
@@ -588,9 +605,47 @@ fn camera_control_clip(
         group: None,
         params: Map::new(),
         audio_plugins: Vec::new(),
-        effects: vec![document],
+        effects,
         extra: BTreeMap::new(),
     })
+}
+
+/// Keeps the rest of a control or animation object's stack: mapped filters run, scripts
+/// attach, and anything else stays a disabled placeholder instead of disappearing.
+fn append_remaining_effects(
+    object: &Aup2Object,
+    start: usize,
+    effects: &mut Vec<EffectDocument>,
+    catalog: &EffectCatalog,
+    scripts: Option<&ScriptCatalog>,
+    fps: f64,
+    notes: &mut Vec<String>,
+) {
+    for effect in object.effects.iter().skip(start) {
+        if matches!(effect.name.as_str(), "標準描画" | "映像再生" | "音声再生") {
+            continue;
+        }
+        if let Some(mapped) = mapped_filter(effect, catalog, object.duration(), fps) {
+            effects.push(mapped);
+            continue;
+        }
+        if let Some(scripts) = scripts
+            && let Some((entry, body, directory)) = scripts.animation_entry_by_name(&effect.name)
+        {
+            let mut script = script_effect(entry, body, directory, effect, scripts);
+            script.enabled = !effect.disabled;
+            effects.push(script);
+            continue;
+        }
+        notes.push(format!(
+            "object {}: {} has no Freya NLE filter mapping, kept as a placeholder",
+            object.id, effect.name
+        ));
+        effects.push(placeholder(
+            effect,
+            &format!("{}: no Freya NLE effect mapping", effect.name),
+        ));
+    }
 }
 
 fn text_object(
@@ -601,6 +656,7 @@ fn text_object(
 ) -> Option<ObjectImport> {
     let metadata = catalog.find("text")?;
     let mut effect_document = effect_from(metadata);
+    effect_document.enabled = !effect.disabled;
     if let Some(text) = effect.text("テキスト") {
         effect_document
             .params
@@ -685,6 +741,7 @@ fn figure_object(
     };
     let metadata = catalog.find(object_id)?;
     let mut document = effect_from(metadata);
+    document.enabled = !effect.disabled;
     // AviUtl2's サイズ is the full bounding size; a positive 縦横比 grows the height, a
     // negative one grows the width, both as percentages.
     let aspect = static_number(effect, "縦横比").unwrap_or(0.0);
@@ -749,6 +806,7 @@ fn media_object(
 ) -> Option<ObjectImport> {
     let metadata = catalog.find(object_id)?;
     let mut document = effect_from(metadata);
+    document.enabled = !effect.disabled;
     if let Some(path) = effect
         .text("ファイル")
         .or_else(|| effect.text("file"))
@@ -801,13 +859,15 @@ fn audio_object(effect: &Aup2Effect, catalog: &EffectCatalog) -> Option<ObjectIm
 
 /// AviUtl2's 音声再生 carries the volume and pan for the audio object.
 fn apply_playback(effect: &mut EffectDocument, playback: &Aup2Effect, duration: i32) {
-    // AviUtl2's volume is a percentage; Freya NLE stores a multiplier.
-    set_numeric(effect, playback, "音量", "volume", duration, |value| {
-        (value / 100.0).clamp(0.0, 2.0)
-    });
-    set_numeric(effect, playback, "左右", "pan", duration, |value| {
-        (value / 100.0).clamp(-1.0, 1.0)
-    });
+    if !playback.disabled {
+        // AviUtl2's volume is a percentage; Freya NLE stores a multiplier.
+        set_numeric(effect, playback, "音量", "volume", duration, |value| {
+            (value / 100.0).clamp(0.0, 2.0)
+        });
+        set_numeric(effect, playback, "左右", "pan", duration, |value| {
+            (value / 100.0).clamp(-1.0, 1.0)
+        });
+    }
     capture_items(effect, playback);
 }
 
@@ -938,26 +998,31 @@ fn script_effect(
             Value::from(root.to_string_lossy().into_owned()),
         );
     }
+    let mut tracks = Map::new();
     for track in &entry.tracks {
-        if !track.lua_name.starts_with("track") {
-            continue;
-        }
         let value = effect
             .value(&track.label)
             .and_then(parse_number)
             .unwrap_or(track.default);
         params.insert(track.lua_name.clone(), Value::from(value));
+        tracks.insert(track.lua_name.clone(), Value::from(value));
     }
+    let mut checks = Map::new();
     for check in &entry.checks {
-        if !check.lua_name.starts_with("check") {
-            continue;
-        }
         let value = effect
             .value(&check.label)
-            .map(|value| value != "0" && value != "0.00")
+            .map(|value| {
+                let value = value.trim();
+                value != "0" && value != "0.00"
+            })
             .unwrap_or(check.default);
         params.insert(check.lua_name.clone(), Value::Bool(value));
+        checks.insert(check.lua_name.clone(), Value::Bool(value));
     }
+    // Named tracks/checks (`--track@vx`, `--check@mask`) are not visible to the bake
+    // planner's flat trackN/checkN scan; these typed maps carry them to the sandbox.
+    params.insert("exoTracks".to_owned(), Value::Object(tracks));
+    params.insert("exoChecks".to_owned(), Value::Object(checks));
     // `--value@name:label,default` and `--select@name:label=default,…` are globals, not
     // trackbar fields. Pass their defaults (or the project's item when it stored one)
     // through the dialog block the sandbox executes before the body.
@@ -1019,22 +1084,24 @@ fn mapped_filter(
         let metadata = catalog.find("fade")?;
         let mut document = effect_from(metadata);
         let frames = |seconds: f64| (seconds * fps).round().clamp(1.0, 300.0);
+        let direction = |seconds: Option<f64>| match seconds {
+            Some(seconds) if seconds > 0.0 => (100.0, frames(seconds)),
+            _ => (0.0, 1.0),
+        };
+        let (fade_in, fade_in_frames) = direction(static_number(effect, "イン"));
+        let (fade_out, fade_out_frames) = direction(static_number(effect, "アウト"));
         document
             .params
-            .insert("fadeIn".to_owned(), Value::from(100.0));
+            .insert("fadeIn".to_owned(), Value::from(fade_in));
         document
             .params
-            .insert("fadeOut".to_owned(), Value::from(100.0));
-        if let Some(seconds) = static_number(effect, "イン") {
-            document
-                .params
-                .insert("fadeInDuration".to_owned(), Value::from(frames(seconds)));
-        }
-        if let Some(seconds) = static_number(effect, "アウト") {
-            document
-                .params
-                .insert("fadeOutDuration".to_owned(), Value::from(frames(seconds)));
-        }
+            .insert("fadeOut".to_owned(), Value::from(fade_out));
+        document
+            .params
+            .insert("fadeInDuration".to_owned(), Value::from(fade_in_frames));
+        document
+            .params
+            .insert("fadeOutDuration".to_owned(), Value::from(fade_out_frames));
         document.enabled = !effect.disabled;
         capture_items(&mut document, effect);
         return Some(document);
@@ -1088,6 +1155,10 @@ fn transform_effect(object: &Aup2Object, catalog: &EffectCatalog) -> Option<Effe
     ] {
         set_numeric(&mut effect, draw, key, param, duration, |value| value);
     }
+    set_numeric(&mut effect, draw, "縦横比", "aspect", duration, |value| {
+        (value / 100.0).clamp(-1.0, 1.0)
+    });
+    effect.enabled = !draw.disabled;
     // AviUtl2's 透明度 runs from 0 (opaque) to 100 (invisible); Freya NLE stores opacity.
     set_numeric(
         &mut effect,
@@ -1247,6 +1318,7 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
         assert_eq!(transform.params["rotationZ"], Value::from(15.0));
         assert_eq!(transform.params["scale"], Value::from(50.0));
         assert_eq!(transform.params["opacity"], Value::from(0.75));
+        assert_eq!(transform.params["aspect"], Value::from(0.0));
         assert_eq!(transform.params["blendMode"], Value::from("乗算"));
     }
 
@@ -1460,6 +1532,12 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
                 .iter()
                 .any(|note| note.contains("映像再生") && note.contains("audio"))
         );
+        let mute = clip
+            .effects
+            .iter()
+            .find(|effect| effect.id == "audio")
+            .expect("muted audio");
+        assert_eq!(mute.params["mute"], Value::Bool(true));
     }
 
     #[test]
@@ -1563,7 +1641,8 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
             package.path().join("script.anm2"),
             "@点滅して登場\n--track0:時間,-5,5,1\n--track1:点滅間隔,1,5,1,1\n\
              --check0:点滅間隔を一定にする,0\n--value@pos:座標,{}\n\
-             --select@direction:方向=1,上=0,下=1\nobj.alpha = 0\n\n\
+             --select@direction:方向=1,上=0,下=1\n\
+             --track@vx:速度,0,100,5\n--check@mask:遮罩,0\nobj.alpha = 0\n\n\
              @震える\n--track0:振幅,0,500,5\n\
              obj.ox = obj.ox + rand(-obj.track0, obj.track0, 0)\n",
         )
@@ -1605,6 +1684,8 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
         let dialog = script.params["scriptDialog"].as_str().unwrap_or_default();
         assert!(dialog.contains("pos={}"), "{dialog}");
         assert!(dialog.contains("direction=1"), "{dialog}");
+        assert_eq!(script.params["exoTracks"]["vx"], Value::from(5.0));
+        assert_eq!(script.params["exoChecks"]["mask"], Value::Bool(false));
         // On a media object it attaches to that clip.
         let text = &planned.document.clips[1];
         let shake = text
@@ -1628,6 +1709,43 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
             plan_project(&project, &catalog, None, ProjectDefaults::default()).expect("plan");
         assert_eq!(planned.selected_scene, 2);
         assert_eq!(planned.document.scenes.len(), 2);
+    }
+
+    #[test]
+    fn a_disabled_input_effect_is_imported_disabled() {
+        let data = "[project]\n[scene.0]\nscene=0\nvideo.width=640\nvideo.height=480\n\
+                    [0]\nlayer=0\nframe=0,29\n[0.0]\neffect.name=テキスト\n\
+                    effect.disable=1\nテキスト=x\n";
+        let project = freya_nle_core::exo::parse_aup2(data.as_bytes()).expect("parse");
+        let (catalog, _) = EffectCatalog::load();
+        let planned =
+            plan_project(&project, &catalog, None, ProjectDefaults::default()).expect("plan");
+        let text = planned.document.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "text")
+            .expect("text");
+        assert!(!text.enabled);
+    }
+
+    #[test]
+    fn a_zero_duration_fade_direction_stays_off() {
+        let data = "[project]\n[scene.0]\nscene=0\nvideo.width=640\nvideo.height=480\n\
+                    video.rate=30\n[0]\nlayer=0\nframe=0,29\n[0.0]\neffect.name=テキスト\n\
+                    テキスト=x\n[0.1]\neffect.name=フェード\nイン=0\nアウト=0.50\n";
+        let project = freya_nle_core::exo::parse_aup2(data.as_bytes()).expect("parse");
+        let (catalog, _) = EffectCatalog::load();
+        let planned =
+            plan_project(&project, &catalog, None, ProjectDefaults::default()).expect("plan");
+        let fade = planned.document.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "fade")
+            .expect("fade");
+        assert_eq!(fade.params["fadeIn"], Value::from(0.0));
+        assert_eq!(fade.params["fadeInDuration"], Value::from(1.0));
+        assert_eq!(fade.params["fadeOut"], Value::from(100.0));
+        assert_eq!(fade.params["fadeOutDuration"], Value::from(15.0));
     }
 
     #[test]

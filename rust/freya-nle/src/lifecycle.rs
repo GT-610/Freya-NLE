@@ -735,6 +735,9 @@ impl LifecycleUi {
 
     /// Opens one AviUtl project file as a new project.
     pub(super) fn open_aup_project_path(&self, path: &Path, from_launcher: bool) {
+        if self.model.borrow().lifecycle_pending() {
+            return;
+        }
         let file = match freya_nle_app::aup_import::load_project(path) {
             Ok(file) => file,
             Err(message) => {
@@ -788,6 +791,9 @@ impl LifecycleUi {
 
     /// Opens one AviUtl2 project file as a new project.
     pub(super) fn open_aup2_project_path(&self, path: &Path, from_launcher: bool) {
+        if self.model.borrow().lifecycle_pending() {
+            return;
+        }
         let file = match freya_nle_app::aup2_import::load_project(path) {
             Ok(file) => file,
             Err(message) => {

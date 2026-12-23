@@ -255,7 +255,10 @@ pub(super) fn choose_media_files() -> Option<Vec<PathBuf>> {
 }
 
 pub(super) fn choose_project_to_open() -> Option<PathBuf> {
-    project_file_dialog().pick_file()
+    project_file_dialog()
+        // AviUtl projects are translated on open, so they belong in the open dialog.
+        .add_filter("AviUtl project files", &["aup", "aup2"])
+        .pick_file()
 }
 
 /// Picks an AviUtl ExEdit object file to import.
@@ -366,8 +369,6 @@ fn project_file_dialog() -> rfd::FileDialog {
             &[PROJECT_EXTENSION, LEGACY_PROJECT_EXTENSION],
         )
         .add_filter("JSON files", &["json"])
-        // AviUtl projects are translated on open, so they belong in the same dialog.
-        .add_filter("AviUtl project files", &["aup", "aup2"])
 }
 
 pub(super) fn json_i32(value: Option<&serde_json::Value>, fallback: i32) -> i32 {

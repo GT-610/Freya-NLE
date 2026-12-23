@@ -181,14 +181,49 @@ fn converted_scenes_match_the_reference_exports() {
                             Some(other) => {
                                 problems.push(format!("{where_}: {key}={value:?} != {other:?}"))
                             }
+                            None if key == "param"
+                                || object.chain && matches!(key.as_str(), "type" | "filter") => {}
                             None => problems.push(format!("{where_}: extra {key}={value:?}")),
+                        }
+                    }
+                    // A missing entry is a regression too: checking only what we emitted
+                    // lets a stopped trackbar pass unnoticed. Reference exports also carry
+                    // effect-specific internals this reader intentionally keeps raw, so the
+                    // check covers the fields every translated effect is expected to carry.
+                    const CHECKED: &[&str] = &[
+                        "X",
+                        "Y",
+                        "Z",
+                        "中心X",
+                        "中心Y",
+                        "中心Z",
+                        "X軸回転",
+                        "Y軸回転",
+                        "Z軸回転",
+                        "拡大率",
+                        "縦横比",
+                        "透明度",
+                        "サイズ",
+                        "ぼかし",
+                        "色",
+                        "text",
+                    ];
+                    if filter
+                        .entries
+                        .iter()
+                        .any(|(key, _)| CHECKED.contains(&key.as_str()))
+                    {
+                        for (key, value) in &reference_filter.entries {
+                            if CHECKED.contains(&key.as_str()) && filter.value(key).is_none() {
+                                problems.push(format!("{where_}: missing {key}={value:?}"));
+                            }
                         }
                     }
                     let text = |filter: &freya_nle_core::exo::ExoFilter| {
                         filter.utf16_text("text").unwrap_or_default()
                     };
-                    let ours_text = text(filter);
-                    if !ours_text.is_empty() && ours_text != text(reference_filter) {
+                    if filter.display_name() == "テキスト" && text(filter) != text(reference_filter)
+                    {
                         problems.push(format!("{where_}: text differs"));
                     }
                 }

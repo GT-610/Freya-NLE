@@ -1432,8 +1432,14 @@ struct MotionName<'a> {
 impl<'a> MotionName<'a> {
     fn parse(text: &'a str) -> Self {
         let Some((index, name)) = text.split_once('@') else {
+            // A project file stores a built-in motion as its numeric identifier alone.
             return Self {
-                label: "",
+                label: match text.trim().parse::<i32>() {
+                    Ok(2) => "加減速",
+                    Ok(3) => "加速",
+                    Ok(4) => "減速",
+                    _ => "",
+                },
                 stem: None,
             };
         };
@@ -1694,6 +1700,14 @@ mod tests {
         assert_eq!(
             interpolation_for(MotionName::parse("2@加減速@builtin"), None),
             "ease_in_out_cubic"
+        );
+        assert_eq!(
+            interpolation_for(MotionName::parse("2"), None),
+            "ease_in_out_cubic"
+        );
+        assert_eq!(
+            interpolation_for(MotionName::parse("3"), None),
+            "ease_in_cubic"
         );
         assert_eq!(
             interpolation_for(MotionName::parse("3@加速@builtin"), None),

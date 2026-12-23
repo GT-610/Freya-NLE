@@ -61,8 +61,9 @@ pub fn plan_project(
     };
     let mut notes = Vec::new();
     let mut next_clip_id = 1;
-    for (scene, source) in scenes.iter().zip(project.scenes()) {
-        let exo: ExoFile = project.to_exo_file(source.index);
+    let sources = scene_sources(project);
+    for (scene, source) in scenes.iter().zip(&sources) {
+        let exo: ExoFile = project.to_exo_file(source.map_or(0, |scene| scene.index));
         let outcome = plan_import_with_scripts(
             &exo,
             scene,
@@ -98,6 +99,16 @@ pub fn plan_project(
     })
 }
 
+/// The scenes to build. A project written before ExEdit kept a scene table still has one
+/// timeline, and its objects belong to the scene the import synthesizes.
+fn scene_sources(project: &AupProject) -> Vec<Option<&freya_nle_core::exo::AupScene>> {
+    if project.scenes().is_empty() {
+        vec![None]
+    } else {
+        project.scenes().iter().map(Some).collect()
+    }
+}
+
 /// Scene records without clips: the frame size comes from the scene when it states one, and
 /// otherwise from the project.
 fn scene_documents(
@@ -118,14 +129,7 @@ fn scene_documents(
         ),
         None => ("Auto".to_owned(), 120.0, 0.0, 4),
     };
-    // A project written before ExEdit kept a scene table still has a timeline; the import
-    // gives it the one scene its objects belong to, described by the project settings.
-    let scenes: Vec<Option<&freya_nle_core::exo::AupScene>> = if project.scenes().is_empty() {
-        vec![None]
-    } else {
-        project.scenes().iter().map(Some).collect()
-    };
-    scenes
+    scene_sources(project)
         .into_iter()
         .enumerate()
         .map(|(index, scene)| {

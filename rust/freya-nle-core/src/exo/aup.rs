@@ -364,6 +364,16 @@ impl AupProject {
             entries.push(("_disable".to_owned(), "1".to_owned()));
         }
         let definition = definition_for(filter.type_index, effect_type);
+        if definition.is_none() {
+            // Keep the raw slots so a placeholder still carries the values it could not
+            // name. The indexed keys deliberately cannot collide with a real parameter.
+            for (index, trackbar) in filter.trackbars.iter().enumerate() {
+                entries.push((format!("_track{index}"), self.track_value(*trackbar, 1)));
+            }
+            for (index, value) in filter.checkboxes.iter().enumerate() {
+                entries.push((format!("_check{index}"), value.to_string()));
+            }
+        }
         if let Some(definition) = definition {
             for (trackbar, (name, scale)) in filter.trackbars.iter().zip(definition.trackbars) {
                 entries.push(((*name).to_owned(), self.track_value(*trackbar, *scale)));
@@ -382,6 +392,7 @@ impl AupProject {
         match definition.map(|definition| definition.name) {
             Some("テキスト") => push_text_entries(&mut entries, &filter.ext, self.encoding),
             Some("図形") => push_figure_entries(&mut entries, &filter.ext, self.encoding),
+            Some("縁取り") => push_color_file_entries(&mut entries, &filter.ext),
             Some("シーン" | "シーン(音声)") => {
                 push_u32_entry(&mut entries, "scene", &filter.ext)
             }
@@ -450,11 +461,22 @@ impl AupProject {
 /// accepts a translated or re-ordered slot. A last name lookup covers a build that shifted
 /// the slots but kept its Japanese names.
 fn definition_for(index: usize, effect_type: &AupEffectType) -> Option<&'static EffectDefinition> {
+    let counts_match = |definition: &&EffectDefinition| {
+        definition.trackbars.len() == effect_type.trackbars as usize
+            && definition.checkboxes.len() == effect_type.checkboxes as usize
+    };
+    // A translated table keeps the Japanese names, so an exact name plus matching slot
+    // counts identifies the definition even when the slot order changed.
+    if let Some(definition) = EFFECT_DEFINITIONS
+        .iter()
+        .flatten()
+        .find(|definition| definition.name == effect_type.name && counts_match(definition))
+    {
+        return Some(definition);
+    }
     let candidate = EFFECT_DEFINITIONS.get(index).and_then(Option::as_ref);
     if let Some(definition) = candidate
-        && (definition.name == effect_type.name
-            || definition.trackbars.len() == effect_type.trackbars as usize
-                && definition.checkboxes.len() == effect_type.checkboxes as usize)
+        && (definition.name == effect_type.name || counts_match(&definition))
     {
         return Some(definition);
     }
@@ -504,6 +526,23 @@ fn push_text_entries(entries: &mut Vec<(String, String)>, ext: &[u8], encoding: 
             .position(|pair| pair == &[0, 0])
             .map_or(text.len(), |index| index * 2);
         entries.push(("text".to_owned(), hex_encode(&text[..end])));
+    }
+}
+
+/// 縁取り stores its edge colour and pattern-image name in extended data.
+fn push_color_file_entries(entries: &mut Vec<(String, String)>, ext: &[u8]) {
+    if let Some(color) = ext.get(0..4).and_then(color_string) {
+        entries.push(("color".to_owned(), color));
+    }
+    if let Some(file) = ext
+        .get(4..260)
+        .map(c_string)
+        .filter(|file| !file.is_empty())
+    {
+        entries.push((
+            "file".to_owned(),
+            String::from_utf8_lossy(file).into_owned(),
+        ));
     }
 }
 
@@ -589,11 +628,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 struct Cursor<'a> {
     data: &'a [u8],
     offset: usize,
+    /// Total bytes this parse may still decompress across every block.
+    budget: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, offset: 0 }
+        Self {
+            data,
+            offset: 0,
+            budget: MAX_PROJECT_BYTES,
+        }
     }
 
     fn remaining(&self) -> usize {
@@ -667,9 +712,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn decompress(&mut self, length: usize) -> Result<Vec<u8>, AupError> {
-        if length > MAX_PROJECT_BYTES {
+        if length > self.budget {
             return Err(AupError::TooLarge);
         }
+        self.budget -= length;
         let mut output = vec![0u8; length];
         self.decompress_into(&mut output)?;
         Ok(output)
@@ -862,19 +908,30 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
     }
 
     let mut last_chain_group = u32::MAX;
-    // A midpoint continuation stores no extended data, and ExEdit takes the effect's
-    // enabled state from the first object of the chain rather than from the continuation.
-    let mut chain_flags: Option<Vec<bool>> = None;
+    // A midpoint continuation stores no extended data, and ExEdit takes both the effect's
+    // enabled state and its payload from the first object of the chain.
+    let mut chain_head: Option<Vec<AupFilter>> = None;
     for _ in 0..object_count {
         let (mut object, chain_group) = read_object(&mut cursor, &raw, last_chain_group)?;
         if object.chain {
-            if let Some(flags) = &chain_flags {
-                for (filter, enabled) in object.filters.iter_mut().zip(flags) {
-                    filter.enabled = *enabled;
+            if let Some(head) = &chain_head {
+                for (filter, head_filter) in object.filters.iter_mut().zip(head) {
+                    filter.enabled = head_filter.enabled;
+                    // A drawing's extended data is a four-byte blend mode, not a payload;
+                    // copying it would add a parameter the continuation never had. The
+                    // object-type payloads (text, figure, media, script, edge colour) are
+                    // larger and are what a continuation must inherit.
+                    let payload_effect = head_filter.ext.len() > 4;
+                    // Extended data is the object-type payload (text body, script name,
+                    // figure, media path). A drawing effect's blend mode is not copied:
+                    // the reference export leaves a continuation's drawing at its default.
+                    if payload_effect && filter.ext.is_empty() {
+                        filter.ext.clone_from(&head_filter.ext);
+                    }
                 }
             }
         } else {
-            chain_flags = Some(object.filters.iter().map(|filter| filter.enabled).collect());
+            chain_head = Some(object.filters.clone());
         }
         last_chain_group = chain_group;
         raw.objects.push(object);

@@ -21,6 +21,8 @@
 //! number, and text uses `\\n` and `\\\\` escapes. The accessors below expose the number
 //! forms; the caller decides which items mean what.
 
+use std::collections::HashMap;
+
 /// The largest project this reader accepts.
 pub const MAX_AUP2_BYTES: usize = 256 << 20;
 /// The largest number of sections (scenes, objects and effects) one project may carry.
@@ -151,8 +153,10 @@ impl Aup2Object {
 
     /// Whether an object-level flag is set to a nonzero value.
     pub fn flag(&self, key: &str) -> bool {
-        self.value(key)
-            .is_some_and(|value| value != "0" && value != "0.00")
+        self.value(key).is_some_and(|value| {
+            let value = value.trim();
+            value != "0" && value != "0.00"
+        })
     }
 }
 
@@ -268,6 +272,7 @@ pub fn parse_number(value: &str) -> Option<f64> {
 
 /// Whether a value is AviUtl2's colour form: exactly six hexadecimal digits.
 pub fn is_color(value: &str) -> bool {
+    let value = value.trim();
     value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -314,13 +319,22 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
             project.extra.push((name, section.entries));
         }
     }
+    let object_index: HashMap<u32, usize> = objects
+        .iter()
+        .enumerate()
+        .map(|(index, (id, _))| (*id, index))
+        .collect();
     for (object_id, effect) in effects {
-        let Some((_, object)) = objects.iter_mut().find(|(id, _)| *id == object_id) else {
+        let Some(&index) = object_index.get(&object_id) else {
             return Err(Aup2Error::Syntax {
                 line: 0,
                 complaint: "an effect section names an object that does not exist",
             });
         };
+        let object = &mut objects[index].1;
+        if object.effects.len() >= MAX_AUP2_EFFECTS {
+            return Err(Aup2Error::TooManySections);
+        }
         if object
             .effects
             .iter()
@@ -336,9 +350,6 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
     objects.sort_by_key(|(id, _)| *id);
     for (_, object) in &mut objects {
         object.effects.sort_by_key(|effect| effect.id);
-        if object.effects.len() > MAX_AUP2_EFFECTS {
-            return Err(Aup2Error::TooManySections);
-        }
     }
     project.objects = objects.into_iter().map(|(_, object)| object).collect();
     project.scenes.sort_by_key(|scene| scene.index);
@@ -402,7 +413,7 @@ fn read_sections(text: &str) -> Result<Vec<Section>, Aup2Error> {
                 complaint: "a key appears before the first section",
             });
         };
-        let Some((key, value)) = trimmed.split_once('=') else {
+        let Some((key, value)) = line.trim_start().split_once('=') else {
             return Err(Aup2Error::Syntax {
                 line: line_number,
                 complaint: "a line must be `[section]` or `key=value`",
@@ -415,9 +426,10 @@ fn read_sections(text: &str) -> Result<Vec<Section>, Aup2Error> {
                 complaint: "a key is empty",
             });
         }
-        // A value is kept as written apart from surrounding spaces: text items may carry
-        // meaningful spaces, and the documented escape sequences are the only ones.
-        section.entries.push((key, value.trim().to_owned()));
+        // A value is kept exactly as written: text items may carry meaningful leading or
+        // trailing spaces, and the documented escape sequences are the only ones. Readers
+        // that parse numbers or flags trim there instead.
+        section.entries.push((key, value.to_owned()));
     }
     if let Some(section) = current {
         sections.push(section);
@@ -433,10 +445,10 @@ fn apply_project(project: &mut Aup2Project, entries: &[Entry]) {
             .map(|(_, value)| value.as_str())
     };
     project.version = find("version")
-        .and_then(|value| value.parse().ok())
+        .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
     project.display_scene = find("display.scene")
-        .and_then(|value| value.parse().ok())
+        .and_then(|value| value.trim().parse().ok())
         .unwrap_or(0);
     project.file = find("ファイル")
         .or_else(|| find("file"))
@@ -453,7 +465,7 @@ fn scene_from(index: u32, entries: Vec<Entry>) -> Aup2Scene {
     };
     let integer = |key: &str, fallback: i32| {
         find(key)
-            .and_then(|value| value.parse::<i32>().ok())
+            .and_then(|value| value.trim().parse::<i32>().ok())
             .unwrap_or(fallback)
     };
     Aup2Scene {
@@ -486,11 +498,11 @@ fn object_from(id: u32, entries: Vec<Entry>) -> Aup2Object {
     Aup2Object {
         id,
         layer: find("layer")
-            .and_then(|value| value.parse::<i32>().ok())
+            .and_then(|value| value.trim().parse::<i32>().ok())
             .unwrap_or(0),
         start,
         end,
-        focus: find("focus").is_some_and(|value| value != "0"),
+        focus: find("focus").is_some_and(|value| value.trim() != "0"),
         sections,
         entries,
         effects: Vec::new(),
@@ -505,7 +517,7 @@ fn effect_from(id: u32, entries: Vec<Entry>) -> Aup2Effect {
         .unwrap_or_default();
     let disabled = entries
         .iter()
-        .any(|(key, value)| key == "effect.disable" && value != "0");
+        .any(|(key, value)| key == "effect.disable" && value.trim() != "0");
     Aup2Effect {
         id,
         name,
@@ -593,6 +605,18 @@ display.tempo.beat=3\r\ndisplay.tempo.offset=12.000000\r\n\
             Some("200.00")
         );
         assert!(project.objects[1].focus);
+    }
+
+    #[test]
+    fn values_keep_authored_spaces_while_numbers_ignore_padding() {
+        let data = "[project]\n[scene.0]\nscene=0\nvideo.width= 640 \n\
+                    [0]\nlayer= 1 \nframe=0,9\n\
+                    [0.0]\neffect.name=テキスト\nテキスト=  A  \n";
+        let project = parse(data.as_bytes()).expect("parse");
+        assert_eq!(project.scenes[0].width, 640);
+        assert_eq!(project.objects[0].layer, 1);
+        let text = project.objects[0].effects[0].text("テキスト").unwrap();
+        assert_eq!(text, "  A  ");
     }
 
     #[test]
