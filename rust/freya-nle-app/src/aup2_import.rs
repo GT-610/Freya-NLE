@@ -71,7 +71,17 @@ pub fn plan_project(
     if let Some(scripts) = scripts {
         let mut total = 0usize;
         for object in &project.objects {
-            for effect in &object.effects {
+            for (index, effect) in object.effects.iter().enumerate() {
+                // A non-input effect that maps to a native filter never reaches the script
+                // branch: object_clip maps filters first. The input effect is resolved as
+                // an animation before filter detection, so it is always charged.
+                if index != 0 && mapped_filter(effect, catalog, object.duration(), fps).is_some() {
+                    continue;
+                }
+                if matches!(effect.name.as_str(), "標準描画" | "映像再生" | "音声再生")
+                {
+                    continue;
+                }
                 if let Some((_, body, _)) = scripts.animation_entry_by_name(&effect.name) {
                     total = total.saturating_add(body.len());
                     if total > MAX_SCRIPT_COPY_BYTES {
@@ -1012,7 +1022,16 @@ const FILTER_MAPPINGS: &[FilterMapping] = &[
 /// Values a project may contribute to the executable dialog block. Numbers, booleans and
 /// the empty table cannot introduce statements; a table or quoted string could.
 fn safe_script_literal(value: &str) -> bool {
-    value.parse::<f64>().is_ok() || matches!(value, "true" | "false" | "{}")
+    if matches!(value, "true" | "false" | "{}") {
+        return true;
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty()
+        && digits.bytes().any(|byte| byte.is_ascii_digit())
+        && digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && digits.matches('.').count() <= 1
 }
 
 fn script_effect(
@@ -1758,6 +1777,20 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
             plan_project(&project, &catalog, None, ProjectDefaults::default()).expect("plan");
         assert_eq!(planned.selected_scene, 2);
         assert_eq!(planned.document.scenes.len(), 2);
+    }
+
+    #[test]
+    fn only_plain_decimal_project_values_enter_the_dialog() {
+        assert!(safe_script_literal("12"));
+        assert!(safe_script_literal("-1.5"));
+        assert!(safe_script_literal(".5"));
+        assert!(safe_script_literal("true"));
+        assert!(safe_script_literal("{}"));
+        assert!(!safe_script_literal("+1"));
+        assert!(!safe_script_literal("NaN"));
+        assert!(!safe_script_literal("inf"));
+        assert!(!safe_script_literal("1;os.execute('x')"));
+        assert!(!safe_script_literal("1.2.3"));
     }
 
     #[test]
