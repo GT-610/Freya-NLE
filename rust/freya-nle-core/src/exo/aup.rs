@@ -392,7 +392,7 @@ impl AupProject {
         match definition.map(|definition| definition.name) {
             Some("テキスト") => push_text_entries(&mut entries, &filter.ext, self.encoding),
             Some("図形") => push_figure_entries(&mut entries, &filter.ext, self.encoding),
-            Some("縁取り") => push_color_file_entries(&mut entries, &filter.ext),
+            Some("縁取り") => push_color_file_entries(&mut entries, &filter.ext, self.encoding),
             Some("シーン" | "シーン(音声)") => {
                 push_u32_entry(&mut entries, "scene", &filter.ext)
             }
@@ -530,7 +530,11 @@ fn push_text_entries(entries: &mut Vec<(String, String)>, ext: &[u8], encoding: 
 }
 
 /// 縁取り stores its edge colour and pattern-image name in extended data.
-fn push_color_file_entries(entries: &mut Vec<(String, String)>, ext: &[u8]) {
+fn push_color_file_entries(
+    entries: &mut Vec<(String, String)>,
+    ext: &[u8],
+    encoding: TextEncoding,
+) {
     if let Some(color) = ext.get(0..4).and_then(color_string) {
         entries.push(("color".to_owned(), color));
     }
@@ -539,10 +543,7 @@ fn push_color_file_entries(entries: &mut Vec<(String, String)>, ext: &[u8]) {
         .map(c_string)
         .filter(|file| !file.is_empty())
     {
-        entries.push((
-            "file".to_owned(),
-            String::from_utf8_lossy(file).into_owned(),
-        ));
+        entries.push(("file".to_owned(), encoding.decode(file)));
     }
 }
 
@@ -911,6 +912,7 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
     // A midpoint continuation stores no extended data, and ExEdit takes both the effect's
     // enabled state and its payload from the first object of the chain.
     let mut chain_head: Option<Vec<AupFilter>> = None;
+    let mut inherited_payload = 0usize;
     for _ in 0..object_count {
         let (mut object, chain_group) = read_object(&mut cursor, &raw, last_chain_group)?;
         if object.chain {
@@ -926,6 +928,10 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
                     // figure, media path). A drawing effect's blend mode is not copied:
                     // the reference export leaves a continuation's drawing at its default.
                     if payload_effect && filter.ext.is_empty() {
+                        inherited_payload = inherited_payload.saturating_add(head_filter.ext.len());
+                        if inherited_payload > MAX_PROJECT_BYTES {
+                            return Err(AupError::TooLarge);
+                        }
                         filter.ext.clone_from(&head_filter.ext);
                     }
                 }

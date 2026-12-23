@@ -611,12 +611,16 @@ display.tempo.beat=3\r\ndisplay.tempo.offset=12.000000\r\n\
     fn values_keep_authored_spaces_while_numbers_ignore_padding() {
         let data = "[project]\n[scene.0]\nscene=0\nvideo.width= 640 \n\
                     [0]\nlayer= 1 \nframe=0,9\n\
-                    [0.0]\neffect.name=テキスト\nテキスト=  A  \n";
+                    [0.0]\neffect.name=テキスト\nテキスト=  A  \n文字色= ff0000 \n";
         let project = parse(data.as_bytes()).expect("parse");
         assert_eq!(project.scenes[0].width, 640);
         assert_eq!(project.objects[0].layer, 1);
         let text = project.objects[0].effects[0].text("テキスト").unwrap();
         assert_eq!(text, "  A  ");
+        assert_eq!(
+            project.objects[0].effects[0].value("文字色"),
+            Some(" ff0000 ")
+        );
     }
 
     #[test]

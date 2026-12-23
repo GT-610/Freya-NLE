@@ -683,7 +683,10 @@ fn text_object(
     }
     let params = &mut effect_document.params;
     if let Some(color) = effect.value("文字色").filter(|color| is_color(color)) {
-        params.insert("color".to_owned(), Value::from(format!("#{color}")));
+        params.insert(
+            "color".to_owned(),
+            Value::from(format!("#{}", color.trim())),
+        );
     }
     if let Some(decoration) = effect.value("文字装飾") {
         let decoration = decoration.to_owned();
@@ -691,12 +694,18 @@ fn text_object(
         if decoration.contains("縁") {
             params.insert("outlineEnabled".to_owned(), Value::Bool(true));
             if let Some(color) = shadow {
-                params.insert("outlineColor".to_owned(), Value::from(format!("#{color}")));
+                params.insert(
+                    "outlineColor".to_owned(),
+                    Value::from(format!("#{}", color.trim())),
+                );
             }
         } else if decoration.contains("影") {
             params.insert("shadowEnabled".to_owned(), Value::Bool(true));
             if let Some(color) = shadow {
-                params.insert("shadowColor".to_owned(), Value::from(format!("#{color}")));
+                params.insert(
+                    "shadowColor".to_owned(),
+                    Value::from(format!("#{}", color.trim())),
+                );
             }
         } else if decoration != "標準文字" {
             notes.push(format!("text decoration {decoration:?} has no counterpart"));
@@ -776,16 +785,18 @@ fn figure_object(
             .insert("shapeType".to_owned(), Value::from(shape_type));
     }
     if let Some(color) = effect.value("色").filter(|color| is_color(color)) {
-        document
-            .params
-            .insert("color".to_owned(), Value::from(format!("#{color}")));
+        document.params.insert(
+            "color".to_owned(),
+            Value::from(format!("#{}", color.trim())),
+        );
         // A line width below the filled threshold draws an outline in the same colour;
         // AviUtl2 uses thousandths of the rendered thickness.
         let line_width = static_number(effect, "ライン幅").unwrap_or(4000.0);
         if line_width < 4000.0 {
-            document
-                .params
-                .insert("strokeColor".to_owned(), Value::from(format!("#{color}")));
+            document.params.insert(
+                "strokeColor".to_owned(),
+                Value::from(format!("#{}", color.trim())),
+            );
             document
                 .params
                 .insert("strokeWidth".to_owned(), Value::from(line_width / 100.0));
@@ -1118,9 +1129,10 @@ fn mapped_filter(
     }
     for (item, param) in mapping.colors {
         if let Some(color) = effect.value(item).filter(|color| is_color(color)) {
-            document
-                .params
-                .insert((*param).to_owned(), Value::from(format!("#{color}")));
+            document.params.insert(
+                (*param).to_owned(),
+                Value::from(format!("#{}", color.trim())),
+            );
         }
     }
     for (item, param) in mapping.checks {
@@ -1709,6 +1721,23 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
             plan_project(&project, &catalog, None, ProjectDefaults::default()).expect("plan");
         assert_eq!(planned.selected_scene, 2);
         assert_eq!(planned.document.scenes.len(), 2);
+    }
+
+    #[test]
+    fn a_padded_colour_is_normalized_before_formatting() {
+        let data = "[project]\n[scene.0]\nscene=0\nvideo.width=640\nvideo.height=480\n\
+                    [0]\nlayer=0\nframe=0,29\n[0.0]\neffect.name=テキスト\n\
+                    テキスト=x\n文字色= ff0000 \n";
+        let project = freya_nle_core::exo::parse_aup2(data.as_bytes()).expect("parse");
+        let (catalog, _) = EffectCatalog::load();
+        let planned =
+            plan_project(&project, &catalog, None, ProjectDefaults::default()).expect("plan");
+        let text = planned.document.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "text")
+            .expect("text");
+        assert_eq!(text.params["color"], Value::from("#ff0000"));
     }
 
     #[test]
