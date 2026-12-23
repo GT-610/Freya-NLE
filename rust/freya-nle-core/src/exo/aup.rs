@@ -20,6 +20,8 @@
 //! names live only in ExEdit, so [`super::aup_effects`] supplies them, and anything
 //! that table does not describe keeps its display name and imports as a placeholder.
 
+use std::collections::HashSet;
+
 use super::aup_effects::{EFFECT_DEFINITIONS, EffectDefinition};
 use super::encoding::TextEncoding;
 use super::{ExoFile, ExoFilter, ExoHeader, ExoObject};
@@ -983,6 +985,12 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
         })
         .collect();
     project.objects = raw.objects;
+    let mut scene_indices = HashSet::new();
+    for scene in &project.scenes {
+        if !scene_indices.insert(scene.index) {
+            return Err(AupError::Unsupported("duplicate scene index"));
+        }
+    }
     Ok(())
 }
 

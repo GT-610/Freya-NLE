@@ -21,7 +21,7 @@
 //! number, and text uses `\\n` and `\\\\` escapes. The accessors below expose the number
 //! forms; the caller decides which items mean what.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The largest project this reader accepts.
 pub const MAX_AUP2_BYTES: usize = 256 << 20;
@@ -353,6 +353,15 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
     }
     project.objects = objects.into_iter().map(|(_, object)| object).collect();
     project.scenes.sort_by_key(|scene| scene.index);
+    let mut scene_indices = HashSet::new();
+    for scene in &project.scenes {
+        if !scene_indices.insert(scene.index) {
+            return Err(Aup2Error::Syntax {
+                line: 0,
+                complaint: "two scene sections share one index",
+            });
+        }
+    }
     // The frame range and the layer are required by the format; an object without them
     // cannot be placed, and inventing a position would hide a damaged file.
     for object in &project.objects {
@@ -605,6 +614,12 @@ display.tempo.beat=3\r\ndisplay.tempo.offset=12.000000\r\n\
             Some("200.00")
         );
         assert!(project.objects[1].focus);
+    }
+
+    #[test]
+    fn duplicate_scene_indices_are_rejected() {
+        let data = "[project]\n[scene.0]\nscene=0\n[scene.0]\nscene=0\n";
+        assert!(parse(data.as_bytes()).is_err());
     }
 
     #[test]

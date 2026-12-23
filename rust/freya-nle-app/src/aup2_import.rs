@@ -65,6 +65,25 @@ pub fn plan_project(
     // inventing an association the file never recorded.
     let target = scenes[0].id;
     let fps = first.fps().clamp(1.0, 240.0);
+    // Each resolved animation entry stores its body on the effect. Share one budget so a
+    // project cannot multiply a large script across thousands of objects before install.
+    const MAX_SCRIPT_COPY_BYTES: usize = 64 * 1024 * 1024;
+    if let Some(scripts) = scripts {
+        let mut total = 0usize;
+        for object in &project.objects {
+            for effect in &object.effects {
+                if let Some((_, body, _)) = scripts.animation_entry_by_name(&effect.name) {
+                    total = total.saturating_add(body.len());
+                    if total > MAX_SCRIPT_COPY_BYTES {
+                        return Err(
+                            "the AviUtl2 project copies more animation script text than the import allows"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let mut notes = Vec::new();
     let mut clips = Vec::new();
     for object in &project.objects {
@@ -990,6 +1009,12 @@ const FILTER_MAPPINGS: &[FilterMapping] = &[
 ///
 /// The entry's trackbar and checkbox labels are the item names the project stores, so the
 /// values are re-keyed to the `trackN`/`checkN` names the script reads.
+/// Values a project may contribute to the executable dialog block. Numbers, booleans and
+/// the empty table cannot introduce statements; a table or quoted string could.
+fn safe_script_literal(value: &str) -> bool {
+    value.parse::<f64>().is_ok() || matches!(value, "true" | "false" | "{}")
+}
+
 fn script_effect(
     entry: &ScriptEntry,
     body: &str,
@@ -1043,7 +1068,14 @@ fn script_effect(
             && let Some((name, tail)) = rest.split_once(':')
         {
             let (label, default) = tail.split_once(',').unwrap_or((tail, ""));
-            let value = effect.value(label).unwrap_or(default).trim();
+            // Project item text is untrusted: the sandbox evaluates a valid dialog block
+            // as Lua. Only numbers, booleans and the empty table are accepted from the
+            // project; anything else uses the installed script's default.
+            let value = effect
+                .value(label)
+                .map(str::trim)
+                .filter(|value| safe_script_literal(value))
+                .unwrap_or(default.trim());
             if !value.is_empty() {
                 dialog.push(format!("{}={}", name.trim(), value));
             }
@@ -1053,7 +1085,11 @@ fn script_effect(
             && let Some((label, choices)) = tail.split_once('=')
             && let Some(default) = choices.split(',').next()
         {
-            let value = effect.value(label).unwrap_or(default).trim();
+            let value = effect
+                .value(label)
+                .map(str::trim)
+                .filter(|value| safe_script_literal(value))
+                .unwrap_or(default.trim());
             if !value.is_empty() {
                 dialog.push(format!("{}={}", name.trim(), value));
             }
@@ -1664,7 +1700,7 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
                     video.width=640\nvideo.height=480\nvideo.rate=30\n\
                     [0]\nlayer=1\nframe=0,29\n\
                     [0.0]\neffect.name=点滅して登場\n時間=0.30\n点滅間隔=2\n\
-                    点滅間隔を一定にする=1\n\
+                    点滅間隔を一定にする=1\n座標=1;os.execute('x')\n\
                     [1]\nlayer=2\nframe=0,29\n\
                     [1.0]\neffect.name=テキスト\nテキスト=x\n\
                     [1.1]\neffect.name=震える\n振幅=20.0\n";
@@ -1696,6 +1732,7 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
         let dialog = script.params["scriptDialog"].as_str().unwrap_or_default();
         assert!(dialog.contains("pos={}"), "{dialog}");
         assert!(dialog.contains("direction=1"), "{dialog}");
+        assert!(!dialog.contains("os.execute"), "{dialog}");
         assert_eq!(script.params["exoTracks"]["vx"], Value::from(5.0));
         assert_eq!(script.params["exoChecks"]["mask"], Value::Bool(false));
         // On a media object it attaches to that clip.
