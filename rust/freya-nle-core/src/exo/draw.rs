@@ -525,6 +525,8 @@ pub struct ScriptOptions {
     pub(crate) effect_index: usize,
     /// Filter-local modes, without ExEdit's extra motion flags.
     pub(crate) track_modes: [u8; 4],
+    /// The script runs as a filter object over the composition below.
+    pub(crate) filter_object: bool,
 }
 
 impl LuaUserdata for ScriptOptions {}
@@ -1311,6 +1313,21 @@ fn run_frame_inner(
     }
     vm.set_global("obj", Value::Table(obj))
         .map_err(|error| runtime_error(vm, &error))?;
+    // ExEdit2 `--track@name:` and `--check@name:` expose the value as a bare global
+    // (`vx`, `mask`) rather than only as `obj.trackN`; classic entries use only the
+    // trackN/checkN names, so this changes nothing for them.
+    for (name, value) in context.tracks {
+        if !name.starts_with("track") {
+            vm.set_global(name, Value::Float(*value))
+                .map_err(|error| runtime_error(vm, &error))?;
+        }
+    }
+    for (name, value) in context.checks {
+        if !name.starts_with("check") {
+            vm.set_global(name, Value::Bool(*value))
+                .map_err(|error| runtime_error(vm, &error))?;
+        }
+    }
     // ExEdit registers every drawing API both on `obj` and as a bare global — lua.txt
     // documents "obj. can be omitted" for each one — and the corpus takes the offer:
     // load, draw, setoption, effect, copybuffer, and drawpoly all appear bare. The
@@ -1585,7 +1602,14 @@ fn build_obj_table(
     );
     let setanchor = vm.native_with(setanchor, Box::new([state_arg]));
     let interpolation = vm.native(super::motion::interpolation);
-    let getinfo = vm.native_with(getinfo, Box::new([state_arg, Value::Bool(context.saving)]));
+    let getinfo = vm.native_with(
+        getinfo,
+        Box::new([
+            state_arg,
+            Value::Bool(context.saving),
+            Value::Bool(context.options.filter_object),
+        ]),
+    );
     let rand = vm.native_with(
         rand,
         Box::new([
@@ -3128,6 +3152,8 @@ fn getinfo(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, LuaError> 
         .ok_or_else(|| host_error(vm, "obj.getinfo expects an information name"))?;
     let value = match name.as_str() {
         "saving" | "保存中" => vm.nat_upval(function, 1),
+        // AviUtl2 filter objects ask this to branch between object and buffer work.
+        "filter" => vm.nat_upval(function, 2),
         "image_max" => {
             let limit = Value::Int(MAX_SCRIPT_DIMENSION);
             return Ok(vm.nat_return(function, &[limit, limit]));
@@ -4233,7 +4259,9 @@ fn set_dialog_globals(vm: &mut Vm, dialog: &str) -> Result<(), LuaError> {
             continue;
         }
         let value = value.trim();
-        let parsed = if value.eq_ignore_ascii_case("true") {
+        let parsed = if value == "{}" {
+            Value::Table(vm.new_table().build())
+        } else if value.eq_ignore_ascii_case("true") {
             Value::Bool(true)
         } else if value.eq_ignore_ascii_case("false") {
             Value::Bool(false)
@@ -4651,12 +4679,36 @@ mod tests {
             ..context()
         };
         let output = evaluate_script_draw(
-            "assert(obj.track0 == 12.5 and obj.vx == -3.0 and obj.check0 == true and obj.param == 'abc=3')",
+            "assert(obj.track0 == 12.5 and obj.vx == -3.0 and obj.check0 == true and obj.param == 'abc=3'); assert(vx == -3.0)",
             &context,
             &ScriptDrawBudget::default(),
         )
         .unwrap();
         assert!(output.draws.is_empty());
+    }
+
+    #[test]
+    fn filter_objects_report_themselves_through_getinfo() {
+        let options = ScriptOptions {
+            filter_object: true,
+            ..ScriptOptions::default()
+        };
+        let filter_context = ScriptDrawContext {
+            options,
+            ..context()
+        };
+        evaluate_script_draw(
+            "assert(obj.getinfo('filter') == true and obj.getinfo('saving') == false)",
+            &filter_context,
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
+        evaluate_script_draw(
+            "assert(obj.getinfo('filter') == false)",
+            &context(),
+            &ScriptDrawBudget::default(),
+        )
+        .unwrap();
     }
 
     #[test]
