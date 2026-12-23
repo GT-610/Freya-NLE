@@ -1702,7 +1702,7 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
     }
 
     #[test]
-    fn an_aviutl2_animation_entry_runs_through_the_script_sandbox() {
+    fn an_aviutl2_animation_entry_becomes_a_script_effect() {
         let package = tempfile::tempdir().expect("package");
         std::fs::write(
             package.path().join("script.anm2"),
