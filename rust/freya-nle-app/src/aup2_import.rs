@@ -78,7 +78,8 @@ pub fn plan_project(
                 if index != 0 && mapped_filter(effect, catalog, object.duration(), fps).is_some() {
                     continue;
                 }
-                if matches!(effect.name.as_str(), "標準描画" | "映像再生" | "音声再生")
+                if index != 0
+                    && matches!(effect.name.as_str(), "標準描画" | "映像再生" | "音声再生")
                 {
                     continue;
                 }
@@ -908,7 +909,9 @@ fn apply_playback(effect: &mut EffectDocument, playback: &Aup2Effect, duration: 
             (value / 100.0).clamp(-1.0, 1.0)
         });
     }
-    capture_items(effect, playback);
+    // The input effect already owns `aup2Items`; playback items go in their own map so
+    // unmapped input items are not replaced.
+    capture_items_as(effect, playback, "aup2PlaybackItems");
 }
 
 /// One AviUtl2 filter and the catalogue effect it maps onto.
@@ -1275,6 +1278,10 @@ fn static_number(effect: &Aup2Effect, key: &str) -> Option<f64> {
 
 /// Keeps the raw items so nothing the file said is lost, including animated forms.
 fn capture_items(effect: &mut EffectDocument, source: &Aup2Effect) {
+    capture_items_as(effect, source, "aup2Items");
+}
+
+fn capture_items_as(effect: &mut EffectDocument, source: &Aup2Effect, key: &str) {
     let mut items = Map::new();
     for (key, value) in &source.entries {
         if key == "effect.name" {
@@ -1283,9 +1290,7 @@ fn capture_items(effect: &mut EffectDocument, source: &Aup2Effect) {
         items.insert(key.clone(), Value::from(value.clone()));
     }
     if !items.is_empty() {
-        effect
-            .extra
-            .insert("aup2Items".to_owned(), Value::Object(items));
+        effect.extra.insert(key.to_owned(), Value::Object(items));
     }
 }
 
@@ -1335,7 +1340,7 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
 [1.1]\neffect.name=標準描画\nX=0.00\n\
 [2]\nlayer=2\nframe=0,59\n\
 [2.0]\neffect.name=音声ファイル\nファイル=素材\\\\a.wav\n再生位置=0.00\n再生速度=100.00\n\
-[2.1]\neffect.name=音声再生\n音量=80.00\n左右=-50.00\n\
+[2.1]\neffect.name=音声再生\n音量=80.00\n左右=-50.00\n独自=1\n\
 [3]\nlayer=3\nframe=0,29\n\
 [3.0]\neffect.name=点滅して登場\n周期=8.00\n";
 
@@ -1414,6 +1419,8 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
         assert_eq!(audio.params["source"], Value::from("素材\\a.wav"));
         assert_eq!(audio.params["volume"], Value::from(0.8));
         assert_eq!(audio.params["pan"], Value::from(-0.5));
+        assert!(audio.extra["aup2Items"].get("ファイル").is_some());
+        assert_eq!(audio.extra["aup2PlaybackItems"]["独自"], Value::from("1"));
     }
 
     #[test]
