@@ -1,10 +1,10 @@
 //! Project window ownership, save/close sequencing, and recovery presentation.
 
 use crate::dialogs::{
-    choose_exo_object_to_import, choose_fragment_save_path, choose_fragment_to_import,
-    choose_project_save_path, choose_project_to_open, insert_visible_window_geometry,
-    install_opaque_window, json_i32, show_and_redraw, show_centered_and_redraw, show_error_dialog,
-    show_info_dialog,
+    choose_aup_project_to_open, choose_aup2_project_to_open, choose_exo_object_to_import,
+    choose_fragment_save_path, choose_fragment_to_import, choose_project_save_path,
+    choose_project_to_open, insert_visible_window_geometry, install_opaque_window, json_i32,
+    show_and_redraw, show_centered_and_redraw, show_error_dialog, show_info_dialog,
 };
 use crate::easing::refresh_easing_translations;
 use crate::localization::{current_ui_language, localized, select_bundled_ui_translation};
@@ -718,6 +718,168 @@ impl LifecycleUi {
         show_import_report(&mut self.model.borrow_mut());
     }
 
+    /// Opens an AviUtl project file (`.aup`) as a new project.
+    ///
+    /// A project carries several scenes plus the objects of each, so this replaces the
+    /// "one object file, one scene" import with a whole document. Every scene keeps its own
+    /// frame size and length; the clips are placed by the same importer an object file uses.
+    pub(super) fn new_project_from_aup_file(&self) {
+        if self.model.borrow().lifecycle_pending() {
+            return;
+        }
+        let Some(path) = choose_aup_project_to_open() else {
+            return;
+        };
+        self.open_aup_project_path(&path, false);
+    }
+
+    /// Opens one AviUtl project file as a new project.
+    pub(super) fn open_aup_project_path(&self, path: &Path, from_launcher: bool) {
+        let file = match freya_nle_app::aup_import::load_project(path) {
+            Ok(file) => file,
+            Err(message) => {
+                show_error_dialog(&message);
+                return;
+            }
+        };
+        let defaults = project_defaults(&self.settings.borrow());
+        let planned = {
+            let catalog = self.effect_catalog.borrow();
+            let scripts =
+                freya_nle_app::script_catalog::catalog_from_settings(&self.settings.borrow());
+            freya_nle_app::aup_import::plan_project(&file, &catalog, scripts.as_ref(), defaults)
+        };
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(message) => {
+                show_error_dialog(&message);
+                return;
+            }
+        };
+        let freya_nle_app::aup_import::PlannedProject {
+            document,
+            selected_scene,
+            notes,
+        } = planned;
+        self.install_imported_project(
+            path,
+            document,
+            notes,
+            selected_scene,
+            from_launcher,
+            localized(
+                "AviUtl project imported",
+                "已导入 AviUtl 工程",
+                "AviUtl プロジェクトを読み込みました",
+            ),
+        );
+    }
+
+    /// Opens an AviUtl2 project file (`.aup2`) as a new project.
+    pub(super) fn new_project_from_aup2_file(&self) {
+        if self.model.borrow().lifecycle_pending() {
+            return;
+        }
+        let Some(path) = choose_aup2_project_to_open() else {
+            return;
+        };
+        self.open_aup2_project_path(&path, false);
+    }
+
+    /// Opens one AviUtl2 project file as a new project.
+    pub(super) fn open_aup2_project_path(&self, path: &Path, from_launcher: bool) {
+        let file = match freya_nle_app::aup2_import::load_project(path) {
+            Ok(file) => file,
+            Err(message) => {
+                show_error_dialog(&message);
+                return;
+            }
+        };
+        let defaults = project_defaults(&self.settings.borrow());
+        let planned = {
+            let catalog = self.effect_catalog.borrow();
+            let scripts =
+                freya_nle_app::script_catalog::catalog_from_settings(&self.settings.borrow());
+            freya_nle_app::aup2_import::plan_project(&file, &catalog, scripts.as_ref(), defaults)
+        };
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(message) => {
+                show_error_dialog(&message);
+                return;
+            }
+        };
+        let freya_nle_app::aup2_import::PlannedProject {
+            document,
+            selected_scene,
+            notes,
+        } = planned;
+        self.install_imported_project(
+            path,
+            document,
+            notes,
+            selected_scene,
+            from_launcher,
+            localized(
+                "AviUtl2 project imported",
+                "已导入 AviUtl2 工程",
+                "AviUtl2 プロジェクトを読み込みました",
+            ),
+        );
+    }
+
+    /// Installs a document an importer built as a new, unsaved project.
+    fn install_imported_project(
+        &self,
+        path: &Path,
+        document: freya_nle_core::api::ProjectDocument,
+        notes: Vec<String>,
+        selected_scene: i32,
+        from_launcher: bool,
+        title: &str,
+    ) {
+        let bytes = match serde_json::to_vec(&document) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                show_error_dialog(&format!("{path:?}: {error}"));
+                return;
+            }
+        };
+        let mut session = match freya_nle_app::project_io::ProjectSession::from_json(&bytes) {
+            Ok(session) => session,
+            Err(error) => {
+                show_error_dialog(&error);
+                return;
+            }
+        };
+        // The project has no file of its own yet, but its media paths were authored beside
+        // the file it came from, so that directory is what relative media resolves against.
+        session.media_directory = path.parent().map(Path::to_path_buf);
+        session.dirty = true;
+        let index = self.model.borrow_mut().add_project_session(session);
+        // AviUtl opens the scene it was editing; landing on the first one would hide the
+        // work the author was looking at.
+        if let Some(workspace) = self.model.borrow_mut().workspace_mut(index) {
+            workspace.switch_scene(selected_scene);
+        }
+        self.sync();
+        if !notes.is_empty() {
+            show_info_dialog(title, &notes.join("\n"));
+        }
+        if let Some(main) = self.main.upgrade() {
+            show_preview_window(&main);
+        }
+        if let Some(timeline) = self.timeline.upgrade() {
+            let _ = show_and_redraw(&timeline);
+        }
+        if from_launcher && let Some(launcher) = self.launcher.upgrade() {
+            let _ = launcher.hide();
+        }
+        if from_launcher && let Some(recovery) = self.recovery.upgrade() {
+            let _ = recovery.hide();
+        }
+    }
+
     /// Imports an AviUtl ExEdit object file into the current scene.
     ///
     /// AviUtl's own "import object file" appends the file's objects after the existing data.
@@ -888,6 +1050,21 @@ impl LifecycleUi {
     }
 
     pub(super) fn open_project_path(&self, path: &Path, from_launcher: bool) {
+        // AviUtl project files are not project documents; opening one means translating it.
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("aup"))
+        {
+            self.open_aup_project_path(path, from_launcher);
+            return;
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("aup2"))
+        {
+            self.open_aup2_project_path(path, from_launcher);
+            return;
+        }
         let result = self.model.borrow_mut().open_project(path);
         match result {
             Ok(project_index) => {

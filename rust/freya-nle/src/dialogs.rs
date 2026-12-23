@@ -271,6 +271,32 @@ pub(super) fn choose_exo_object_to_import() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Picks an AviUtl project file to open as a new project.
+pub(super) fn choose_aup_project_to_open() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(localized(
+            "Open an AviUtl project",
+            "打开 AviUtl 工程",
+            "AviUtl プロジェクトを開く",
+        ))
+        .add_filter("AviUtl project files", &["aup"])
+        .add_filter("All Files", &["*"])
+        .pick_file()
+}
+
+/// Picks an AviUtl2 project file to open as a new project.
+pub(super) fn choose_aup2_project_to_open() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(localized(
+            "Open an AviUtl2 project",
+            "打开 AviUtl2 工程",
+            "AviUtl2 プロジェクトを開く",
+        ))
+        .add_filter("AviUtl2 project files", &["aup2"])
+        .add_filter("All Files", &["*"])
+        .pick_file()
+}
+
 /// Picks a fragment file to insert.
 pub(super) fn choose_fragment_to_import() -> Option<PathBuf> {
     rfd::FileDialog::new()
@@ -340,6 +366,8 @@ fn project_file_dialog() -> rfd::FileDialog {
             &[PROJECT_EXTENSION, LEGACY_PROJECT_EXTENSION],
         )
         .add_filter("JSON files", &["json"])
+        // AviUtl projects are translated on open, so they belong in the same dialog.
+        .add_filter("AviUtl project files", &["aup", "aup2"])
 }
 
 pub(super) fn json_i32(value: Option<&serde_json::Value>, fallback: i32) -> i32 {

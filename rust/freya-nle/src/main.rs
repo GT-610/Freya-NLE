@@ -459,7 +459,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         package_operation.clone(),
         preset_store,
         font_families,
-        lifecycle_ui,
+        lifecycle_ui.clone(),
         audio_playback.clone(),
     );
     let closing_object_settings = object_settings.as_weak();
@@ -517,6 +517,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         model.clone(),
         settings.clone(),
         effect_catalog.clone(),
+        lifecycle_ui.clone(),
     );
     install_keyboard_shortcuts(
         &main,
