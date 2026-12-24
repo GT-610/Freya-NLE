@@ -71,26 +71,46 @@ pub fn plan_project(
     if let Some(scripts) = scripts {
         let mut total = 0usize;
         for object in &project.objects {
+            let input = object.effects.first();
+            let input_animation =
+                input.is_some_and(|effect| scripts.animation_entry_by_name(&effect.name).is_some());
+            // Group/camera controls and filter objects convert their remaining stack
+            // without a script catalog, so those entries become placeholders and no body
+            // is copied. An input animation takes the animation branch first, even when
+            // its name is also a control or filter name.
+            let converts_stack_without_scripts = !input_animation
+                && input.is_some_and(|effect| {
+                    matches!(effect.name.as_str(), "グループ制御" | "カメラ制御")
+                        || effect.name == "フィルタオブジェクト"
+                        || mapped_filter(effect, catalog, object.duration(), fps).is_some()
+                });
             for (index, effect) in object.effects.iter().enumerate() {
-                // A non-input effect that maps to a native filter never reaches the script
-                // branch: object_clip maps filters first. The input effect is resolved as
-                // an animation before filter detection, so it is always charged.
-                if index != 0 && mapped_filter(effect, catalog, object.duration(), fps).is_some() {
-                    continue;
-                }
-                if index != 0
-                    && matches!(effect.name.as_str(), "標準描画" | "映像再生" | "音声再生")
-                {
-                    continue;
-                }
-                if let Some((_, body, _)) = scripts.animation_entry_by_name(&effect.name) {
-                    total = total.saturating_add(body.len());
-                    if total > MAX_SCRIPT_COPY_BYTES {
-                        return Err(
-                            "the AviUtl2 project copies more animation script text than the import allows"
-                                .to_owned(),
-                        );
+                if index == 0 {
+                    if input_animation
+                        && let Some((_, body, _)) = scripts.animation_entry_by_name(&effect.name)
+                    {
+                        total = total.saturating_add(body.len());
                     }
+                } else {
+                    if converts_stack_without_scripts {
+                        continue;
+                    }
+                    // A non-input effect that maps to a native filter never reaches the
+                    // script branch: object_clip maps filters first.
+                    if mapped_filter(effect, catalog, object.duration(), fps).is_some()
+                        || matches!(effect.name.as_str(), "標準描画" | "映像再生" | "音声再生")
+                    {
+                        continue;
+                    }
+                    if let Some((_, body, _)) = scripts.animation_entry_by_name(&effect.name) {
+                        total = total.saturating_add(body.len());
+                    }
+                }
+                if total > MAX_SCRIPT_COPY_BYTES {
+                    return Err(
+                        "the AviUtl2 project copies more animation script text than the import allows"
+                            .to_owned(),
+                    );
                 }
             }
         }
