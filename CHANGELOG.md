@@ -44,6 +44,12 @@ All notable changes to Freya NLE are documented in this file.
   `obj.getinfo("filter")` reports whether a script runs as a filter object. See the
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
+### Fixed
+- AviUtl object and project imports no longer read the object-file `overlay` marker as
+  clip-by-upper-object. ExEdit writes `overlay=1` for every media or media-filter object
+  and marks 上のオブジェクトでクリッピング with its own `clipping=1`; ordinary imported
+  objects were being clipped by the object on the layer above.
+
 ## [0.9.0] - 2026-12-22
 
 0.9 runs ExEdit's own scripts. A custom object or animation effect whose Lua the
