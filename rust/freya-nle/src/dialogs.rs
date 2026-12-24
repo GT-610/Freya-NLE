@@ -255,7 +255,10 @@ pub(super) fn choose_media_files() -> Option<Vec<PathBuf>> {
 }
 
 pub(super) fn choose_project_to_open() -> Option<PathBuf> {
-    project_file_dialog().pick_file()
+    project_file_dialog()
+        // AviUtl projects are translated on open, so they belong in the open dialog.
+        .add_filter("AviUtl project files", &["aup", "aup2"])
+        .pick_file()
 }
 
 /// Picks an AviUtl ExEdit object file to import.
@@ -267,6 +270,32 @@ pub(super) fn choose_exo_object_to_import() -> Option<PathBuf> {
             "AviUtl オブジェクトファイルを読み込む",
         ))
         .add_filter("AviUtl ExEdit object files", &["exo"])
+        .add_filter("All Files", &["*"])
+        .pick_file()
+}
+
+/// Picks an AviUtl project file to open as a new project.
+pub(super) fn choose_aup_project_to_open() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(localized(
+            "Open an AviUtl project",
+            "打开 AviUtl 工程",
+            "AviUtl プロジェクトを開く",
+        ))
+        .add_filter("AviUtl project files", &["aup"])
+        .add_filter("All Files", &["*"])
+        .pick_file()
+}
+
+/// Picks an AviUtl2 project file to open as a new project.
+pub(super) fn choose_aup2_project_to_open() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(localized(
+            "Open an AviUtl2 project",
+            "打开 AviUtl2 工程",
+            "AviUtl2 プロジェクトを開く",
+        ))
+        .add_filter("AviUtl2 project files", &["aup2"])
         .add_filter("All Files", &["*"])
         .pick_file()
 }

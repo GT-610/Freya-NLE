@@ -112,6 +112,7 @@ pub(super) fn install_timeline_file_drop(
     model: Rc<RefCell<ApplicationModel>>,
     settings: Rc<RefCell<SettingsStore>>,
     catalog: Rc<RefCell<EffectCatalog>>,
+    lifecycle: Rc<crate::lifecycle::LifecycleUi>,
 ) {
     let dropped_model = model.clone();
     let dropped_settings = settings;
@@ -136,6 +137,30 @@ pub(super) fn install_timeline_file_drop(
         let effect_defaults = crate::settings::effect_defaults(&dropped_settings.borrow());
         let object_defaults = crate::settings::object_defaults(&dropped_settings.borrow());
         let path = PathBuf::from(path.as_str());
+        // An AviUtl project is project-level: dropping one opens it as a new project
+        // instead of adding objects to the timeline that was dropped on.
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("aup"))
+        {
+            lifecycle.open_aup_project_path(&path, false);
+            return TimelineMediaDropResult {
+                imported: false,
+                next_frame: frame.round() as i32,
+                layer,
+            };
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("aup2"))
+        {
+            lifecycle.open_aup2_project_path(&path, false);
+            return TimelineMediaDropResult {
+                imported: false,
+                next_frame: frame.round() as i32,
+                layer,
+            };
+        }
         // A file that cannot be read has to say why. Dropping one used to do nothing at all,
         // which reads as the drop not having been noticed.
         let mut load_error = None;
@@ -1496,6 +1521,12 @@ pub(super) fn install_callbacks(
 
     let new_exo_ui = lifecycle_ui.clone();
     main.on_new_project_from_exo_file(move || new_exo_ui.new_project_from_exo_file());
+
+    let new_aup_ui = lifecycle_ui.clone();
+    main.on_new_project_from_aup_file(move || new_aup_ui.new_project_from_aup_file());
+
+    let new_aup2_ui = lifecycle_ui.clone();
+    main.on_new_project_from_aup2_file(move || new_aup2_ui.new_project_from_aup2_file());
 
     let import_exo_ui = lifecycle_ui.clone();
     main.on_import_exo_object_file(move || import_exo_ui.import_exo_object_file());
@@ -3535,6 +3566,8 @@ pub(super) fn install_callbacks(
     forward_menu_item!(on_import_fragment => invoke_import_fragment);
     forward_menu_item!(on_export_fragment => invoke_export_fragment);
     forward_menu_item!(on_new_project_from_exo_file => invoke_new_project_from_exo_file);
+    forward_menu_item!(on_new_project_from_aup_file => invoke_new_project_from_aup_file);
+    forward_menu_item!(on_new_project_from_aup2_file => invoke_new_project_from_aup2_file);
     forward_menu_item!(on_import_exo_object_file => invoke_import_exo_object_file);
     forward_menu_item!(on_export_media => invoke_export_media);
     forward_menu_item!(on_quit_requested => invoke_quit_requested);

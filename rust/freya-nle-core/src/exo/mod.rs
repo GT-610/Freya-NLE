@@ -12,6 +12,9 @@
 //! frames and layers are 1-based on disk, `duration = end - start + 1`, and the filter
 //! stack is stored in evaluation order with the drawing/transform filter last.
 
+mod aup;
+mod aup2;
+mod aup_effects;
 mod draw;
 mod encoding;
 mod filter;
@@ -21,6 +24,11 @@ mod motion;
 mod script;
 mod track;
 
+pub use aup::{AupError, AupProject, AupScene, BpmGrid, MAX_PROJECT_BYTES, parse as parse_project};
+pub use aup2::{
+    Aup2Effect, Aup2Error, Aup2Object, Aup2Project, Aup2Scene, MAX_AUP2_BYTES, is_color,
+    parse as parse_aup2, parse_number as parse_aup2_number,
+};
 pub(crate) use draw::{Input as ScriptInput, RasterInputs, ScriptStack, evaluate_with_rasters};
 pub use draw::{
     MAX_SCRIPT_BODY_BYTES, MAX_SCRIPT_DIMENSION, Pixel as ScriptPixel, ScriptAnimationBatch,

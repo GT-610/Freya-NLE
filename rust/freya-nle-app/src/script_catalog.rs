@@ -41,10 +41,12 @@ impl Kind {
 struct RegisteredScript {
     file: ScriptFile,
     entries: BTreeMap<String, usize>,
-    /// Decoded source and directory of a classic script, kept for the runtimes that
-    /// execute it: `.tra` motion curves and `.obj` custom objects. ExEdit2 scripts
-    /// use the ExEdit2 API surface, which the classic runtimes do not carry.
+    /// Decoded source and directory, kept for the runtimes that execute it. The classic
+    /// runtimes (`.tra` motions, `.obj` custom objects) only accept classic scripts; an
+    /// AviUtl2 project may run an `.anm2` entry through the same sandbox when the entry
+    /// stays inside the API both formats share.
     source: Option<(PathBuf, String)>,
+    format: ScriptFormat,
 }
 
 impl RegisteredScript {
@@ -139,9 +141,8 @@ impl ScriptCatalog {
                 RegisteredScript {
                     file,
                     entries,
-                    // The evaluators use the classic script API, not ExEdit2's.
-                    source: (format == ScriptFormat::Classic)
-                        .then(|| (path.parent().unwrap_or(root).to_path_buf(), source)),
+                    source: Some((path.parent().unwrap_or(root).to_path_buf(), source)),
+                    format,
                 },
             );
         }
@@ -178,6 +179,9 @@ impl ScriptCatalog {
 
     pub(crate) fn motion(&self, name: &str, stem: &str) -> Option<(&ScriptEntry, &str, &Path)> {
         let script = self.lookup(Kind::Motion, stem)?;
+        if script.format != ScriptFormat::Classic {
+            return None;
+        }
         let entry = script.entry(Some(name), stem)?;
         let (directory, source) = script.source.as_ref()?;
         Some((entry, entry.source(source)?, directory))
@@ -192,6 +196,9 @@ impl ScriptCatalog {
         let name = filter.script_name()?;
         let (entry, stem) = split_name(name);
         let script = self.lookup(Kind::Animation, stem)?;
+        if script.format != ScriptFormat::Classic {
+            return None;
+        }
         let entry = script.entry(entry, stem)?;
         let (directory, source) = script.source.as_ref()?;
         Some((entry, entry.source(source)?, directory))
@@ -204,9 +211,31 @@ impl ScriptCatalog {
         let name = filter.script_name()?;
         let (entry, stem) = split_name(name);
         let script = self.lookup(Kind::Object, stem)?;
+        if script.format != ScriptFormat::Classic {
+            return None;
+        }
         let entry = script.entry(entry, stem)?;
         let (directory, source) = script.source.as_ref()?;
         Some((entry, entry.source(source)?, directory))
+    }
+
+    /// Finds an animation entry by the name AviUtl2 writes on an effect, without a file
+    /// stem. A `.aup2` section carries only the entry name (`点滅して登場`), while a classic
+    /// object file carries `entry@stem`; this scans the animation files for the name.
+    pub(crate) fn animation_entry_by_name(
+        &self,
+        name: &str,
+    ) -> Option<(&ScriptEntry, &str, &Path)> {
+        let files = self.files.get(&Kind::Animation)?;
+        for script in files.values() {
+            let Some(index) = script.entries.get(name) else {
+                continue;
+            };
+            let entry = script.file.entries.get(*index)?;
+            let (directory, source) = script.source.as_ref()?;
+            return Some((entry, entry.source(source)?, directory));
+        }
+        None
     }
 
     fn lookup(&self, kind: Kind, stem: &str) -> Option<&RegisteredScript> {

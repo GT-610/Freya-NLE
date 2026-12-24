@@ -4,6 +4,46 @@ All notable changes to Freya NLE are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- AviUtl project files (`.aup`) open as projects. **File → Open AviUtl Project File…**
+  reads AviUtl's binary project container, keeps every scene with its own frame size and
+  length, and translates each scene's objects, effects, trackbar animation and
+  script-backed effects through the same importer an object file uses. Effects without a
+  confirmed translation, and objects whose script the configured package does not carry,
+  stay disabled placeholders with their values and payload; other plugins' project blocks
+  are skipped. Scene layer names and their hide/lock flags are kept, the project's BPM
+  grid becomes each scene's grid, opening selects the scene that was being edited, and
+  dropping a `.aup` file on the timeline opens it like the menu command. Strings are
+  decoded with the code page the project was written in (Shift JIS or GBK). Dialog
+  buttons such as `参照ファイル` are not mistaken for parameters, colours keep their
+  channel order, script ids and directory filters keep their two short fields, and a
+  midpoint section inherits its effect state from the first section. See the
+  [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup-project-files).
+- AviUtl2 project files (`.aup2`) open too. **File → Open AviUtl2 Project File…** reads
+  AviUtl2's text project format, keeps the scene AviUtl2 was showing, and translates text,
+  figure, image, video and audio objects plus the standard drawing transform; other
+  filters are kept as disabled placeholders with their raw items. Values animated with
+  linear, ease-in-out or instant motions become two-keyframe segments; bezier, repeated,
+  random and rotational motions import at their first frame with the raw value kept.
+  Colour correction, monochrome, blur, mosaic, clipping, outline, drop shadow, directional
+  blur, diagonal clipping and fade translate directly; filters whose parameter model differs
+  stay disabled placeholders with their raw items. AviUtl2's `clipping.upper` flag becomes clip-by-upper,
+  the remaining object routing flags are kept verbatim on the clip, and a combined
+  `映像再生` media object imports as video (its audio stream is reported as not imported).
+  Group and camera control filter objects become control clips with their position,
+  target, tilt, field of view and layer count; an object frame that carries section
+  boundaries keeps its full span. Other filter objects become frame-buffer clips that
+  capture the composition below and run their filters over it; diagonal clipping joins
+  the translated filters. Animation entries from the configured AviUtl2 package
+  (`script.anm2`) run through the script sandbox: their labelled items become the
+  trackbar/checkbox values the entry reads, attached to the media object or, as a filter
+  object, to a frame-buffer clip. Twenty-two of the 29 entries in the shipped AviUtl2 2.0
+  package evaluate with their default items; `--value`/`--select` items arrive through the
+  dialog block and pixel-reading entries use the raster retry. The rest need a pixel shader
+  or a filter this runtime does not carry and fail with a named error.
+  `obj.getinfo("filter")` reports whether a script runs as a filter object. See the
+  [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
+
 ## [0.9.0] - 2026-12-22
 
 0.9 runs ExEdit's own scripts. A custom object or animation effect whose Lua the

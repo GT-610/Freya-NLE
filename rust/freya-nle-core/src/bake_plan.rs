@@ -1978,6 +1978,7 @@ impl BakePlan {
                             screen: (self.scene_width, self.scene_height),
                             transform: standard,
                             camera: script_camera_at(camera_targets, clip.layer, &camera),
+                            filter_object: clip.clip_type == "frame_buffer",
                             base_curve: script_curves(self, index, effect.effect_index, &curves),
                         },
                     )
@@ -3276,6 +3277,8 @@ struct ScriptPlanInputs {
     camera: Option<crate::exo::ScriptCamera>,
     /// Keyframed transform curves for `obj.getvalue`'s time form.
     base_curve: Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
+    /// The clip is a frame-buffer filter object.
+    filter_object: bool,
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -3311,6 +3314,7 @@ fn script_render_plan(effect: &EvaluatedEffect, inputs: &ScriptPlanInputs) -> Sc
             stack: inputs.stack.clone(),
             effect_index: effect.effect_index,
             track_modes: inputs.track_modes,
+            filter_object: inputs.filter_object,
         },
         saving: inputs.saving,
         script_name,

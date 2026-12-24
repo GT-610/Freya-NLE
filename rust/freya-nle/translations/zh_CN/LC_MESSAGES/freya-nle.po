@@ -1562,6 +1562,12 @@ msgstr "备份历史"
 msgid "Backup History..."
 msgstr "备份历史..."
 
+msgid "Open AviUtl2 Project File..."
+msgstr "打开 AviUtl2 工程文件..."
+
+msgid "Open AviUtl Project File..."
+msgstr "打开 AviUtl 工程文件..."
+
 msgid "Open"
 msgstr "打开"
 

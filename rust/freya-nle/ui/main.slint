@@ -55,6 +55,8 @@ export component MainWindow inherits Window {
     callback export-media();
     callback import-exo-object-file();
     callback new-project-from-exo-file();
+    callback new-project-from-aup-file();
+    callback new-project-from-aup2-file();
     callback import-fragment();
     callback export-fragment();
     callback quit-requested();
@@ -115,6 +117,8 @@ export component MainWindow inherits Window {
             MenuItem { title: @tr("Export Fragment..."); enabled: !root.save-confirmation-visible; activated => { root.export-fragment(); } }
             MenuSeparator { }
             MenuItem { title: @tr("New Project from AviUtl Object File..."); enabled: !root.save-confirmation-visible; activated => { root.new-project-from-exo-file(); } }
+            MenuItem { title: @tr("Open AviUtl Project File..."); enabled: !root.save-confirmation-visible; activated => { root.new-project-from-aup-file(); } }
+            MenuItem { title: @tr("Open AviUtl2 Project File..."); enabled: !root.save-confirmation-visible; activated => { root.new-project-from-aup2-file(); } }
             MenuItem { title: @tr("Import AviUtl Object File (Compatibility)..."); enabled: !root.save-confirmation-visible; activated => { root.import-exo-object-file(); } }
             MenuSeparator { }
             MenuItem { title: @tr("Export Media..."); shortcut: root.menu-accelerators-enabled ? root.menu-shortcuts[4] : root.no-shortcut; icon: @image-url("icons/export.svg"); enabled: !root.save-confirmation-visible; activated => { root.export-media(); } }
