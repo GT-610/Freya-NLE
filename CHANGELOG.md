@@ -45,6 +45,14 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Timeline layers stack like AviUtl again: layer 1 is at the back and every higher
+  number is drawn over it. The compositor sorted equal-depth layers in the opposite
+  order, so an object on layer 2 appeared behind the one on layer 1.
+- Preview redraw and audio waveforms keep up with an object-settings drag. The preview
+  decoder was reset on every document revision, discarding each in-flight frame, and
+  the waveform cache was cleared and rebuilt on every revision as well. The decoder
+  is now reset only when the project changes, and waveforms rebuild once the document
+  has settled, keeping the previous bars visible meanwhile.
 - A modifier key pressed on its own no longer runs the shortcut whose control character
   shares its key code. On macOS a bare Command press was read as Ctrl+Q and quit the
   application without logging anything. A modifier press is now recognized only when

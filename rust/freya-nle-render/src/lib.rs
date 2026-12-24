@@ -2073,15 +2073,18 @@ fn ordered_composition_layers<'layers, 'source>(
         right_depth
             .partial_cmp(&left_depth)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| right.timeline_layer.cmp(&left.timeline_layer))
+            // AviUtl paints the top timeline row (layer 1) first and lets a
+            // higher layer number cover it. Equal-depth layers therefore draw
+            // in ascending layer order: the higher number ends up on top.
+            .then_with(|| left.timeline_layer.cmp(&right.timeline_layer))
     });
     ordered
 }
 
 /// Qt Quick3D sorts transparent renderables from far to near with
 /// `dot(worldCenter - cameraPosition, cameraDirection)`. The compositor uses
-/// the same object-center key; equal-depth layers retain AviQtl's timeline
-/// stacking order as a deterministic tie-breaker.
+/// the same object-center key; at equal depth it keeps AviUtl's timeline
+/// stacking: layer 1 is drawn first and a higher layer number is drawn over it.
 fn qt_transparent_camera_depth(transform: LayerTransform, camera: CameraRenderPlan) -> f32 {
     let (scale_x, scale_y, scale_z) = layer_transform_scales(transform);
     let center = transform_point([0.0, 0.0, 0.0], transform, scale_x, scale_y, scale_z);
@@ -4044,14 +4047,14 @@ mod tests {
     }
 
     #[test]
-    fn equal_depth_layers_keep_aviqtl_timeline_stacking_order() {
+    fn higher_timeline_layers_composite_over_lower_ones() {
         let pixels = frame(1, 1);
         let layers = [
             composition_layer(&pixels, 1, 1, LayerTransform::default()),
             composition_layer(&pixels, 2, 12, LayerTransform::default()),
             composition_layer(&pixels, 3, 4, LayerTransform::default()),
         ];
-        assert_eq!(ordered_cache_keys(&layers, None), vec![2, 3, 1]);
+        assert_eq!(ordered_cache_keys(&layers, None), vec![1, 3, 2]);
     }
 
     #[test]

@@ -172,7 +172,8 @@ use crate::object_settings::{
     timeline_context_catalog_categories, timeline_context_catalog_items,
 };
 use crate::playback::{
-    audio_queue_lead_frames, samples_for_timeline_frame, scene_fps, stereo_levels,
+    PreviewSourceKey, audio_queue_lead_frames, preview_needs_decoder_reset,
+    samples_for_timeline_frame, scene_fps, stereo_levels,
 };
 use crate::projection::{
     frame_counter_text, mark_label, mark_timecode, scene_frame_rate, scene_resolution_text,
@@ -212,6 +213,19 @@ fn playback_audio_frame_sizes_follow_the_timeline_rate() {
     assert_eq!(samples_for_timeline_frame(0, 0.0, 48_000, 1.0), None);
     assert_eq!(samples_for_timeline_frame(0, 60.0, 0, 1.0), None);
     assert_eq!(samples_for_timeline_frame(0, 60.0, 48_000, 0.0), None);
+}
+
+#[test]
+fn preview_decoder_is_reset_only_when_the_project_changes() {
+    let key = |project_instance_id, document_revision| PreviewSourceKey {
+        project_instance_id,
+        document_revision,
+        project_path: None,
+    };
+    assert!(preview_needs_decoder_reset(None, &key(1, 1)));
+    // A drag bumps the revision every tick; the decoder must keep working.
+    assert!(!preview_needs_decoder_reset(Some(&key(1, 1)), &key(1, 2)));
+    assert!(preview_needs_decoder_reset(Some(&key(1, 2)), &key(2, 2)));
 }
 
 #[test]

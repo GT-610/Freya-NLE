@@ -30,6 +30,16 @@ pub(super) struct PreviewFrameKey {
     pub(super) frame: i32,
 }
 
+/// Only a change of project discards the preview decoder. A new document
+/// revision is served by submitting its scene to the running decoder, not by
+/// throwing away the request that was about to produce a frame.
+pub(super) fn preview_needs_decoder_reset(
+    previous: Option<&PreviewSourceKey>,
+    current: &PreviewSourceKey,
+) -> bool {
+    previous.is_none_or(|previous| previous.project_instance_id != current.project_instance_id)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct PreviewSceneKey {
     pub(super) source: PreviewSourceKey,
@@ -83,7 +93,16 @@ pub(super) struct TimelineWaveformRuntime {
     pub(super) receiver: Option<Receiver<TimelineWaveformResult>>,
     pub(super) worker: Option<JoinHandle<()>>,
     pub(super) worker_stop: Option<Arc<AtomicBool>>,
+    /// Counts the consecutive UI ticks the current document revision has
+    /// stayed unchanged. See `WAVEFORM_SETTLE_TICKS`.
+    settle_ticks: u8,
 }
+
+/// How many 16 ms UI ticks a document has to stay still before waveforms are
+/// rebuilt for it. A drag bumps the document revision on every pointer move;
+/// rebuilding on each of them clears the audio waveform and starts a worker
+/// that is cancelled before it can finish.
+const WAVEFORM_SETTLE_TICKS: u8 = 6;
 
 impl PreviewRuntime {
     pub(super) fn new(surface: PreviewSurface) -> Self {
@@ -138,7 +157,14 @@ impl PreviewRuntime {
             project_path: workspace.project().path.clone(),
         };
         if self.source_key.as_ref() != Some(&source_key) {
-            self.decoder.reset();
+            // Editing bumps the document revision on every change. Resetting
+            // the decoder here discarded the frame requested a tick earlier,
+            // so dragging a transform never got a frame until the drag stopped.
+            // A new request already carries the current document's scene; only
+            // a different project needs the decoder's caches discarded.
+            if preview_needs_decoder_reset(self.source_key.as_ref(), &source_key) {
+                self.decoder.reset();
+            }
             if let Some(planner) = self.planner.as_mut() {
                 planner.rebuild_with_media_directory(
                     workspace.document(),
@@ -457,6 +483,7 @@ impl TimelineWaveformRuntime {
             receiver: None,
             worker: None,
             worker_stop: None,
+            settle_ticks: 0,
         }
     }
 
@@ -482,10 +509,16 @@ impl TimelineWaveformRuntime {
             self.cancel_pending();
             self.source_key = Some(source_key.clone());
             self.completed_key = None;
-            self.peaks.clear();
-            clear_timeline_waveforms(timeline);
+            self.settle_ticks = 0;
+            // Keep the previous peaks on screen while the document is still
+            // changing. They are replaced once a settled build finishes.
+        } else {
+            self.settle_ticks = self.settle_ticks.saturating_add(1);
         }
-        if self.pending_key.is_none() && self.completed_key.as_ref() != Some(&source_key) {
+        if self.settle_ticks >= WAVEFORM_SETTLE_TICKS
+            && self.pending_key.is_none()
+            && self.completed_key.as_ref() != Some(&source_key)
+        {
             self.start(
                 source_key,
                 workspace.document().clone(),
@@ -568,6 +601,7 @@ impl TimelineWaveformRuntime {
         self.cancel_pending();
         if self.source_key.take().is_some() || !self.peaks.is_empty() {
             self.completed_key = None;
+            self.settle_ticks = 0;
             self.peaks.clear();
             clear_timeline_waveforms(timeline);
         }
