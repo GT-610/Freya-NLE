@@ -174,8 +174,8 @@ fn check_import(
         if clip.clip_type.is_empty() {
             problems.push(format!("[{index}] the clip has no type"));
         }
-        if clip.clip_by_upper_object != object.overlay {
-            problems.push(format!("[{index}] overlay flag changed"));
+        if clip.clip_by_upper_object != object.clipping {
+            problems.push(format!("[{index}] clipping flag changed"));
         }
         if clip.effects.is_empty() {
             problems.push(format!("[{index}] the clip has no effects"));

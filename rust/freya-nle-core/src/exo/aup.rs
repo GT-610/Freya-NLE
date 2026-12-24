@@ -329,9 +329,10 @@ impl AupProject {
 
     /// Converts one object record into the object-file model.
     fn to_exo_object(&self, object: &AupObject) -> ExoObject {
-        // An object file frames its `overlay` flag the other way round from ExEdit's
-        // clipping bit: `overlay=1` means the object is not clipped by the one above.
-        let overlay = (object.media() || object.media_filter()) && !object.clipping();
+        // ExEdit writes `overlay=1` for every media or media-filter object, whether or
+        // not it is clipped. Clipping travels in its own `clipping` field, so the two
+        // must not be folded together.
+        let overlay = object.media() || object.media_filter();
         let camera = (object.media() && !object.audio()
             || object.media_filter() && object.control())
         .then_some(object.camera());
@@ -1411,6 +1412,23 @@ mod tests {
         assert_eq!(exo.header.length, 60);
         assert_eq!(exo.objects.len(), 1);
         assert!(project.to_exo_file(0).objects.is_empty());
+    }
+
+    #[test]
+    fn clipping_and_overlay_are_separate_object_flags() {
+        let mut builder = Builder::new();
+        builder.scene(0, 1280, 720, 120);
+        let text = builder.effect_type(2, 5, 2096, "テキスト");
+        let mut record = object_record(&[(text, 0)], &vec![0u8; 2096]);
+        record[0..4].copy_from_slice(&(1u32 | 0x100 | 0x40000).to_le_bytes());
+        builder.object(record);
+        let project = parse(&builder.file()).expect("parse");
+        assert!(project.objects[0].clipping());
+        assert!(project.objects[0].media_filter());
+        let exo = project.to_exo_file(0);
+        assert!(exo.objects[0].clipping);
+        // ExEdit writes overlay=1 for a media-filter object whether or not it clips.
+        assert!(exo.objects[0].overlay);
     }
 
     #[test]

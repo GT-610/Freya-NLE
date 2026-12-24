@@ -403,7 +403,11 @@ fn translate_object(
         start,
         duration,
         layer,
-        clip_by_upper_object: object.overlay,
+        // ExEdit's `clipping` flag is the "上のオブジェクトでクリッピング" toggle. The
+        // object file's `overlay` field is not that flag: ExEdit writes `overlay=1` for
+        // every media or media-filter object, clipped or not. Treating it as clipping
+        // pasted a mask over ordinary clips.
+        clip_by_upper_object: object.clipping,
         group: None,
         params: Map::new(),
         audio_plugins: Vec::new(),
@@ -417,17 +421,16 @@ fn translate_object(
 
 /// Stores the ExEdit-only object state a clip has no field for.
 ///
-/// `group`, `clipping`, `audio` and `chain` are placement and routing flags ExEdit writes on
-/// the object section. AviQtl-Plus has no equivalent yet, and dropping them on the floor would
-/// throw away the only record of what the file said, so they ride along on the clip. `camera`
-/// is kept unless it is the plain `0` every ordinary object carries.
+/// `group`, `audio` and `chain` are placement and routing flags ExEdit writes on the
+/// object section. Freya NLE has no equivalent yet, and dropping them on the floor would
+/// throw away the only record of what the file said, so they ride along on the clip.
+/// `camera` is kept unless it is the plain `0` every ordinary object carries. `clipping`
+/// is the clip's `clip_by_upper_object`; `overlay` is only the marker ExEdit writes for
+/// media and media-filter objects, so it is not stored.
 fn preserved_clip_extras(object: &ExoObject) -> BTreeMap<String, Value> {
     let mut extras = BTreeMap::new();
     if let Some(group) = object.group {
         extras.insert("exoGroup".to_owned(), Value::from(group));
-    }
-    if object.clipping {
-        extras.insert("exoClipping".to_owned(), Value::Bool(true));
     }
     if object.audio {
         extras.insert("exoAudioObject".to_owned(), Value::Bool(true));
@@ -1793,7 +1796,9 @@ mod tests {
         assert_eq!(text.id, 10);
         assert_eq!(text.clip_type, "text");
         assert_eq!((text.start, text.duration, text.layer), (10, 30, 2));
-        assert!(text.clip_by_upper_object);
+        // The sample writes overlay=1 without clipping=1, which is what ExEdit emits
+        // for an ordinary media or media-filter object.
+        assert!(!text.clip_by_upper_object);
         assert_eq!(text.effects[0].id, "transform");
         assert_eq!(text.effects[1].id, "blur");
         assert_eq!(text.effects[1].params["size"], Value::from(8.0));
@@ -1835,6 +1840,29 @@ mod tests {
             track["points"][0]["interp"],
             Value::from("ease_in_out_quint")
         );
+    }
+
+    #[test]
+    fn only_the_clipping_flag_clips_a_clip_by_the_object_above() {
+        let (catalog, _) = EffectCatalog::load();
+        // ExEdit writes overlay=1 for every media/media-filter object and a
+        // separate clipping=1 when 上のオブジェクトでクリッピング is enabled.
+        let data = "[exedit]\r\nwidth=1280\r\nheight=720\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\noverlay=1\r\n[0.0]\r\n_name=文本\r\n\
+                    [1]\r\nstart=1\r\nend=30\r\nlayer=2\r\noverlay=1\r\nclipping=1\r\n\
+                    [1.0]\r\n_name=文本\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("object file");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.clips.len(), 2);
+        assert!(!outcome.clips[0].clip_by_upper_object);
+        assert!(outcome.clips[1].clip_by_upper_object);
     }
 
     #[test]
