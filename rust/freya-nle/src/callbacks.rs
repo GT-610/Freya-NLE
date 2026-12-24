@@ -2807,6 +2807,7 @@ pub(super) fn install_callbacks(
             return false;
         };
         let Some(value) = crate::shortcuts::record_shortcut(crate::shortcuts::ShortcutInput {
+            repeat: false,
             text: text.to_string(),
             alt,
             control,

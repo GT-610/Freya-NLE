@@ -89,7 +89,8 @@ export component MainWindow inherits Window {
     callback toggle-playback();
     callback next-frame();
     callback playback-speed-changed(int);
-    callback keyboard-shortcut(string, bool, bool, bool, bool) -> bool;
+    callback keyboard-shortcut(string, bool, bool, bool, bool, bool) -> bool;
+    callback keyboard-shortcut-released(bool, bool, bool, bool);
     callback workspace-action(string);
     private property <keys> no-shortcut;
     private property <bool> menu-accelerators-enabled: !transport.speed-editing && !root.missing-media-dialog-visible;
@@ -235,12 +236,22 @@ export component MainWindow inherits Window {
                 event.modifiers.alt,
                 event.modifiers.control,
                 event.modifiers.shift,
-                event.modifiers.meta
+                event.modifiers.meta,
+                event.repeat
             ) {
                 accept
             } else {
                 reject
             }
+        }
+        key-released(event) => {
+            root.keyboard-shortcut-released(
+                event.modifiers.alt,
+                event.modifiers.control,
+                event.modifiers.shift,
+                event.modifiers.meta
+            );
+            accept
         }
 
         VerticalLayout {

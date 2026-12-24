@@ -45,6 +45,11 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- A modifier key pressed on its own no longer runs the shortcut whose control character
+  shares its key code. On macOS a bare Command press was read as Ctrl+Q and quit the
+  application without logging anything. A modifier press is now recognized only when
+  it is the press that turns the modifier on; the chord letter and auto-repeat keep
+  their shortcuts.
 - AviUtl object and project imports no longer read the object-file `overlay` marker as
   clip-by-upper-object. ExEdit writes `overlay=1` for every media or media-filter object
   and marks 上のオブジェクトでクリッピング with its own `clipping=1`; ordinary imported

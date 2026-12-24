@@ -22,7 +22,7 @@ fn timeline_shortcuts_pause_while_an_overlay_is_open() {
     let window = TimelineWindow::new().unwrap();
     let calls = Rc::new(Cell::new(0));
     let count = calls.clone();
-    window.on_keyboard_shortcut(move |_, _, _, _, _| {
+    window.on_keyboard_shortcut(move |_, _, _, _, _, _| {
         count.set(count.get() + 1);
         true
     });
@@ -88,7 +88,7 @@ fn returning_to_timeline_commits_the_focused_caption_before_handing_off() {
             .invoke_focus_editing_surface();
     });
     let record = events.clone();
-    timeline.on_keyboard_shortcut(move |_, _, _, _, _| {
+    timeline.on_keyboard_shortcut(move |_, _, _, _, _, _| {
         record.borrow_mut().push("timeline");
         true
     });
