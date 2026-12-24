@@ -72,12 +72,17 @@ pub fn plan_project(
         let mut total = 0usize;
         for object in &project.objects {
             let input = object.effects.first();
-            let input_animation =
-                input.is_some_and(|effect| scripts.animation_entry_by_name(&effect.name).is_some());
+            let input_is_control = input.is_some_and(|effect| {
+                matches!(effect.name.as_str(), "グループ制御" | "カメラ制御")
+            });
+            // Controls dispatch before animation lookup, so a same-named installed entry is
+            // never copied for them.
+            let input_animation = !input_is_control
+                && input
+                    .is_some_and(|effect| scripts.animation_entry_by_name(&effect.name).is_some());
             // Group/camera controls and filter objects convert their remaining stack
             // without a script catalog, so those entries become placeholders and no body
-            // is copied. An input animation takes the animation branch first, even when
-            // its name is also a control or filter name.
+            // is copied. A non-control input animation takes the animation branch first.
             let converts_stack_without_scripts = !input_animation
                 && input.is_some_and(|effect| {
                     matches!(effect.name.as_str(), "グループ制御" | "カメラ制御")
