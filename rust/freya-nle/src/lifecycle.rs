@@ -1258,6 +1258,7 @@ impl LifecycleUi {
         }
         apply_theme!(self, about, theme_index, dark);
         apply_theme!(self, log_window, theme_index, dark);
+        crate::dialogs::apply_info_dialog_theme(theme_index, dark);
     }
 
     pub(super) fn hydrate_audio_plugins(&self) {
