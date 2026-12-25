@@ -48,6 +48,9 @@ All notable changes to Freya NLE are documented in this file.
 - A filter effect object in an AviUtl object or project file imports as a frame-buffer
   clip carrying that filter, instead of being treated as an unknown media object. A
   filter such as 放射ブラー now applies to the layers below it.
+- Import notes now distinguish a built-in ExEdit capability that is not ported yet
+  (group/camera control objects, 色ずれ, 波紋, ワイプ, …) from an effect with no Freya
+  counterpart at all, so a preserved item no longer implies the feature is impossible.
 - HEVC exports in MP4 use the `hvc1` sample entry instead of FFmpeg's default `hev1`,
   which QuickTime reports as an incompatible format. H.264 exports were unaffected.
 - Reaching the end of the timeline pauses playback without moving the playhead, and

@@ -748,11 +748,50 @@ fn placeholder_note(display: &str, script: Option<&str>) -> String {
         Some(script) => format!(
             "{display}: needs the ExEdit script {script}, preserved as a disabled placeholder"
         ),
+        None if matches!(display, "グループ制御" | "组控制" | "群组控制") => {
+            format!(
+                "{display}: built-in ExEdit object; not imported yet, its filters stay as disabled placeholders"
+            )
+        }
+        None if matches!(display, "カメラ制御" | "摄像机控制" | "摄影机控制") => {
+            format!(
+                "{display}: built-in ExEdit object; not imported yet, its filters stay as disabled placeholders"
+            )
+        }
+        None if UNTRANSLATED_BUILTIN_EFFECTS.contains(&display) => {
+            format!(
+                "{display}: built-in ExEdit effect; not translated yet, kept as a disabled placeholder"
+            )
+        }
         None => {
             format!("{display}: no Freya NLE equivalent, preserved as a disabled placeholder")
         }
     }
 }
+
+/// ExEdit's own filters whose parameter model this build cannot translate yet.
+///
+/// The wording keeps them distinct from filters with no Freya counterpart at
+/// all: the catalogue or the renderer may already have a capable effect, but
+/// guessing the units would change the picture.
+const UNTRANSLATED_BUILTIN_EFFECTS: &[&str] = &[
+    "色ずれ",
+    "波紋",
+    "ワイプ",
+    "カラーキー",
+    "ライト",
+    "マスク",
+    "モーションブラー",
+    "ディスプレイスメントマップ",
+    "オフスクリーン描画",
+    "特定色域変換",
+    "拡張色設定",
+    "反転",
+    "座標",
+    "拡大率",
+    "回転",
+    "透明度",
+];
 
 /// Preserves an object or filter this build cannot translate.
 ///
@@ -2277,6 +2316,10 @@ mod tests {
         let plain = placeholder_note("图形", None);
         assert!(plain.contains("no Freya NLE equivalent"));
         assert!(!plain.contains("needs the ExEdit script"));
+        // Built-in ExEdit capabilities get their own wording so a reader can tell
+        // "not ported yet" from "Freya has no counterpart at all".
+        assert!(placeholder_note("グループ制御", None).contains("built-in ExEdit object"));
+        assert!(placeholder_note("色ずれ", None).contains("built-in ExEdit effect"));
     }
 
     #[test]
