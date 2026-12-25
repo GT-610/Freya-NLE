@@ -1,3 +1,8 @@
+//! Encoding through the safe FFmpeg bindings, plus one `codec_tag` write
+//! that the bindings do not expose.
+
+#![allow(unsafe_code)]
+
 use crate::VideoFrame;
 use ffmpeg::codec;
 use ffmpeg::codec::capabilities::Capabilities;
@@ -237,6 +242,20 @@ impl VideoEncoder {
             stream.set_rate(frame_rate);
             stream.set_avg_frame_rate(frame_rate);
             stream.copy_parameters_from_context(&video);
+            if is_hevc_encoder(&config.codec_name) {
+                // QuickTime only opens HEVC in MP4 when the sample entry is
+                // tagged hvc1. FFmpeg's MP4 muxer defaults to hev1 for
+                // libx265 (and for some hardware encoders), which QuickTime
+                // reports as an incompatible format. The global header puts
+                // the parameter sets in the sample description, as hvc1
+                // requires.
+                let mut parameters = stream.parameters_mut();
+                // SAFETY: `parameters` points at this stream's live
+                // AVCodecParameters; the stream is owned by `output`.
+                unsafe {
+                    (*parameters.as_mut_ptr()).codec_tag = u32::from_le_bytes(*b"hvc1");
+                }
+            }
             index
         };
         let audio = AudioEncoder::new(
@@ -492,6 +511,10 @@ fn validate_frame(frame: &VideoFrame) -> Result<(), EncodeError> {
     Ok(())
 }
 
+fn is_hevc_encoder(name: &str) -> bool {
+    name == "libx265" || name.starts_with("hevc_")
+}
+
 fn choose_pixel_format(codec: codec::Video) -> Pixel {
     [Pixel::YUV420P, Pixel::YUV420P10LE, Pixel::NV12]
         .into_iter()
@@ -639,6 +662,62 @@ mod tests {
         }
         encoder.finish().expect("container finalizes");
         assert!(std::fs::metadata(&path).expect("video exists").len() > 0);
+        std::fs::remove_file(path).expect("generated video removes");
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg software codecs (libx265, aac)"]
+    fn hevc_exports_use_the_hvc1_sample_entry_for_quicktime() {
+        if !available_video_encoders().contains(&"libx265")
+            || !available_audio_encoders().contains(&"aac")
+        {
+            panic!("libx265/aac are required for this test; run with -- --ignored where available");
+        }
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let path = temp.path().join("media.mp4");
+        let mut encoder = VideoEncoder::open(&VideoEncoderConfig {
+            width: 64,
+            height: 64,
+            fps_num: 30,
+            fps_den: 1,
+            bitrate: 1_000_000,
+            crf: Some(28),
+            gop_size: None,
+            codec_name: "libx265".to_owned(),
+            audio_codec_name: "aac".to_owned(),
+            audio_bitrate: 96_000,
+            sample_rate: 48_000,
+            output_path: path.clone(),
+            preset: "ultrafast".to_owned(),
+            profile: String::new(),
+        })
+        .expect("HEVC encoder opens");
+        for pts in 0..3 {
+            encoder
+                .push_frame(
+                    &VideoFrame {
+                        width: 64,
+                        height: 64,
+                        rgba: [40, 160, 200, 255].repeat(64 * 64),
+                        timestamp_seconds: f64::from(pts) / 30.0,
+                    },
+                    i64::from(pts),
+                )
+                .expect("HEVC frame encodes");
+            encoder
+                .push_audio(&vec![0.0; 1_600 * 2])
+                .expect("audio frame encodes");
+        }
+        encoder.finish().expect("container finalizes");
+        let bytes = std::fs::read(&path).expect("HEVC export exists");
+        assert!(
+            bytes.windows(4).any(|window| window == b"hvc1"),
+            "QuickTime needs the hvc1 sample entry"
+        );
+        assert!(
+            !bytes.windows(4).any(|window| window == b"hev1"),
+            "the hev1 tag makes QuickTime reject the file"
+        );
         std::fs::remove_file(path).expect("generated video removes");
     }
 

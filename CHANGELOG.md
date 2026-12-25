@@ -45,6 +45,11 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- HEVC exports in MP4 use the `hvc1` sample entry instead of FFmpeg's default `hev1`,
+  which QuickTime reports as an incompatible format. H.264 exports were unaffected.
+- Reaching the end of the timeline pauses playback without moving the playhead, and
+  that state change is now reported to the window. Previously the transport controls
+  could stay on their "playing" state at the end, so pressing pause did nothing.
 - Import reports open in a scrollable window with a reachable Close button instead of
   the native message box, which grew past the screen when an AviUtl project had
   hundreds of notes and left only Enter able to dismiss it. Repeated notes are

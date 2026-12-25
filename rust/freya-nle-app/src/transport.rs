@@ -117,7 +117,7 @@ impl Transport {
         }
         if !fps.is_finite() || fps <= 0.0 || end_frame <= 0 {
             self.pause();
-            return false;
+            return true;
         }
         let anchor = self.anchor.get_or_insert(PlaybackAnchor {
             time: now,
@@ -134,7 +134,11 @@ impl Transport {
         if target >= end_frame {
             self.pause();
         }
-        changed
+        // Reaching the end pauses without moving the playhead when it was
+        // already there. That is still a state change: the caller syncs the
+        // transport controls only when update() returns true, and a stale
+        // "playing" state left the pause button unable to pause.
+        changed || !self.playing
     }
 }
 
@@ -221,8 +225,25 @@ mod tests {
         transport.step(100, &mut playhead, 100);
         assert_eq!(playhead, 100);
         transport.play(start, &mut playhead, 100);
-        assert!(!transport.update(start, 30.0, 100, &mut playhead));
+        assert!(transport.update(start, 30.0, 100, &mut playhead));
         assert_eq!(playhead, 100);
+        assert!(!transport.is_playing());
+    }
+
+    #[test]
+    fn auto_pause_at_the_end_is_reported_when_the_playhead_did_not_move() {
+        let start = Instant::now();
+        let mut transport = Transport::default();
+        let mut playhead = 100;
+        transport.play(start, &mut playhead, 100);
+        assert!(transport.update(start, 30.0, 100, &mut playhead));
+        assert!(!transport.is_playing());
+        assert_eq!(playhead, 100);
+
+        // Play is pressed again at the end. The first tick stops it without
+        // changing the playhead, and the caller still has to hear about it.
+        transport.play(start, &mut playhead, 100);
+        assert!(transport.update(start + Duration::from_millis(16), 30.0, 100, &mut playhead));
         assert!(!transport.is_playing());
     }
 }
