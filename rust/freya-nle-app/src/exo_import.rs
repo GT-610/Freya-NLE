@@ -316,6 +316,34 @@ fn translate_object(
         .saturating_sub(1)
         .saturating_add(placement.layer_offset)
         .clamp(0, maximum_layer);
+    // ExEdit's "filter object" has no media object of its own: the first filter is the
+    // effect to apply to the layers below. Treating that first filter as an object type
+    // dropped filters we can already translate, such as 放射ブラー. A filter mapping is
+    // only attached to filters, never to a media object, so it identifies the object kind.
+    if let Some(first) = object.filters.first()
+        && filter_mapping(first.display_name()).is_some()
+        && let Some(buffer) = catalog.find("frame_buffer")
+    {
+        let mut effects = vec![effect_from_metadata(buffer)];
+        let effect_end = drawing_index(&object.filters).unwrap_or(object.filters.len());
+        for filter in object.filters.iter().take(effect_end) {
+            effects.push(translate_filter(filter, catalog, report, &context));
+        }
+        return Some(ClipDocument {
+            id: clip_id,
+            scene_id: scene.id,
+            clip_type: "frame_buffer".to_owned(),
+            start,
+            duration,
+            layer,
+            clip_by_upper_object: object.clipping,
+            group: None,
+            params: Map::new(),
+            audio_plugins: Vec::new(),
+            effects,
+            extra: preserved_clip_extras(object),
+        });
+    }
     let Some(object_filter) = object.object_filter() else {
         report.placeholders += 1;
         report
@@ -1840,6 +1868,29 @@ mod tests {
             track["points"][0]["interp"],
             Value::from("ease_in_out_quint")
         );
+    }
+
+    #[test]
+    fn a_filter_object_imports_as_a_frame_buffer_with_its_filter() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\noverlay=1\r\n\
+                    [0.0]\r\n_name=放射ブラー\r\n範囲=50.0,0.0,1\r\nX=0\r\nY=0\r\nサイズ固定=0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("object file");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.clips.len(), 1);
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "frame_buffer");
+        assert_eq!(clip.effects[0].id, "frame_buffer");
+        assert_eq!(clip.effects[1].id, "radial_blur");
+        assert!(clip.effects[1].enabled);
     }
 
     #[test]
