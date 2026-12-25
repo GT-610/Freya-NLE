@@ -188,6 +188,32 @@ pub(super) fn show_fragment_report(model: &mut ApplicationModel) {
     );
 }
 
+/// Condenses a project import's per-object notes to one line per distinct note.
+///
+/// A single unsupported filter is repeated once for every object that carries
+/// it, so the raw list for a large project is hundreds of identical lines.
+fn import_notes_report(notes: &[String]) -> String {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for note in notes {
+        *counts.entry(note.as_str()).or_insert(0) += 1;
+    }
+    let mut groups = counts.into_iter().collect::<Vec<_>>();
+    groups.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    let header = localized(
+        "{} import note(s); repeated notes are grouped:",
+        "导入说明共 {} 条（重复的已合并）：",
+        "インポートのメモ {} 件（重複はまとめました）:",
+    )
+    .replacen("{}", &notes.len().to_string(), 1);
+    let mut lines = vec![header];
+    lines.extend(
+        groups
+            .into_iter()
+            .map(|(note, count)| format!("×{count}  {note}")),
+    );
+    lines.join("\n")
+}
+
 /// The window whose menu asked for a workspace layout change.
 ///
 /// "Bring editor windows onto this screen" has to mean the screen the menu was
@@ -869,9 +895,6 @@ impl LifecycleUi {
             workspace.switch_scene(selected_scene);
         }
         self.sync();
-        if !notes.is_empty() {
-            show_info_dialog(title, &notes.join("\n"));
-        }
         if let Some(main) = self.main.upgrade() {
             show_preview_window(&main);
         }
@@ -883,6 +906,12 @@ impl LifecycleUi {
         }
         if from_launcher && let Some(recovery) = self.recovery.upgrade() {
             let _ = recovery.hide();
+        }
+        // Show the report after the editor windows so its window is the one
+        // focused at the end of this event-loop turn (the old native message
+        // box was modal and could be shown first).
+        if !notes.is_empty() {
+            show_info_dialog(title, &import_notes_report(&notes));
         }
     }
 
@@ -1621,4 +1650,24 @@ fn sync_recovery_entries(
         })
         .collect::<Vec<_>>();
     update_vec_model(&window.get_recoveries(), entries);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::import_notes_report;
+
+    #[test]
+    fn import_notes_group_repeats_and_keep_the_total() {
+        let notes = vec![
+            "same note".to_owned(),
+            "other note".to_owned(),
+            "same note".to_owned(),
+        ];
+        let text = import_notes_report(&notes);
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains('3'));
+        assert_eq!(lines[1], "×2  same note");
+        assert_eq!(lines[2], "×1  other note");
+    }
 }

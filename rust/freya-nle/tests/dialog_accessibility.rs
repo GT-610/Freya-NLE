@@ -354,3 +354,28 @@ fn the_discard_confirmation_swallows_clicks_meant_for_the_list() {
         discarded.borrow()
     );
 }
+
+#[test]
+fn the_info_dialog_accepts_a_long_report_and_closes_from_the_keyboard() {
+    i_slint_backend_testing::init_no_event_loop();
+    let window = InfoDialogWindow::new().unwrap();
+    window.set_heading("已导入 AviUtl 工程".into());
+    let long_report = (0..500)
+        .map(|line| format!("×1  placeholder note number {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    window.set_message(long_report.into());
+    let closes = Rc::new(Cell::new(0));
+    let count = closes.clone();
+    window.on_dismissed(move || count.set(count.get() + 1));
+    window.show().unwrap();
+    settle_focus();
+
+    press_escape(&window);
+    assert_eq!(closes.get(), 1);
+
+    window
+        .window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "\n".into() });
+    assert_eq!(closes.get(), 2);
+}

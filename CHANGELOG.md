@@ -45,6 +45,11 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Import reports open in a scrollable window with a reachable Close button instead of
+  the native message box, which grew past the screen when an AviUtl project had
+  hundreds of notes and left only Enter able to dismiss it. Repeated notes are
+  grouped with a count, so a 237-object import shows a handful of lines rather than
+  hundreds of identical ones.
 - Timeline layers stack like AviUtl again: layer 1 is at the back and every higher
   number is drawn over it. The compositor sorted equal-depth layers in the opposite
   order, so an object on layer 2 appeared behind the one on layer 1.
