@@ -164,6 +164,9 @@ pub struct SceneFramePlan {
     pub layers: Vec<RenderLayerPlan>,
     pub audio: Vec<AudioLayerPlan>,
     pub camera: Option<CameraRenderPlan>,
+    /// Animations the planner refused because the shared frame script budget was
+    /// exhausted. Export must fail rather than encode the incomplete picture.
+    pub omitted_animation: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1706,6 +1709,7 @@ impl BakePlan {
         let selected = self.selected_clips(key);
         let mut frame_layers = Vec::new();
         let mut frame_audio = Vec::new();
+        let mut omitted_animation = Vec::new();
         // One instruction allowance per frame for every animation script in it, so a
         // runaway script cannot eat the bake thread indefinitely.
         let mut script_budget = crate::exo::ScriptDrawBudget::default();
@@ -2074,6 +2078,8 @@ impl BakePlan {
                             .map(|s| (s.width.round() as u32, s.height.round() as u32)),
                         make_script,
                         &script_budget,
+                        clip.clip_id,
+                        &mut omitted_animation,
                     )
                 } else {
                     None
@@ -2134,6 +2140,7 @@ impl BakePlan {
             layers: frame_layers,
             audio: frame_audio,
             camera,
+            omitted_animation,
         }
     }
 }
@@ -3003,6 +3010,8 @@ fn apply_animation_scripts(
     object_size: Option<(u32, u32)>,
     make_script: impl Fn(&EvaluatedEffect) -> ScriptRenderPlan,
     budget: &crate::exo::ScriptDrawBudget,
+    clip_id: i32,
+    omitted_animation: &mut Vec<String>,
 ) -> Option<Box<AnimationRasterPlan>> {
     use crate::exo::ScriptDrawError as DrawError;
     let mut batch = crate::exo::ScriptAnimationBatch::default();
@@ -3047,7 +3056,22 @@ fn apply_animation_scripts(
                 object_size = None;
                 false
             }
-            Some(Err(DrawError::Budget | DrawError::InvalidInput)) => {
+            Some(Err(DrawError::Budget)) => {
+                let message = format!(
+                    "clip #{clip_id} animation exceeded the shared frame script allowance; later animations were omitted"
+                );
+                if !omitted_animation
+                    .iter()
+                    .any(|existing| existing == &message)
+                {
+                    omitted_animation.push(message);
+                }
+                state_prefix.clear();
+                reset_state = true;
+                suspended = false;
+                continue;
+            }
+            Some(Err(DrawError::InvalidInput)) => {
                 state_prefix.clear();
                 reset_state = true;
                 suspended = false;
@@ -6295,6 +6319,32 @@ mod tests {
             (layer.transform.x - 60.0).abs() < 1e-4,
             "section origin must be target-relative, got {}",
             layer.transform.x
+        );
+    }
+
+    #[test]
+    fn exhausted_script_allowance_is_reported_as_an_omission() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "while true do end"}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize exhausted-budget fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid exhausted-budget plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("shared frame script allowance")),
+            "{:?}",
+            frame.omitted_animation
         );
     }
 

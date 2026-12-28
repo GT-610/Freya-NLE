@@ -688,6 +688,13 @@ impl MediaPreview {
         self.submit(scene, None);
     }
 
+    /// Reject completions of requests already in flight without clearing decoder
+    /// caches. Playback calls this when a document revision makes an older result
+    /// stale, then submits the revised scene as a fresh request.
+    pub fn invalidate_pending(&mut self) {
+        self.minimum_valid_generation = self.generation.wrapping_add(1);
+    }
+
     /// Use the encoder's own mix, including its exact audio clock and plugin
     /// history. Only the decode worker waits for it, and only on first use.
     pub fn request_export(
@@ -855,9 +862,29 @@ fn collect_video_paths_in(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImageStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+struct CachedImage {
+    frame: Arc<VideoFrame>,
+    access: u64,
+    stamp: Option<ImageStamp>,
+}
+
+fn image_stamp(path: &PathBuf) -> Option<ImageStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(ImageStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
 #[derive(Default)]
 struct ImageCache {
-    frames: HashMap<PathBuf, (Arc<VideoFrame>, u64)>,
+    frames: HashMap<PathBuf, CachedImage>,
     bytes: usize,
     budget: usize,
     access: u64,
@@ -880,22 +907,34 @@ impl ImageCache {
             let Some(path) = self
                 .frames
                 .iter()
-                .min_by_key(|(_, (_, access))| *access)
+                .min_by_key(|(_, entry)| entry.access)
                 .map(|(path, _)| path.clone())
             else {
                 break;
             };
-            if let Some((frame, _)) = self.frames.remove(&path) {
-                self.bytes -= frame.rgba.len();
+            if let Some(entry) = self.frames.remove(&path) {
+                self.bytes -= entry.frame.rgba.len();
             }
         }
     }
 
     fn get(&mut self, path: &PathBuf) -> Option<Arc<VideoFrame>> {
-        let (frame, access) = self.frames.get_mut(path)?;
+        let cached_stamp = self.frames.get(path)?.stamp;
+        // A file replaced under the same path (or restored after being missing)
+        // changes its metadata. Drop that entry so the caller decodes it again
+        // instead of replaying stale pixels for the new document revision.
+        if let (Some(cached), Some(current)) = (cached_stamp, image_stamp(path))
+            && cached != current
+        {
+            if let Some(old) = self.frames.remove(path) {
+                self.bytes -= old.frame.rgba.len();
+            }
+            return None;
+        }
+        let entry = self.frames.get_mut(path)?;
         self.access = self.access.saturating_add(1);
-        *access = self.access;
-        Some(Arc::clone(frame))
+        entry.access = self.access;
+        Some(Arc::clone(&entry.frame))
     }
 
     fn insert(&mut self, path: PathBuf, frame: Arc<VideoFrame>) {
@@ -903,12 +942,19 @@ impl ImageCache {
         if bytes > self.budget {
             return;
         }
-        if let Some((old, _)) = self.frames.remove(&path) {
-            self.bytes -= old.rgba.len();
+        if let Some(old) = self.frames.remove(&path) {
+            self.bytes -= old.frame.rgba.len();
         }
         self.evict_to(self.budget - bytes);
         self.access = self.access.saturating_add(1);
-        self.frames.insert(path, (frame, self.access));
+        self.frames.insert(
+            path.clone(),
+            CachedImage {
+                frame,
+                access: self.access,
+                stamp: image_stamp(&path),
+            },
+        );
         self.bytes += bytes;
     }
 }
@@ -3174,6 +3220,32 @@ mod tests {
     }
 
     #[test]
+    fn replacing_an_image_at_the_same_path_invalidates_cached_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.img");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let frame = || {
+            Arc::new(VideoFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+                timestamp_seconds: 0.0,
+            })
+        };
+        let mut cache = ImageCache::default();
+        cache.set_budget(1024);
+        cache.insert(path.clone(), frame());
+        assert!(cache.get(&path).is_some());
+
+        std::fs::write(&path, b"bbbbbbbb").unwrap();
+        assert!(cache.get(&path).is_none());
+        assert_eq!(cache.bytes, 0);
+
+        cache.insert(path.clone(), frame());
+        assert!(cache.get(&path).is_some());
+    }
+
+    #[test]
     fn active_video_paths_include_nested_scenes_and_masks() {
         use freya_nle_core::api::{SceneRenderPlan, TimelineState};
         let document = TimelineState::from_json(br#"{
@@ -3360,6 +3432,27 @@ mod tests {
         assert!(first < preview.generation);
         assert!(preview.accepts_completed_generation(first));
         assert!(!preview.accepts_completed_generation(first));
+        assert!(preview.accepts_completed_generation(preview.generation));
+    }
+
+    #[test]
+    fn invalidating_pending_rejects_in_flight_results_before_the_next_request() {
+        let mut preview = MediaPreview::new(Arc::new(|| {}));
+        let scene = PreviewScene {
+            instance_key: 1,
+            script_audio: None,
+            width: 1,
+            height: 1,
+            camera: None,
+            opaque_background: false,
+            layers: Vec::new(),
+        };
+
+        preview.request_fresh(scene.clone());
+        let stale = preview.generation;
+        preview.invalidate_pending();
+        preview.request_fresh(scene);
+        assert!(!preview.accepts_completed_generation(stale));
         assert!(preview.accepts_completed_generation(preview.generation));
     }
 

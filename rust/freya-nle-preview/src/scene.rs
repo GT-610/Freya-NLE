@@ -389,9 +389,10 @@ impl PreviewPlanner {
                     &scene.hidden_layers,
                 )
             })?;
-        let frame_plan = self
+        let mut frame_plan = self
             .scene_plan(document, scene_id)?
             .evaluate_visible(frame, hidden_layers);
+        omitted_animation.append(&mut frame_plan.omitted_animation);
         let camera = frame_plan.camera;
         let mut planned_layers = frame_plan.layers;
         planned_layers.sort_by_key(|layer| layer.timeline_layer);
@@ -1378,6 +1379,32 @@ mod tests {
         TimelineState::from_json(&bytes)
             .expect("preview fixture parses")
             .snapshot()
+    }
+
+    #[test]
+    fn exhausted_script_allowance_is_surfaced_to_the_export_gate() {
+        let document = document(json!({
+            "version": 3,
+            "scenes": [{"id": 1, "name": "Root", "duration": 30}],
+            "clips": [{
+                "id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+                "layer": 0, "effects": [
+                    {"id": "aviutl_anm_script",
+                     "params": {"scriptBody": "while true do end"}},
+                    {"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+        assert!(
+            planned
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("shared frame script allowance")),
+            "{:?}",
+            planned.omitted_animation
+        );
     }
 
     #[test]

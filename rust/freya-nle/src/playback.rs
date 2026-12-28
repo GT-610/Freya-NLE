@@ -166,6 +166,10 @@ impl PreviewRuntime {
             if preview_needs_decoder_reset(self.source_key.as_ref(), &source_key) {
                 self.decoder.reset();
             }
+            // A same-project revision still supersedes results already in flight:
+            // they describe the old document and must not be composed after the
+            // edit, even though the decode caches stay warm for the fresh request.
+            self.decoder.invalidate_pending();
             if let Some(planner) = self.planner.as_mut() {
                 planner.rebuild_with_media_directory(
                     workspace.document(),

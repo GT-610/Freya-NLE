@@ -45,6 +45,11 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Animation script budget exhaustion is now carried from `SceneFramePlan` through
+  `PreviewPlanner.omitted_animation`, so desktop export fails instead of encoding a
+  frame with silently missing animations. Same-project source revisions reject pending
+  older decode generations while retaining caches, and image-cache hits verify the
+  file's modification time and size so a replaced image at the same path is reread.
 - Frame-buffer captures and clipping masks now share Arc-backed scene trees instead of
   cloning each captured subtree. Decoding is memoized per shared scene, nested textures
   are rendered once per compose generation, and script/video-path scans visit shared
