@@ -344,6 +344,47 @@ fn translate_object(
             extra: preserved_clip_extras(object),
         });
     }
+    // A standalone 基本効果 filter object transforms the composition below it. Its
+    // 座標 / 拡大率 fields are the same units as our transform; a frame-buffer clip
+    // captures the layers below and the transform then moves that capture. (The
+    // per-object pivot form used inside a group control still goes through the
+    // group filter path below.)
+    if let Some(first) = object.filters.first()
+        && let Some(transform) = basic_filter_transform(first, catalog, &context)
+        && let Some(buffer) = catalog.find("frame_buffer")
+    {
+        let mut effects = vec![effect_from_metadata(buffer), transform];
+        let effect_end = drawing_index(&object.filters).unwrap_or(object.filters.len());
+        let internal = |filter: &ExoFilter| {
+            matches!(
+                filter.display_name(),
+                "上层物件缓存"
+                    | "上層オブジェクトバッファ"
+                    | "直前オブジェクト"
+                    | "フレームバッファ"
+            )
+        };
+        for filter in object.filters.iter().take(effect_end).skip(1) {
+            if !internal(filter) {
+                effects.push(translate_filter(filter, catalog, report, &context));
+            }
+        }
+        report.translated += 1;
+        return Some(ClipDocument {
+            id: clip_id,
+            scene_id: scene.id,
+            clip_type: "frame_buffer".to_owned(),
+            start,
+            duration,
+            layer,
+            clip_by_upper_object: object.clipping,
+            group: None,
+            params: Map::new(),
+            audio_plugins: Vec::new(),
+            effects,
+            extra: preserved_clip_extras(object),
+        });
+    }
     let Some(object_filter) = object.object_filter() else {
         report.placeholders += 1;
         report
@@ -573,6 +614,68 @@ fn figure_shape(
     effect.enabled = !filter.is_disabled();
     apply_metadata_defaults(&mut effect, metadata);
     Some((mapping.object_id.to_owned(), effect))
+}
+
+const BASIC_POSITION_TRACKS: &[TrackMapping] = &[
+    TrackMapping {
+        keys: &["X", "x"],
+        param: "x",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Y", "y"],
+        param: "y",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Z", "z"],
+        param: "z",
+        scale: 1.0,
+        offset: 0.0,
+    },
+];
+
+const BASIC_ZOOM_TRACKS: &[TrackMapping] = &[TrackMapping {
+    keys: &["拡大率", "缩放率", "scale"],
+    param: "scale",
+    scale: 1.0,
+    offset: 0.0,
+}];
+
+/// Builds the transform for a standalone 基本効果 filter object. 座標 maps directly.
+/// 拡大率 also has separate X/Y stretch axes; those are accepted while both remain
+/// the neutral 100, which covers the common uniform zoom animation without guessing
+/// how a non-uniform value combines with the base percentage.
+fn basic_filter_transform(
+    filter: &ExoFilter,
+    catalog: &EffectCatalog,
+    context: &FilterContext<'_>,
+) -> Option<EffectDocument> {
+    let neutral = |key: &str| {
+        filter.value(key).is_none_or(|value| {
+            !value.contains(',')
+                && value
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|value| (value - 100.0).abs() < 1e-6)
+        })
+    };
+    let mappings = match filter.display_name() {
+        "座標" => BASIC_POSITION_TRACKS,
+        "拡大率" if neutral("X") && neutral("Y") => BASIC_ZOOM_TRACKS,
+        _ => return None,
+    };
+    let metadata = catalog.find("transform")?;
+    let mut transform = effect_from_metadata(metadata);
+    for mapping in mappings {
+        apply_track(&mut transform, filter, mapping, context, true);
+    }
+    capture_source_entries(&mut transform, filter);
+    transform.enabled = !filter.is_disabled();
+    apply_metadata_defaults(&mut transform, metadata);
+    Some(transform)
 }
 
 fn is_group_control_display(display: &str) -> bool {
@@ -2088,6 +2191,58 @@ mod tests {
             assert_eq!(effect.params["x"], Value::from(10.0), "{range}");
             assert_eq!(effect.params["y"], Value::from(20.0), "{range}");
             assert_eq!(effect.params["scale"], Value::from(150.0), "{range}");
+        }
+    }
+
+    #[test]
+    fn nonuniform_zoom_is_kept_as_a_placeholder() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\n\
+                    [0.0]\r\n_name=拡大率\r\n拡大率=100.0\r\nX=50.0\r\nY=100.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("zoom object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        assert!(outcome.clips[0].clip_type.starts_with("exo."));
+        assert_eq!(outcome.report.placeholders, 1);
+    }
+
+    #[test]
+    fn standalone_position_and_uniform_zoom_become_frame_buffer_transforms() {
+        let (catalog, _) = EffectCatalog::load();
+        for (name, keys, param, expected) in [
+            ("座標", "X=58.0\r\nY=-58.0\r\nZ=0.0\r\n", "x", 58.0),
+            (
+                "拡大率",
+                "拡大率=200.0,100.0,1\r\nX=100.0\r\nY=100.0\r\n",
+                "scale",
+                200.0,
+            ),
+        ] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=3\r\n[0.0]\r\n_name={name}\r\n{keys}"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("basic effect object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            let clip = &outcome.clips[0];
+            assert_eq!(clip.clip_type, "frame_buffer");
+            let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["frame_buffer", "transform"]);
+            assert_eq!(clip.effects[1].params[param], Value::from(expected));
         }
     }
 
