@@ -2182,6 +2182,39 @@ mod tests {
     }
 
     #[test]
+    fn exedit_invert_maps_its_five_flags_to_the_existing_inverter() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                    [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                    [0.1]\r\n_name=反転\r\n左右反転=1\r\n上下反転=1\r\n輝度反転=1\r\n色相反転=0\r\n透明度反転=1\r\n\
+                    [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("invert object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let effect = outcome.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "aviutl_invert")
+            .expect("invert filter");
+        for (param, expected) in [
+            ("flipX", true),
+            ("flipY", true),
+            ("luma", true),
+            ("chroma", false),
+            ("alpha", true),
+        ] {
+            assert_eq!(effect.params[param], Value::Bool(expected), "{param}");
+        }
+    }
+
+    #[test]
     fn exedit_color_shift_imports_its_own_type_and_tracks() {
         let (catalog, _) = EffectCatalog::load();
         for (type_entry, expected_type) in [("type=2", 2.0), ("_exdata=01000000", 1.0)] {

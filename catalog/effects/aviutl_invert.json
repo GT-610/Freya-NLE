@@ -1,0 +1,46 @@
+{
+    "id": "aviutl_invert",
+    "name": "反転",
+    "builtin": true,
+    "params": {
+        "flipX": false,
+        "flipY": false,
+        "luma": false,
+        "chroma": false,
+        "alpha": false
+    },
+    "ui": {
+        "controls": [
+            {
+                "type": "bool",
+                "param": "flipX",
+                "label": "左右反転"
+            },
+            {
+                "type": "bool",
+                "param": "flipY",
+                "label": "上下反転"
+            },
+            {
+                "type": "bool",
+                "param": "luma",
+                "label": "輝度反転"
+            },
+            {
+                "type": "bool",
+                "param": "chroma",
+                "label": "色相反転"
+            },
+            {
+                "type": "bool",
+                "param": "alpha",
+                "label": "透明度反転"
+            }
+        ]
+    },
+    "version": "1.0.0",
+    "kind": "effect",
+    "categories": [
+        "色調補正"
+    ]
+}

@@ -56,6 +56,9 @@ All notable changes to Freya NLE are documented in this file.
   stretch tracks are re-encoded into Freya's uniform scale plus aspect, so non-uniform
   and animated axis factors are kept. Sample import: translated 535 → 545,
   placeholders 89 → 79.
+- The classic ExEdit `反転` filter now maps its five checkboxes (上下, 左右, 輝度,
+  色相, 透明度) to the existing `aviutl_invert` renderer instead of becoming a
+  placeholder. It is not used by the sample, so its counts are unchanged.
 - Classic ExEdit 波紋 (base mode) imports as `exo_ripple` and renders with its pixel
   units: 中心X/Y is a screen-relative centre, 幅 the wavelength, 高さ the radial
   amplitude and 速度 the outward speed. 波紋数/間隔/増幅減衰回数 (advanced mode) stay

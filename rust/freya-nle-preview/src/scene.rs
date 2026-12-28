@@ -1524,7 +1524,7 @@ mod tests {
         let entries = catalog_entries("catalog/effects");
         assert_eq!(
             entries.len(),
-            48,
+            49,
             "new Qt effects require an explicit route"
         );
 

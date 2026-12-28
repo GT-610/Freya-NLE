@@ -645,6 +645,20 @@ pub const FILTERS: &[FilterMapping] = &[
         flags: &[],
     },
     FilterMapping {
+        effect_id: "aviutl_invert",
+        aliases: &["反転", "反转", "Invert"],
+        tracks: &[],
+        colors: &[],
+        integers: &[],
+        flags: &[
+            (&["左右反転"], "flipX"),
+            (&["上下反転"], "flipY"),
+            (&["輝度反転"], "luma"),
+            (&["色相反転"], "chroma"),
+            (&["透明度反転"], "alpha"),
+        ],
+    },
+    FilterMapping {
         // Classic ExEdit's 色ずれ is not the redX/greenX/blueX effect above: its
         // two shifted channels, direction, strength and six type variants are
         // evaluated by the preview from these source values.
