@@ -912,6 +912,13 @@ fn translate_filter(
         ));
         return context.placeholder(filter);
     };
+    if mapping.effect_id == "exo_ripple" && ripple_uses_advanced_mode(filter) {
+        report.placeholders += 1;
+        report.notes.push(format!(
+            "{display}: 波紋数/波紋間隔/増幅減衰回数 settings are not translated yet, preserved as a disabled placeholder"
+        ));
+        return context.placeholder(filter);
+    }
     let mut effect = effect_from_metadata(metadata);
     apply_mappings(
         &mut effect,
@@ -940,6 +947,19 @@ fn translate_filter(
     apply_metadata_defaults(&mut effect, metadata);
     report.translated += 1;
     effect
+}
+
+/// Base-mode ripple only. The advanced fields (multiple waves, their interval and
+/// amplitude ramp) are stored in the 12-byte extension block by a project and as
+/// num/interval/add in an object file; do not silently drop them.
+fn ripple_uses_advanced_mode(filter: &ExoFilter) -> bool {
+    filter.named_flag("詳細設定").unwrap_or(false)
+        || ["num", "interval", "add"]
+            .iter()
+            .any(|key| filter.named_integer(key).is_some_and(|value| value != 0))
+        || filter
+            .hex_payload("_exdata")
+            .is_some_and(|ext| ext.iter().take(12).any(|byte| *byte != 0))
 }
 
 /// Explains why something was preserved, naming the script when there is one.
@@ -2111,6 +2131,48 @@ mod tests {
             track["points"][0]["interp"],
             Value::from("ease_in_out_quint")
         );
+    }
+
+    #[test]
+    fn base_ripple_maps_pixel_units_and_advanced_mode_stays_a_placeholder() {
+        let (catalog, _) = EffectCatalog::load();
+        for (tail, placeholders) in [
+            ("_exdata=000000000000000000000000\r\n", 0),
+            ("_exdata=010000000000000000000000\r\n", 1),
+            ("num=2\r\ninterval=1\r\nadd=0\r\n", 1),
+        ] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                 [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                 [0.1]\r\n_name=波紋\r\n中心X=12.0\r\n中心Y=-3.0\r\n幅=82.7\r\n高さ=86.4,0.0,1\r\n速度=281.6\r\n{tail}\
+                 [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("ripple object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            assert_eq!(outcome.report.placeholders, placeholders, "{tail}");
+            let effect = outcome.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.id == "exo_ripple");
+            if placeholders == 0 {
+                let effect = effect.expect("base ripple maps");
+                assert_eq!(effect.params["centerX"], Value::from(12.0));
+                assert_eq!(effect.params["centerY"], Value::from(-3.0));
+                assert_eq!(effect.params["wavelength"], Value::from(82.7));
+                assert_eq!(effect.params["amplitude"], Value::from(86.4));
+                assert_eq!(effect.params["speed"], Value::from(281.6));
+            } else {
+                assert!(effect.is_none());
+            }
+        }
     }
 
     #[test]

@@ -1265,6 +1265,30 @@ fn apply_visual_effects(
                     clamp(uv + displacement, vec2<f32>(0.0), vec2<f32>(1.0)),
                 );
             }
+            case 52u: {
+                // Classic ExEdit base-mode ripple. center is a screen-relative offset
+                // in pixels (positive Y up); the shader's uv origin is top-left.
+                // first.yz = centre, first.w = wavelength, second.x = amplitude,
+                // second.y = speed (px/s), second.z = elapsed seconds.
+                let center_px = vec2<f32>(
+                    target_size.x * 0.5 + first.y,
+                    target_size.y * 0.5 - first.z,
+                );
+                let pixel = uv * target_size;
+                let delta = pixel - center_px;
+                let distance = length(delta);
+                if distance > 0.0001 {
+                    let wavelength = max(first.w, 1.0);
+                    let phase = (distance - second.y * second.z) / wavelength;
+                    let shift = second.x * sin(phase * 6.2831853);
+                    let source = center_px + delta / distance * (distance - shift);
+                    color = textureSample(
+                        layer_texture,
+                        layer_sampler,
+                        clamp(source / target_size, vec2<f32>(0.0), vec2<f32>(1.0)),
+                    );
+                }
+            }
             case 40u: {
                 let time = second.y * second.x;
                 let shift = first.z * 0.01;

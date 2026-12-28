@@ -1209,6 +1209,16 @@ fn layer_visual_effects(
                 ],
                 frame: relative_frame as f32,
             }),
+            "exo_ripple" => Some(VisualEffect::ExoRipple {
+                center: [
+                    evaluated_effect_number(effect, "centerX", 0.0),
+                    evaluated_effect_number(effect, "centerY", 0.0),
+                ],
+                wavelength: evaluated_effect_number(effect, "wavelength", 30.0),
+                amplitude: evaluated_effect_number(effect, "amplitude", 15.0),
+                speed: evaluated_effect_number(effect, "speed", 150.0),
+                time: relative_frame as f32 / fps.max(1.0) as f32,
+            }),
             "vibration" => Some(VisualEffect::Vibration {
                 strength: [
                     evaluated_effect_number(effect, "x", 10.0),
@@ -1514,7 +1524,7 @@ mod tests {
         let entries = catalog_entries("catalog/effects");
         assert_eq!(
             entries.len(),
-            47,
+            48,
             "new Qt effects require an explicit route"
         );
 

@@ -293,6 +293,15 @@ pub enum VisualEffect {
         center: [f32; 2],
         frame: f32,
     },
+    /// Classic ExEdit 波紋 in pixel units: radial displacement around a screen-relative
+    /// centre, with a travelling wave.
+    ExoRipple {
+        center: [f32; 2],
+        wavelength: f32,
+        amplitude: f32,
+        speed: f32,
+        time: f32,
+    },
     Vibration {
         strength: [f32; 2],
         time: f32,
@@ -900,6 +909,20 @@ impl VisualEffect {
                 values[3] = speed;
                 values[4..6].copy_from_slice(&center);
                 values[6] = frame;
+            }
+            Self::ExoRipple {
+                center,
+                wavelength,
+                amplitude,
+                speed,
+                time,
+            } => {
+                values[0] = 52.0;
+                values[1..3].copy_from_slice(&center);
+                values[3] = wavelength;
+                values[4] = amplitude;
+                values[5] = speed;
+                values[6] = time;
             }
             Self::Vibration { strength, time } => {
                 values[0] = 38.0;

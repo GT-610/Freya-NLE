@@ -605,6 +605,22 @@ pub const FILTERS: &[FilterMapping] = &[
         flags: &[],
     },
     FilterMapping {
+        // Classic ExEdit 波紋, base mode (波紋数/間隔/増幅減衰 are zero). Units are
+        // pixels and pixels per second; the renderer converts to normalised UV.
+        effect_id: "exo_ripple",
+        aliases: &["波紋", "波纹", "Ripple"],
+        tracks: &[
+            track(&["中心X", "中心Ｘ"], "centerX", 1.0),
+            track(&["中心Y", "中心Ｙ"], "centerY", 1.0),
+            track(&["幅"], "wavelength", 1.0),
+            track(&["高さ"], "amplitude", 1.0),
+            track(&["速度"], "speed", 1.0),
+        ],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
         effect_id: "exo_zoom",
         aliases: &["拡大率", "缩放率", "Zoom"],
         tracks: &[

@@ -1,0 +1,56 @@
+{
+    "id": "exo_ripple",
+    "name": "波紋（ExEdit）",
+    "builtin": true,
+    "params": {
+        "centerX": 0.0,
+        "centerY": 0.0,
+        "wavelength": 30.0,
+        "amplitude": 15.0,
+        "speed": 150.0
+    },
+    "ui": {
+        "controls": [
+            {
+                "type": "float",
+                "param": "centerX",
+                "label": "中心X",
+                "min": -4000,
+                "max": 4000
+            },
+            {
+                "type": "float",
+                "param": "centerY",
+                "label": "中心Y",
+                "min": -4000,
+                "max": 4000
+            },
+            {
+                "type": "float",
+                "param": "wavelength",
+                "label": "幅",
+                "min": 1,
+                "max": 400
+            },
+            {
+                "type": "float",
+                "param": "amplitude",
+                "label": "高さ",
+                "min": -400,
+                "max": 400
+            },
+            {
+                "type": "float",
+                "param": "speed",
+                "label": "速度",
+                "min": -2000,
+                "max": 2000
+            }
+        ]
+    },
+    "version": "1.0.0",
+    "kind": "effect",
+    "categories": [
+        "変形"
+    ]
+}

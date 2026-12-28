@@ -56,6 +56,10 @@ All notable changes to Freya NLE are documented in this file.
   stretch tracks are re-encoded into Freya's uniform scale plus aspect, so non-uniform
   and animated axis factors are kept. Sample import: translated 535 → 545,
   placeholders 89 → 79.
+- Classic ExEdit 波紋 (base mode) imports as `exo_ripple` and renders with its pixel
+  units: 中心X/Y is a screen-relative centre, 幅 the wavelength, 高さ the radial
+  amplitude and 速度 the outward speed. 波紋数/間隔/増幅減衰回数 (advanced mode) stay
+  a disabled placeholder. Sample import: translated 545 → 553, placeholders 79 → 71.
 - The グループ制御 `上位グループ制御の影響を受ける` checkbox now has effect: a group
   control with it off blocks group controls above it for the layers it covers (both
   transforms and inherited filters). It is imported from the old `.aup`/`.exo` checkbox
