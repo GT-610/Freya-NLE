@@ -9,7 +9,9 @@
 use crate::effect_catalog::EffectCatalog;
 use crate::exo_import::{ImportPlacement, plan_import_with_scripts};
 use crate::script_catalog::ScriptCatalog;
-use freya_nle_core::api::{LayerSettingDocument, ProjectDocument, ProjectSettings, SceneDocument};
+use freya_nle_core::api::{
+    ClipDocument, LayerSettingDocument, ProjectDocument, ProjectSettings, SceneDocument,
+};
 use freya_nle_core::exo::{AupProject, ExoFile, MAX_PROJECT_BYTES, parse_project};
 use std::path::Path;
 
@@ -85,6 +87,7 @@ pub fn plan_project(
         document.clips.extend(outcome.clips);
         notes.extend(outcome.report.notes);
     }
+    assign_imported_groups(&mut document.clips);
     // AviUtl opens the scene that was being edited when the project was saved, not the
     // first one; the scene ids follow the file order, so the position is the id.
     let selected_scene = project
@@ -97,6 +100,35 @@ pub fn plan_project(
         selected_scene,
         notes,
     })
+}
+
+/// ExEdit's file-local object group numbers only mean something inside one project.
+/// Assign native clip group ids here so a group control's "same group" option and
+/// Freya's own grouping can see the same members, just as the object-file importer
+/// does after a fragment import.
+fn assign_imported_groups(clips: &mut [ClipDocument]) {
+    let mut next_group = clips
+        .iter()
+        .filter_map(|clip| clip.group)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
+    let mut groups = std::collections::BTreeMap::new();
+    for clip in clips {
+        if clip.group.is_some() {
+            continue;
+        }
+        let Some(source) = clip.extra.get("exoGroup").and_then(|value| value.as_i64()) else {
+            continue;
+        };
+        let mapped = *groups.entry((clip.scene_id, source)).or_insert_with(|| {
+            let id = next_group;
+            next_group = next_group.saturating_add(1);
+            id
+        });
+        clip.group = Some(mapped);
+    }
 }
 
 /// The scenes to build. A project written before ExEdit kept a scene table still has one
@@ -254,6 +286,29 @@ mod tests {
         assert_eq!(planned.document.scenes.len(), 1);
         assert_eq!(planned.document.scenes[0].duration, 100);
         assert_eq!(planned.selected_scene, 1);
+    }
+
+    #[test]
+    fn aup_object_groups_become_native_clip_groups_within_each_scene() {
+        let mut clips: Vec<ClipDocument> = serde_json::from_value(serde_json::json!([
+            {"id": 1, "sceneId": 1, "type": "text", "start": 0, "duration": 10, "layer": 0,
+             "clipByUpperObject": false, "params": {}, "effects": [], "audioPlugins": [], "exoGroup": 7},
+            {"id": 2, "sceneId": 1, "type": "text", "start": 0, "duration": 10, "layer": 0,
+             "clipByUpperObject": false, "params": {}, "effects": [], "audioPlugins": [], "exoGroup": 7},
+            {"id": 3, "sceneId": 1, "type": "text", "start": 0, "duration": 10, "layer": 0,
+             "clipByUpperObject": false, "params": {}, "effects": [], "audioPlugins": [], "exoGroup": 8},
+            {"id": 4, "sceneId": 2, "type": "text", "start": 0, "duration": 10, "layer": 0,
+             "clipByUpperObject": false, "params": {}, "effects": [], "audioPlugins": [], "exoGroup": 7},
+            {"id": 5, "sceneId": 1, "type": "text", "start": 0, "duration": 10, "layer": 0,
+             "clipByUpperObject": false, "params": {}, "effects": [], "audioPlugins": []}
+        ]))
+        .expect("clip fixture");
+        super::assign_imported_groups(&mut clips);
+        assert_eq!(clips[0].group, clips[1].group);
+        assert!(clips[0].group.is_some());
+        assert_ne!(clips[0].group, clips[2].group);
+        assert_ne!(clips[0].group, clips[3].group);
+        assert_eq!(clips[4].group, None);
     }
 
     #[test]

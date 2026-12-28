@@ -63,8 +63,9 @@ All notable changes to Freya NLE are documented in this file.
 - The グループ制御 `同じグループのオブジェクトを対象にする` checkbox is imported and
   honored: when on, a group control only targets objects with its own native group id
   (an ungrouped control targets ungrouped objects). The imported clip group is now
-  carried into cached layer evaluation. Classic project clips still need their exoGroup
-  mapped to a native group for this checkbox to tell members apart.
+  carried into cached layer evaluation, and `.aup` project imports map each source
+  `exoGroup` number to a fresh native group id per scene, so the checkbox can tell
+  members apart on that path too.
 - The グループ制御 `上位グループ制御の影響を受ける` checkbox now has effect: a group
   control with it off blocks group controls above it for the layers it covers (both
   transforms and inherited filters). It is imported from the old `.aup`/`.exo` checkbox
