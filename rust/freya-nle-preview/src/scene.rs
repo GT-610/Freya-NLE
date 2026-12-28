@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct PlannedPreview {
     pub scene: PreviewScene,
@@ -433,7 +434,7 @@ impl PreviewPlanner {
                     auxiliary_scene_instance_key(instance_key, layer.clip_id, "frame-buffer");
                 (
                     PreviewContent::Scene {
-                        scene: Box::new(frame_buffer_scene(
+                        scene: Arc::new(frame_buffer_scene(
                             capture_key,
                             width,
                             height,
@@ -531,7 +532,7 @@ impl PreviewPlanner {
                 };
                 (
                     PreviewContent::Scene {
-                        scene: Box::new(nested_scene),
+                        scene: Arc::new(nested_scene),
                     },
                     nested.opacity,
                 )
@@ -581,7 +582,7 @@ impl PreviewPlanner {
                     layer.timeline_layer,
                     &sources,
                 )
-                .map(Box::new)
+                .map(Arc::new)
             } else {
                 None
             };

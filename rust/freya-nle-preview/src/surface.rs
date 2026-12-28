@@ -21,6 +21,10 @@ pub struct PreviewSurface {
     readback_buffer: Option<wgpu::Buffer>,
     readback_capacity: u64,
     nested_surfaces: HashMap<u64, SceneSurface>,
+    /// Nested textures already rendered during the current compose call. A
+    /// captured scene can be referenced more than once after capture sharing;
+    /// render each instance once per generation.
+    nested_rendered: HashMap<u64, Arc<wgpu::Texture>>,
     render_scale: f32,
     msaa_samples: Arc<AtomicU32>,
 }
@@ -37,6 +41,7 @@ impl PreviewSurface {
             readback_buffer: None,
             readback_capacity: 0,
             nested_surfaces: HashMap::new(),
+            nested_rendered: HashMap::new(),
             render_scale: 1.0,
             msaa_samples: Arc::new(AtomicU32::new(1)),
         }
@@ -69,6 +74,7 @@ impl PreviewSurface {
             msaa_samples,
         );
         self.nested_surfaces.clear();
+        self.nested_rendered.clear();
         true
     }
 
@@ -122,6 +128,7 @@ impl PreviewSurface {
             self.replace_target(width, height);
         }
         let mut active_nested = HashSet::new();
+        self.nested_rendered.clear();
         let prepared = self.prepare_layers(scene, generation, &mut active_nested, before);
         let layers = composition_layers(&prepared, generation);
         if before.is_some() {
@@ -278,6 +285,9 @@ impl PreviewSurface {
         generation: u64,
         active_nested: &mut HashSet<u64>,
     ) -> Arc<wgpu::Texture> {
+        if let Some(texture) = self.nested_rendered.get(&scene.instance_key) {
+            return Arc::clone(texture);
+        }
         let size = (scene.width.max(1), scene.height.max(1));
         let prepared = self.prepare_layers(scene, generation, active_nested, None);
         let layers = composition_layers(&prepared, generation);
@@ -306,7 +316,10 @@ impl PreviewSurface {
                 scene.camera.as_ref(),
             );
         }
-        Arc::clone(&surface.texture)
+        let texture = Arc::clone(&surface.texture);
+        self.nested_rendered
+            .insert(scene.instance_key, Arc::clone(&texture));
+        texture
     }
 
     fn replace_target(&mut self, width: u32, height: u32) {

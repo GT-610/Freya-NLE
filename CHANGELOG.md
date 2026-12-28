@@ -45,6 +45,11 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Frame-buffer captures and clipping masks now share Arc-backed scene trees instead of
+  cloning each captured subtree. Decoding is memoized per shared scene, nested textures
+  are rendered once per compose generation, and script/video-path scans visit shared
+  captures once. A regression test with alternating clipped objects and frame buffers
+  bounds both the retained preview/decoded node counts.
 - Review follow-up: inherited section queries now use the target clip's midpoint
   origins before applying the clock offset; frame-buffer captures preserve lower
   sources' clipping masks; and source changes submit a fresh preview request so a

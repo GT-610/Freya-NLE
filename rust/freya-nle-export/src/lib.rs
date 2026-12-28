@@ -1251,7 +1251,7 @@ mod tests {
             clip_id: 82,
             animation: None,
             content: PreviewContent::Scene {
-                scene: Box::new(nested),
+                scene: std::sync::Arc::new(nested),
             },
             timeline_layer: 1,
             transform: Default::default(),

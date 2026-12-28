@@ -51,7 +51,7 @@ pub enum PreviewContent {
         height: u32,
     },
     Scene {
-        scene: Box<PreviewScene>,
+        scene: Arc<PreviewScene>,
     },
 }
 
@@ -69,12 +69,22 @@ pub struct PreviewScene {
 
 impl PreviewScene {
     pub(crate) fn has_scripts(&self) -> bool {
+        self.has_scripts_in(&mut HashSet::new())
+    }
+
+    fn has_scripts_in(&self, seen: &mut HashSet<usize>) -> bool {
+        if !seen.insert(self as *const Self as usize) {
+            return false;
+        }
         self.layers.iter().any(|layer| {
             layer.animation.is_some()
-                || layer.mask.as_ref().is_some_and(|mask| mask.has_scripts())
+                || layer
+                    .mask
+                    .as_deref()
+                    .is_some_and(|mask| mask.has_scripts_in(seen))
                 || match &layer.content {
                     PreviewContent::Script { .. } => true,
-                    PreviewContent::Scene { scene } => scene.has_scripts(),
+                    PreviewContent::Scene { scene } => scene.has_scripts_in(seen),
                     _ => false,
                 }
         })
@@ -122,7 +132,7 @@ pub struct PreviewSource {
     pub transform: LayerTransform,
     pub blend_mode: BlendMode,
     pub crop: LayerCrop,
-    pub mask: Option<Box<PreviewScene>>,
+    pub mask: Option<Arc<PreviewScene>>,
     pub effects: Vec<VisualEffect>,
 }
 
@@ -508,11 +518,13 @@ struct DecodeResult {
     batch: PreviewBatch,
 }
 
+#[derive(Clone)]
 pub enum DecodedContent {
     Frame(Arc<VideoFrame>),
-    Scene(Box<DecodedScene>),
+    Scene(Arc<DecodedScene>),
 }
 
+#[derive(Clone)]
 pub struct DecodedLayer {
     pub cache_key: u64,
     /// True only when this layer actually sampled earlier timeline layers.
@@ -523,7 +535,7 @@ pub struct DecodedLayer {
     pub transform: LayerTransform,
     pub blend_mode: BlendMode,
     pub crop: LayerCrop,
-    pub mask: Option<Box<DecodedScene>>,
+    pub mask: Option<Arc<DecodedScene>>,
     pub effects: Vec<VisualEffect>,
     pub content: DecodedContent,
 }
@@ -552,6 +564,7 @@ impl DecodedLayer {
     }
 }
 
+#[derive(Clone)]
 pub struct DecodedScene {
     pub instance_key: u64,
     pub width: u32,
@@ -813,6 +826,17 @@ fn run_worker(
 }
 
 fn collect_video_paths(scene: &PreviewScene, paths: &mut HashSet<PathBuf>) {
+    collect_video_paths_in(scene, paths, &mut HashSet::new());
+}
+
+fn collect_video_paths_in(
+    scene: &PreviewScene,
+    paths: &mut HashSet<PathBuf>,
+    seen: &mut HashSet<usize>,
+) {
+    if !seen.insert(scene as *const PreviewScene as usize) {
+        return;
+    }
     for source in &scene.layers {
         match &source.content {
             PreviewContent::Media {
@@ -822,11 +846,11 @@ fn collect_video_paths(scene: &PreviewScene, paths: &mut HashSet<PathBuf>) {
             } => {
                 paths.insert(path.clone());
             }
-            PreviewContent::Scene { scene } => collect_video_paths(scene, paths),
+            PreviewContent::Scene { scene } => collect_video_paths_in(scene, paths, seen),
             _ => {}
         }
         if let Some(mask) = &source.mask {
-            collect_video_paths(mask, paths);
+            collect_video_paths_in(mask, paths, seen);
         }
     }
 }
@@ -903,6 +927,41 @@ fn decode_with_capture(
     errors: &mut Vec<String>,
     readers: &mut FrameReaders<'_>,
 ) -> DecodedScene {
+    // One memo table per decode request. Captured scenes are shared by pointer, so
+    // a repeated capture reuses both the retained tree and its decoded result.
+    let mut decoded_scenes = HashMap::new();
+    let decoded = decode_shared(
+        Arc::new(scene),
+        videos,
+        images,
+        native_canvases,
+        text,
+        errors,
+        readers,
+        &mut decoded_scenes,
+    );
+    (*decoded).clone()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_shared(
+    scene: Arc<PreviewScene>,
+    videos: &mut HashMap<PathBuf, VideoDecoder>,
+    images: &mut ImageCache,
+    native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
+    text: &TextRasterizer,
+    errors: &mut Vec<String>,
+    readers: &mut FrameReaders<'_>,
+    decoded_scenes: &mut HashMap<usize, Arc<DecodedScene>>,
+) -> Arc<DecodedScene> {
+    let cache_key = Arc::as_ptr(&scene) as usize;
+    if let Some(cached) = decoded_scenes.get(&cache_key) {
+        return Arc::clone(cached);
+    }
+    let scene = match Arc::try_unwrap(scene) {
+        Ok(scene) => scene,
+        Err(scene) => (*scene).clone(),
+    };
     let mut prefix = DecodedScene {
         instance_key: scene.instance_key,
         width: scene.width,
@@ -927,17 +986,16 @@ fn decode_with_capture(
         } = source;
         let mut reads_frame = false;
         let decoded = match content {
-            PreviewContent::Scene { scene } => {
-                DecodedContent::Scene(Box::new(decode_with_capture(
-                    *scene,
-                    videos,
-                    images,
-                    native_canvases,
-                    text,
-                    errors,
-                    readers,
-                )))
-            }
+            PreviewContent::Scene { scene } => DecodedContent::Scene(decode_shared(
+                scene,
+                videos,
+                images,
+                native_canvases,
+                text,
+                errors,
+                readers,
+                decoded_scenes,
+            )),
             content => {
                 let mut read = || {
                     if prefix
@@ -1059,21 +1117,24 @@ fn decode_with_capture(
             blend_mode,
             crop,
             mask: mask.map(|scene| {
-                Box::new(decode_with_capture(
-                    *scene,
+                decode_shared(
+                    scene,
                     videos,
                     images,
                     native_canvases,
                     text,
                     errors,
                     readers,
-                ))
+                    decoded_scenes,
+                )
             }),
             effects,
             content: decoded,
         });
     }
-    prefix
+    let decoded = Arc::new(prefix);
+    decoded_scenes.insert(cache_key, Arc::clone(&decoded));
+    decoded
 }
 
 fn decode_source(
@@ -1175,9 +1236,11 @@ fn decode_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PreviewPlanner;
     use freya_nle_core::api::{
-        RgbaColor, ShapeGradientKind, ShapeKind, TextAlignment, TextRenderPlan,
+        RgbaColor, ShapeGradientKind, ShapeKind, TextAlignment, TextRenderPlan, TimelineState,
     };
+    use serde_json::json;
 
     fn decode_scene(
         scene: PreviewScene,
@@ -3143,9 +3206,9 @@ mod tests {
         mask.layers.push(source);
         let mut root_source = shape_source(20);
         root_source.content = PreviewContent::Scene {
-            scene: Box::new(nested),
+            scene: Arc::new(nested),
         };
-        root_source.mask = Some(Box::new(mask));
+        root_source.mask = Some(Arc::new(mask));
         let mut root = empty_scene();
         root.layers.push(root_source);
         let mut paths = HashSet::new();
@@ -3402,7 +3465,7 @@ mod tests {
                 clip_id: 9,
                 animation: None,
                 content: PreviewContent::Scene {
-                    scene: Box::new(PreviewScene {
+                    scene: Arc::new(PreviewScene {
                         instance_key: 22,
                         script_audio: None,
                         width: 640,
@@ -3540,5 +3603,102 @@ mod tests {
         .expect("nearest upper mask");
         assert_eq!(scene.layers, vec![first_layer_two]);
         assert!(!scene.opaque_background);
+    }
+
+    fn count_preview_scene_nodes(scene: &PreviewScene, seen: &mut HashSet<usize>) -> usize {
+        if !seen.insert(scene as *const PreviewScene as usize) {
+            return 0;
+        }
+        let mut count = 1;
+        for layer in &scene.layers {
+            if let PreviewContent::Scene { scene } = &layer.content {
+                count += count_preview_scene_nodes(scene, seen);
+            }
+            if let Some(mask) = &layer.mask {
+                count += count_preview_scene_nodes(mask, seen);
+            }
+        }
+        count
+    }
+
+    fn count_decoded_scene_nodes(scene: &DecodedScene, seen: &mut HashSet<usize>) -> usize {
+        if !seen.insert(scene as *const DecodedScene as usize) {
+            return 0;
+        }
+        let mut count = 1;
+        for layer in &scene.layers {
+            if let DecodedContent::Scene(scene) = &layer.content {
+                count += count_decoded_scene_nodes(scene, seen);
+            }
+            if let Some(mask) = &layer.mask {
+                count += count_decoded_scene_nodes(mask, seen);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn repeated_frame_buffer_and_clipped_captures_share_one_tree_and_one_decode() {
+        const PAIRS: i32 = 8;
+        let mut clips = vec![json!({
+            "id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+            "layer": 0, "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]
+        })];
+        let mut id = 2;
+        for pair in 0..PAIRS {
+            clips.push(json!({
+                "id": id, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+                "layer": pair * 2 + 1, "clipByUpperObject": true,
+                "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]
+            }));
+            id += 1;
+            clips.push(json!({
+                "id": id, "sceneId": 1, "type": "frame_buffer", "start": 0, "duration": 30,
+                "layer": pair * 2 + 2,
+                "effects": [
+                    {"id": "frame_buffer", "params": {"replaceBelow": true}},
+                    {"id": "monochrome", "params": {"strength": 100.0}}
+                ]
+            }));
+            id += 1;
+        }
+        let value = json!({
+            "version": 3,
+            "scenes": [{"id": 1, "name": "Root", "duration": 30}],
+            "clips": clips
+        });
+        let document = TimelineState::from_json(&serde_json::to_vec(&value).unwrap())
+            .expect("shared-capture fixture")
+            .snapshot();
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+
+        let mut seen = HashSet::new();
+        let preview_nodes = count_preview_scene_nodes(&planned.scene, &mut seen);
+        assert!(
+            preview_nodes <= 4 * PAIRS as usize + 2,
+            "the retained preview tree must stay linear, got {preview_nodes} nodes"
+        );
+
+        let mut videos = HashMap::new();
+        let mut images = ImageCache::default();
+        let mut native_canvases = HashMap::new();
+        let text = TextRasterizer::new();
+        let mut errors = Vec::new();
+        let decoded = decode_scene(
+            planned.scene,
+            &mut videos,
+            &mut images,
+            &mut native_canvases,
+            &text,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut seen = HashSet::new();
+        let decoded_nodes = count_decoded_scene_nodes(&decoded, &mut seen);
+        assert!(
+            decoded_nodes <= preview_nodes + 1,
+            "shared captures must decode once: {decoded_nodes} decoded nodes for {preview_nodes} preview nodes"
+        );
     }
 }
