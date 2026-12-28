@@ -581,10 +581,6 @@ pub fn frame_buffer_scene(
             .iter()
             .filter(|source| source.timeline_layer < timeline_layer)
             .cloned()
-            .map(|mut source| {
-                source.mask = None;
-                source
-            })
             .collect(),
     }
 }

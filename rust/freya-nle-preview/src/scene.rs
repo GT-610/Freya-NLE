@@ -1414,6 +1414,40 @@ mod tests {
     }
 
     #[test]
+    fn frame_buffer_captures_keep_clipping_masks() {
+        let document = document(json!({
+            "version": 3,
+            "scenes": [{"id": 1, "name": "Root", "duration": 30}],
+            "clips": [
+                {"id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+                 "layer": 0, "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]},
+                {"id": 2, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+                 "layer": 1, "clipByUpperObject": true,
+                 "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]},
+                {"id": 3, "sceneId": 1, "type": "frame_buffer", "start": 0, "duration": 30,
+                 "layer": 2, "effects": [
+                     {"id": "frame_buffer", "params": {"replaceBelow": true}},
+                     {"id": "monochrome", "params": {"strength": 100.0}}
+                 ]}
+            ]
+        }));
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+        let PreviewContent::Scene { scene } = &planned.scene.layers[0].content else {
+            panic!("replacement buffer should contain a captured scene");
+        };
+        let clipped = scene
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .expect("clipped source was captured");
+        assert!(
+            clipped.mask.is_some(),
+            "the capture must keep the clipping mask"
+        );
+    }
+
+    #[test]
     fn plans_are_lazy_include_nested_scenes_and_invalidate_after_edits() {
         let mut document = document(json!({
             "version": 3,

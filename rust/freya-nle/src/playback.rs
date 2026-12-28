@@ -156,7 +156,8 @@ impl PreviewRuntime {
             document_revision: workspace.document_revision(),
             project_path: workspace.project().path.clone(),
         };
-        if self.source_key.as_ref() != Some(&source_key) {
+        let source_changed = self.source_key.as_ref() != Some(&source_key);
+        if source_changed {
             // Editing bumps the document revision on every change. Resetting
             // the decoder here discarded the frame requested a tick earlier,
             // so dragging a transform never got a frame until the drag stopped.
@@ -216,7 +217,14 @@ impl PreviewRuntime {
                 for warning in planned.warnings {
                     log::warn!(target: "preview", "Preview planning warning: {warning}");
                 }
-                self.decoder.request(planned.scene);
+                if source_changed {
+                    // The planned scene may compare equal after editing (a relinked
+                    // missing file, for instance). A source-key change must still
+                    // reach the decoder so a failed decode can succeed this time.
+                    self.decoder.request_fresh(planned.scene);
+                } else {
+                    self.decoder.request(planned.scene);
+                }
             }
             self.requested_frame = Some(frame_key);
         }

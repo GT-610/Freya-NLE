@@ -45,6 +45,10 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Review follow-up: inherited section queries now use the target clip's midpoint
+  origins before applying the clock offset; frame-buffer captures preserve lower
+  sources' clipping masks; and source changes submit a fresh preview request so a
+  relinked file retries even when the planned scene compares equal.
 - Review fixes for the ExEdit work: imported standalone filter objects mark their frame
   buffers as replacements so the unfiltered lower sources are not drawn a second time;
   `exo_rotation` works without a separate transform; inherited effect indices clear

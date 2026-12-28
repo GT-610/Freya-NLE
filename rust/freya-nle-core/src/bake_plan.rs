@@ -2032,6 +2032,7 @@ impl BakePlan {
                                 script_stack,
                                 source_effect_index,
                                 effect.effect_index,
+                                Arc::clone(&stack.midpoints),
                             ),
                             layers: ScriptLayers {
                                 scene: self.timed_scene(),
@@ -3389,28 +3390,35 @@ struct ScriptPlanInputs {
 /// preview uses to place script-generated passes). Copy the source stack positions
 /// to that index so neighbour queries still name the right filters.
 fn reindexed_group_stack(
-    mut stack: Arc<crate::exo::ScriptStack>,
+    stack: Arc<crate::exo::ScriptStack>,
     source_index: usize,
     render_index: usize,
+    target_midpoints: Arc<[i32]>,
 ) -> Arc<crate::exo::ScriptStack> {
-    if source_index == render_index {
+    // The control's names and positions describe the filter stack whose script runs,
+    // but `getvalue(..., section)` belongs to the target object's timeline. Section
+    // origins therefore come from the target, not from the group control.
+    let same_index = source_index == render_index;
+    if same_index && stack.midpoints == target_midpoints {
         return stack;
     }
-    let Some(position) = stack.positions.get(source_index).copied() else {
+    let position = stack.positions.get(source_index).copied();
+    if !same_index && position.is_none() {
         return stack;
-    };
+    }
     let mut next = crate::exo::ScriptStack {
         names: stack.names.clone(),
         enabled: stack.enabled.clone(),
         positions: stack.positions.clone(),
-        midpoints: Arc::clone(&stack.midpoints),
+        midpoints: target_midpoints,
     };
-    if next.positions.len() <= render_index {
-        next.positions.resize(render_index + 1, 0);
+    if let Some(position) = position {
+        if next.positions.len() <= render_index {
+            next.positions.resize(render_index + 1, 0);
+        }
+        next.positions[render_index] = position;
     }
-    next.positions[render_index] = position;
-    stack = Arc::new(next);
-    stack
+    Arc::new(next)
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -6243,6 +6251,49 @@ mod tests {
         assert!(
             (layer.transform.x - 55.0).abs() < 1e-4,
             "timed inherited track query should see the control-relative frame, got {}",
+            layer.transform.x
+        );
+    }
+
+    #[test]
+    fn inherited_section_queries_use_target_relative_midpoints() {
+        let input = json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30, "sampleRate": 48000},
+            "scenes": [{"id": 1, "duration": 120, "fps": 30}],
+            "clips": [{
+                "id": 1, "sceneId": 1, "type": "GroupControl", "start": 0,
+                "duration": 120, "layer": 1, "midpoints": [60],
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"track0": 0,
+                                "scriptBody": "obj.ox = obj.getvalue(0, 0, 1)"},
+                     "keyframes": {"track0": [
+                         {"frame": 0, "value": 0}, {"frame": 120, "value": 120}
+                     ]}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "sceneId": 1, "type": "rect", "start": 30,
+                "duration": 90, "layer": 2, "midpoints": [30],
+                "effects": [
+                    {"id": "transform", "known": true, "params": {}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        });
+        let document =
+            crate::project::parse_project_document(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let mut plan = SceneRenderPlan::from_document(&document, 1).unwrap();
+        let frame = plan.evaluate(60);
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .unwrap();
+        assert!(
+            (layer.transform.x - 60.0).abs() < 1e-4,
+            "section origin must be target-relative, got {}",
             layer.transform.x
         );
     }
