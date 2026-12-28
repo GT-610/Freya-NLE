@@ -12,7 +12,8 @@
         "rotationY": 0,
         "rotationZ": 0,
         "opacity": 1.0,
-        "inheritsUpper": true
+        "inheritsUpper": true,
+        "sameGroupOnly": true
     },
     "ui": {
         "group": "object",
@@ -85,6 +86,11 @@
                 "type": "bool",
                 "param": "inheritsUpper",
                 "label": "上位グループ制御の影響を受ける"
+            },
+            {
+                "type": "bool",
+                "param": "sameGroupOnly",
+                "label": "同じグループのオブジェクトを対象にする"
             }
         ]
     },

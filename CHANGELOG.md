@@ -60,6 +60,11 @@ All notable changes to Freya NLE are documented in this file.
   units: 中心X/Y is a screen-relative centre, 幅 the wavelength, 高さ the radial
   amplitude and 速度 the outward speed. 波紋数/間隔/増幅減衰回数 (advanced mode) stay
   a disabled placeholder. Sample import: translated 545 → 553, placeholders 79 → 71.
+- The グループ制御 `同じグループのオブジェクトを対象にする` checkbox is imported and
+  honored: when on, a group control only targets objects with its own native group id
+  (an ungrouped control targets ungrouped objects). The imported clip group is now
+  carried into cached layer evaluation. Classic project clips still need their exoGroup
+  mapped to a native group for this checkbox to tell members apart.
 - The グループ制御 `上位グループ制御の影響を受ける` checkbox now has effect: a group
   control with it off blocks group controls above it for the layers it covers (both
   transforms and inherited filters). It is imported from the old `.aup`/`.exo` checkbox

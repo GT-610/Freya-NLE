@@ -746,6 +746,12 @@ fn build_group_control_effect(
             .params
             .insert("inheritsUpper".to_owned(), Value::Bool(inherits));
     }
+    if let Some(same_group) = filter.named_flag("同じグループのオブジェクトを対象にする")
+    {
+        effect
+            .params
+            .insert("sameGroupOnly".to_owned(), Value::Bool(same_group));
+    }
     capture_source_entries(&mut effect, filter);
     effect.enabled = !filter.is_disabled();
     apply_metadata_defaults(&mut effect, metadata);
@@ -2214,7 +2220,8 @@ mod tests {
                 "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
                  [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\n\
                  [0.0]\r\n_name=グループ制御\r\nX=10.0\r\nY=20.0\r\nZ=0.0\r\n\
-                 拡大率=150.0\r\nX軸回転=0.0\r\nY軸回転=0.0\r\nZ軸回転=0.0\r\n{range}\r\n"
+                 拡大率=150.0\r\nX軸回転=0.0\r\nY軸回転=0.0\r\nZ軸回転=0.0\r\n\
+                 上位グループ制御の影響を受ける=0\r\n同じグループのオブジェクトを対象にする=0\r\n{range}\r\n"
             );
             let file = ExoFile::parse(data.as_bytes()).expect("group control object file");
             let outcome = plan_import(
@@ -2235,6 +2242,16 @@ mod tests {
             assert_eq!(effect.params["x"], Value::from(10.0), "{range}");
             assert_eq!(effect.params["y"], Value::from(20.0), "{range}");
             assert_eq!(effect.params["scale"], Value::from(150.0), "{range}");
+            assert_eq!(
+                effect.params["inheritsUpper"],
+                Value::Bool(false),
+                "{range}"
+            );
+            assert_eq!(
+                effect.params["sameGroupOnly"],
+                Value::Bool(false),
+                "{range}"
+            );
         }
     }
 

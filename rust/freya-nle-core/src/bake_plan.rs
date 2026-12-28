@@ -1020,6 +1020,7 @@ struct CachedClip {
     end_frame: i32,
     midpoints: Arc<[i32]>,
     clip_by_upper_object: bool,
+    group: Option<i32>,
     clip_type: String,
     audio_plugins: Vec<CachedEffect>,
     effects: Vec<CachedEffect>,
@@ -1041,6 +1042,11 @@ struct EvaluatedGroupControl {
     /// ExEdit's 上位グループ制御の影響を受ける checkbox. When off, this control
     /// blocks group controls above it for the layers it covers.
     inherits_upper: bool,
+    /// The clip group the control belongs to (None = ungrouped).
+    group: Option<i32>,
+    /// 同じグループのオブジェクトを対象にする: when on, only objects in the same
+    /// group are targeted (ungrouped controls target ungrouped objects).
+    same_group_only: bool,
 }
 
 impl CachedClip {
@@ -1102,6 +1108,7 @@ impl CachedClip {
             .frames()
             .into(),
             clip_by_upper_object: clip.clip_by_upper_object,
+            group: clip.group,
             clip_type: clip.clip_type.clone(),
             audio_plugins,
             effects,
@@ -2066,7 +2073,8 @@ impl BakePlan {
                 // A text script sees and writes the object's own transform, so
                 // the group control and layer nudge are applied on top of what
                 // the script left rather than being folded into its inputs.
-                let group = apply_group_controls(&mut transform, clip.layer, &group_controls);
+                let group =
+                    apply_group_controls(&mut transform, clip.layer, clip.group, &group_controls);
                 if let Some(plan) = &mut animation {
                     plan.group = group;
                 }
@@ -3583,6 +3591,8 @@ fn evaluated_group_control(
         rotation_z: f64::from(effect.float_or("rotationZ", 0.0, relative_frame)),
         opacity: effect.float_or("opacity", 1.0, relative_frame),
         inherits_upper: effect.flag_or("inheritsUpper", true, relative_frame),
+        group: clip.group,
+        same_group_only: effect.flag_or("sameGroupOnly", true, relative_frame),
     })
 }
 
@@ -3687,7 +3697,7 @@ fn append_group_control_effects(
     ) {
         return;
     }
-    for control in effective_group_controls(clip.layer, group_controls) {
+    for control in effective_group_controls(clip.layer, clip.group, group_controls) {
         let group_clip = &clips[control.clip_index];
         let relative_frame = current_frame.saturating_sub(group_clip.start_frame).max(0);
         for (source_index, source) in group_clip.effects.iter().enumerate() {
@@ -3716,11 +3726,15 @@ fn append_group_control_effects(
 /// it from affecting the layers it covers. The list is already ordered by layer.
 fn effective_group_controls(
     layer: i32,
+    group: Option<i32>,
     controls: &[EvaluatedGroupControl],
 ) -> Vec<&EvaluatedGroupControl> {
     let mut active = Vec::new();
     for control in controls {
         if control.layer >= layer || layer > control.layer.saturating_add(control.layer_count) {
+            continue;
+        }
+        if control.same_group_only && control.group != group {
             continue;
         }
         if !control.inherits_upper {
@@ -3734,9 +3748,10 @@ fn effective_group_controls(
 fn apply_group_controls(
     transform: &mut EvaluatedTransform,
     layer: i32,
+    group: Option<i32>,
     controls: &[EvaluatedGroupControl],
 ) -> [f64; 16] {
-    let active = effective_group_controls(layer, controls);
+    let active = effective_group_controls(layer, group, controls);
     if active.is_empty() {
         return identity_matrix();
     }
@@ -4034,6 +4049,8 @@ mod tests {
         duration_frames: i32,
         #[serde(default)]
         clip_by_upper_object: bool,
+        #[serde(default)]
+        group: Option<i32>,
         #[serde(default, rename = "type")]
         clip_type: String,
         #[serde(default)]
@@ -4151,6 +4168,7 @@ mod tests {
                     .saturating_add(input.duration_frames.max(0)),
                 midpoints: Arc::default(),
                 clip_by_upper_object: input.clip_by_upper_object,
+                group: input.group,
                 clip_type: input.clip_type,
                 audio_plugins: Vec::new(),
                 effects,
@@ -6057,6 +6075,47 @@ mod tests {
                 "inherits {inherits}"
             );
         }
+    }
+
+    #[test]
+    fn same_group_controls_only_target_the_same_group() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "group": 5,
+                "effects": [{"id": "GroupControl", "known": true, "params": {
+                    "layerCount": 1, "x": 100, "inheritsUpper": true, "sameGroupOnly": true
+                }}]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "rect", "group": 5,
+                "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }, {
+                "id": 3, "layer": 2, "durationFrames": 30, "type": "rect", "group": 6,
+                "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }, {
+                "id": 4, "layer": 2, "durationFrames": 30, "type": "rect",
+                "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }]
+        }))
+        .expect("serialize group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let x = |id| {
+            frame
+                .layers
+                .iter()
+                .find(|layer| layer.clip_id == id)
+                .unwrap()
+                .transform
+                .x
+        };
+        assert!((x(2) - 110.0).abs() < 1e-6, "same group is controlled");
+        assert_eq!(x(3), 10.0, "another group is not controlled");
+        assert_eq!(x(4), 10.0, "ungrouped objects are not controlled");
     }
 
     #[test]
