@@ -605,6 +605,30 @@ pub const FILTERS: &[FilterMapping] = &[
         flags: &[],
     },
     FilterMapping {
+        effect_id: "exo_zoom",
+        aliases: &["拡大率", "缩放率", "Zoom"],
+        tracks: &[
+            track(&["拡大率", "缩放率", "zoom"], "zoom", 1.0),
+            track(&["X", "x"], "x", 1.0),
+            track(&["Y", "y"], "y", 1.0),
+        ],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
+        effect_id: "exo_rotation",
+        aliases: &["回転", "旋转", "Rotation"],
+        tracks: &[
+            track(&["X", "x"], "rotationX", 1.0),
+            track(&["Y", "y"], "rotationY", 1.0),
+            track(&["Z", "z"], "rotationZ", 1.0),
+        ],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
         // Classic ExEdit's 色ずれ is not the redX/greenX/blueX effect above: its
         // two shifted channels, direction, strength and six type variants are
         // evaluated by the preview from these source values.

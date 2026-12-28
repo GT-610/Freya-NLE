@@ -1,0 +1,40 @@
+{
+    "id": "exo_zoom",
+    "name": "拡大率（ExEdit）",
+    "builtin": true,
+    "params": {
+        "zoom": 100.0,
+        "x": 100.0,
+        "y": 100.0
+    },
+    "ui": {
+        "controls": [
+            {
+                "type": "float",
+                "param": "zoom",
+                "label": "拡大率",
+                "min": 0,
+                "max": 5000
+            },
+            {
+                "type": "float",
+                "param": "x",
+                "label": "X",
+                "min": 0,
+                "max": 5000
+            },
+            {
+                "type": "float",
+                "param": "y",
+                "label": "Y",
+                "min": 0,
+                "max": 5000
+            }
+        ]
+    },
+    "version": "1.0.0",
+    "kind": "effect",
+    "categories": [
+        "基本エフェクト"
+    ]
+}

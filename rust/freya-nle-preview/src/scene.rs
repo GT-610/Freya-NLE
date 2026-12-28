@@ -1258,8 +1258,14 @@ fn layer_visual_effects(
 }
 
 /// The core bake or compositor handles these outside the visual-effect pass.
-const DEFERRED_EFFECT_IDS: [&str; 4] =
-    ["blend_layer", "clipping", "transform", "aviutl_anm_script"];
+const DEFERRED_EFFECT_IDS: [&str; 6] = [
+    "blend_layer",
+    "clipping",
+    "transform",
+    "aviutl_anm_script",
+    "exo_rotation",
+    "exo_zoom",
+];
 
 fn native_parameter(effect: &EvaluatedEffect, name: &str) -> [f32; 4] {
     let Some(value) = evaluated_effect_value(effect, name).map(value_payload) else {
@@ -1508,11 +1514,17 @@ mod tests {
         let entries = catalog_entries("catalog/effects");
         assert_eq!(
             entries.len(),
-            45,
+            47,
             "new Qt effects require an explicit route"
         );
 
-        let special_routes = BTreeSet::from(["blend_layer", "clipping", "transform"]);
+        let special_routes = BTreeSet::from([
+            "blend_layer",
+            "clipping",
+            "transform",
+            "exo_rotation",
+            "exo_zoom",
+        ]);
         for (id, params) in &entries {
             let effects = layer_visual_effects(
                 &[EvaluatedEffect {

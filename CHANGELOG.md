@@ -49,11 +49,13 @@ All notable changes to Freya NLE are documented in this file.
   installed AviUtl package. The classic ExEdit script bodies (exedit.anm and the
   script folder) are read from that folder by the next import; there was previously
   no way to configure the package root without editing settings.json by hand.
-- Standalone ExEdit 基本効果 `座標` and uniform `拡大率` filter objects import as
-  frame-buffer clips with a transform, applying to the composition below them. Their
-  tracks keep animation. Non-uniform X/Y stretch (anything other than 100) still stays
-  a disabled placeholder rather than guessing the axis conversion; `回転` is not yet
-  handled. Sample import: translated 527 → 535, placeholders 97 → 89.
+- Standalone ExEdit 基本効果 `座標` filter objects import as frame-buffer clips with a
+  transform, applying to the composition below them.
+- ExEdit 基本効果 `回転` now adds to the object's rotation (directly or through a
+  group control). `拡大率` is an additive `exo_zoom` effect whose separate X and Y
+  stretch tracks are re-encoded into Freya's uniform scale plus aspect, so non-uniform
+  and animated axis factors are kept. Sample import: translated 535 → 545,
+  placeholders 89 → 79.
 - The グループ制御 `上位グループ制御の影響を受ける` checkbox now has effect: a group
   control with it off blocks group controls above it for the layers it covers (both
   transforms and inherited filters). It is imported from the old `.aup`/`.exo` checkbox

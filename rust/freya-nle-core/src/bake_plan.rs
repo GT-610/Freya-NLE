@@ -1912,6 +1912,20 @@ impl BakePlan {
                 &self.clips,
                 key.current_frame,
             );
+            // ExEdit's basic-effect 回転 filter adds to the object's rotation rather
+            // than replacing its whole transform. It may arrive directly or through a
+            // group control; both are already evaluated in `evaluated_effects`.
+            for rotation in evaluated_effects
+                .iter()
+                .filter(|effect| effect.id == "exo_rotation")
+            {
+                render_input.rotation_x +=
+                    value_as_f64(rotation.params.get("rotationX"), 0.0) as f32;
+                render_input.rotation_y +=
+                    value_as_f64(rotation.params.get("rotationY"), 0.0) as f32;
+                render_input.rotation_z +=
+                    value_as_f64(rotation.params.get("rotationZ"), 0.0) as f32;
+            }
             let render = bake_render(render_input);
             if clip.start_frame <= key.current_frame && key.current_frame < clip.end_frame {
                 let mut transform = EvaluatedTransform {
@@ -1928,6 +1942,15 @@ impl BakePlan {
                     pivot_y: render_input.pivot_y,
                     pivot_z: render_input.pivot_z,
                 };
+                for zoom in evaluated_effects
+                    .iter()
+                    .filter(|effect| effect.id == "exo_zoom")
+                {
+                    let base = value_as_f64(zoom.params.get("zoom"), 100.0) / 100.0;
+                    let scale_x = base * value_as_f64(zoom.params.get("x"), 100.0) / 100.0;
+                    let scale_y = base * value_as_f64(zoom.params.get("y"), 100.0) / 100.0;
+                    scale_transform_xy(&mut transform, scale_x as f32, scale_y as f32);
+                }
                 let media = media_playback_plan(
                     &clip.clip_type,
                     relative_frame,
@@ -2936,6 +2959,25 @@ fn independent_filter(script: &ScriptRenderPlan) -> bool {
 /// zero, zoom and alpha at one — and `obj.getvalue` reads the standard drawing
 /// before the chain. Insert visual passes at the script's own stack position.
 /// A failed evaluation must leave neither a partial transform nor filters.
+/// Applies an ExEdit 拡大率 filter's independent X/Y factors on top of the
+/// transform's existing uniform scale and aspect. Freya's transform stores one
+/// uniform scale plus a signed aspect, so re-encode the resulting axis scales.
+fn scale_transform_xy(transform: &mut EvaluatedTransform, x_factor: f32, y_factor: f32) {
+    let scale = transform.scale_percent / 100.0;
+    let aspect = transform.aspect;
+    let current_x = scale * if aspect >= 0.0 { 1.0 + aspect } else { 1.0 };
+    let current_y = scale * if aspect < 0.0 { 1.0 - aspect } else { 1.0 };
+    let x = current_x * x_factor.max(0.0);
+    let y = current_y * y_factor.max(0.0);
+    if x >= y {
+        transform.scale_percent = y * 100.0;
+        transform.aspect = if y > 0.0 { x / y - 1.0 } else { 0.0 };
+    } else {
+        transform.scale_percent = x * 100.0;
+        transform.aspect = if x > 0.0 { 1.0 - y / x } else { 0.0 };
+    }
+}
+
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
@@ -5875,6 +5917,25 @@ mod tests {
     }
 
     #[test]
+    fn exo_zoom_re_encodes_the_two_axes_as_scale_and_aspect() {
+        let mut wide = EvaluatedTransform {
+            scale_percent: 100.0,
+            ..Default::default()
+        };
+        scale_transform_xy(&mut wide, 1.2, 1.0);
+        assert!((wide.scale_percent - 100.0).abs() < 1e-4);
+        assert!((wide.aspect - 0.2).abs() < 1e-4);
+
+        let mut tall = EvaluatedTransform {
+            scale_percent: 100.0,
+            ..Default::default()
+        };
+        scale_transform_xy(&mut tall, 1.0, 1.2);
+        assert!((tall.scale_percent - 100.0).abs() < 1e-4);
+        assert!((tall.aspect + 0.2).abs() < 1e-4);
+    }
+
+    #[test]
     fn group_control_filters_are_applied_to_each_covered_layer() {
         let input = serde_json::to_vec(&json!({
             "fps": 30.0,
@@ -5893,6 +5954,10 @@ mod tests {
                     "id": "exo_color_shift",
                     "known": true,
                     "params": {"width": 10, "angle": 0, "strength": 100, "shiftType": 0}
+                }, {
+                    "id": "exo_rotation",
+                    "known": true,
+                    "params": {"rotationZ": 30}
                 }, {
                     "id": "GroupControl",
                     "known": true,
@@ -5937,6 +6002,7 @@ mod tests {
             .find(|layer| layer.clip_id == 2)
             .expect("controlled layer");
         assert!((controlled.transform.x - 40.0).abs() < 1e-6);
+        assert!((controlled.transform.rotation_z - 30.0).abs() < 1e-6);
         assert!(
             controlled
                 .effects

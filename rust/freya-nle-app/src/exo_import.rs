@@ -637,34 +637,16 @@ const BASIC_POSITION_TRACKS: &[TrackMapping] = &[
     },
 ];
 
-const BASIC_ZOOM_TRACKS: &[TrackMapping] = &[TrackMapping {
-    keys: &["拡大率", "缩放率", "scale"],
-    param: "scale",
-    scale: 1.0,
-    offset: 0.0,
-}];
-
-/// Builds the transform for a standalone 基本効果 filter object. 座標 maps directly.
-/// 拡大率 also has separate X/Y stretch axes; those are accepted while both remain
-/// the neutral 100, which covers the common uniform zoom animation without guessing
-/// how a non-uniform value combines with the base percentage.
+/// Builds the transform for a standalone 基本効果 座標 filter object. 拡大率 goes
+/// through the ordinary filter mapping as `exo_zoom`, so its separate X/Y axis
+/// tracks (and animations) survive too.
 fn basic_filter_transform(
     filter: &ExoFilter,
     catalog: &EffectCatalog,
     context: &FilterContext<'_>,
 ) -> Option<EffectDocument> {
-    let neutral = |key: &str| {
-        filter.value(key).is_none_or(|value| {
-            !value.contains(',')
-                && value
-                    .trim()
-                    .parse::<f64>()
-                    .is_ok_and(|value| (value - 100.0).abs() < 1e-6)
-        })
-    };
     let mappings = match filter.display_name() {
         "座標" => BASIC_POSITION_TRACKS,
-        "拡大率" if neutral("X") && neutral("Y") => BASIC_ZOOM_TRACKS,
         _ => return None,
     };
     let metadata = catalog.find("transform")?;
@@ -2195,11 +2177,11 @@ mod tests {
     }
 
     #[test]
-    fn nonuniform_zoom_is_kept_as_a_placeholder() {
+    fn nonuniform_zoom_keeps_its_axis_tracks() {
         let (catalog, _) = EffectCatalog::load();
         let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
                     [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\n\
-                    [0.0]\r\n_name=拡大率\r\n拡大率=100.0\r\nX=50.0\r\nY=100.0\r\n";
+                    [0.0]\r\n_name=拡大率\r\n拡大率=100.0\r\nX=120.0,100.0,1\r\nY=100.0\r\n";
         let file = ExoFile::parse(data.as_bytes()).expect("zoom object");
         let outcome = plan_import(
             &file,
@@ -2209,41 +2191,34 @@ mod tests {
             1,
             ImportPlacement::default(),
         );
-        assert!(outcome.clips[0].clip_type.starts_with("exo."));
-        assert_eq!(outcome.report.placeholders, 1);
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "frame_buffer");
+        let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["frame_buffer", "exo_zoom"]);
+        assert_eq!(clip.effects[1].params["x"], Value::from(120.0));
+        assert_eq!(clip.effects[1].params["y"], Value::from(100.0));
     }
 
     #[test]
-    fn standalone_position_and_uniform_zoom_become_frame_buffer_transforms() {
+    fn standalone_position_becomes_a_frame_buffer_transform() {
         let (catalog, _) = EffectCatalog::load();
-        for (name, keys, param, expected) in [
-            ("座標", "X=58.0\r\nY=-58.0\r\nZ=0.0\r\n", "x", 58.0),
-            (
-                "拡大率",
-                "拡大率=200.0,100.0,1\r\nX=100.0\r\nY=100.0\r\n",
-                "scale",
-                200.0,
-            ),
-        ] {
-            let data = format!(
-                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
-                 [0]\r\nstart=1\r\nend=30\r\nlayer=3\r\n[0.0]\r\n_name={name}\r\n{keys}"
-            );
-            let file = ExoFile::parse(data.as_bytes()).expect("basic effect object");
-            let outcome = plan_import(
-                &file,
-                &scene(),
-                &empty_project(),
-                &catalog,
-                1,
-                ImportPlacement::default(),
-            );
-            let clip = &outcome.clips[0];
-            assert_eq!(clip.clip_type, "frame_buffer");
-            let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
-            assert_eq!(ids, ["frame_buffer", "transform"]);
-            assert_eq!(clip.effects[1].params[param], Value::from(expected));
-        }
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=3\r\n[0.0]\r\n_name=座標\r\nX=58.0\r\nY=-58.0\r\nZ=0.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("basic effect object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "frame_buffer");
+        let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["frame_buffer", "transform"]);
+        assert_eq!(clip.effects[1].params["x"], Value::from(58.0));
+        assert_eq!(clip.effects[1].params["y"], Value::from(-58.0));
     }
 
     #[test]
