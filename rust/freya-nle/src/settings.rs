@@ -862,6 +862,12 @@ pub(super) fn sync_system_settings(window: &SystemSettingsWindow, settings: &Set
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default(),
     ));
+    window.set_aviutl_package_root(SharedString::from(
+        settings
+            .value("aviutlPackageRoot")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    ));
     window
         .set_recent_project_max_count(settings.i32_value("recentProjectMaxCount", 10).clamp(1, 50));
     window.set_undo_count(settings.i32_value("undoCount", 32).clamp(1, 1_000));
@@ -1132,6 +1138,16 @@ pub(super) fn apply_system_settings(
         )
         .to_owned());
     }
+    let aviutl_package = window.get_aviutl_package_root();
+    let aviutl_package = aviutl_package.trim();
+    if !aviutl_package.is_empty() && !std::path::Path::new(aviutl_package).is_absolute() {
+        return Err(localized(
+            "The AviUtl package folder must be an absolute path.",
+            "AviUtl 包文件夹必须是绝对路径。",
+            "AviUtl パッケージのフォルダは絶対パスで指定してください。",
+        )
+        .to_owned());
+    }
     settings.borrow_mut().apply(replacement)?;
     apply_runtime_settings(&mut model.borrow_mut(), &settings.borrow());
     Ok(())
@@ -1173,6 +1189,10 @@ fn system_settings_replacement(
         (
             "backupHistoryDirectory",
             serde_json::json!(window.get_backup_history_directory().trim()),
+        ),
+        (
+            "aviutlPackageRoot",
+            serde_json::json!(window.get_aviutl_package_root().trim()),
         ),
         (
             "backupHistoryTotalLimitMb",

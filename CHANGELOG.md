@@ -45,6 +45,10 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Preferences now has an AviUtl compatibility section with a folder picker for an
+  installed AviUtl package. The classic ExEdit script bodies (exedit.anm and the
+  script folder) are read from that folder by the next import; there was previously
+  no way to configure the package root without editing settings.json by hand.
 - Classic AviUtl imports translate グループ制御 objects into GroupControl clips. The
   対象レイヤー数 comes from an object file's `range=` or the first little-endian i32
   of the project's filter extension block; X/Y/Z, scale and the three rotations keep

@@ -148,6 +148,10 @@ export component SystemSettingsWindow inherits Window {
     // Empty means the default application-data location.
     in-out property <string> backup-history-directory: "";
     callback choose-backup-folder();
+    // Folder of an installed AviUtl package (exedit.anm, script/): the source of
+    // classic ExEdit script bodies that object and project imports run.
+    in-out property <string> aviutl-package-root: "";
+    callback choose-aviutl-package-root();
     // What the store currently takes, so the budget has a reference point.
     in property <string> backup-size-text: "";
     in-out property <int> recent-project-max-count: 10;
@@ -367,6 +371,26 @@ export component SystemSettingsWindow inherits Window {
                         spacing: 6px;
                         SystemSettingSpinRow { label: @tr("Undo count"); value <=> root.undo-count; minimum: 1; maximum: 1000; }
                         Text { text: @tr("Increasing this count increases memory usage"); color: AppTheme.muted-foreground; }
+                    }
+                }
+                GroupBox {
+                    title: @tr("AviUtl compatibility");
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 9px;
+                        SystemSettingPathRow {
+                            label: @tr("AviUtl package folder");
+                            value: root.aviutl-package-root;
+                            placeholder: @tr("Not configured");
+                            edited(value) => { root.aviutl-package-root = value; }
+                            browse => { root.choose-aviutl-package-root(); }
+                        }
+                        Text {
+                            text: @tr("Reads ExEdit scripts such as exedit.anm from this folder.");
+                            color: AppTheme.muted-foreground;
+                            font-size: 0.75rem;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }
