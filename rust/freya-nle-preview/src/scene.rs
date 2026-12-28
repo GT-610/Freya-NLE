@@ -735,6 +735,31 @@ fn evaluated_effect_value<'a>(effect: &'a EvaluatedEffect, name: &str) -> Option
     effect.params.get(name).map(value_payload)
 }
 
+/// Converts ExEdit's 色ずれ fields into the channel sampling offsets used by the
+/// chromatic aberration shader. ExEdit's angle is measured clockwise from "up",
+/// and it is the *movement* of the two named channels: red+green, red+blue or
+/// green+blue. Sampling offsets have the opposite sign. `strength` scales the
+/// separation from 0 to 100 percent.
+fn exo_color_shift_offsets(
+    width: f32,
+    angle_degrees: f32,
+    strength: f32,
+    shift_type: f32,
+) -> [[f32; 2]; 3] {
+    let distance = width.clamp(0.0, 2000.0) * (strength.clamp(0.0, 100.0) / 100.0);
+    let radians = angle_degrees.to_radians();
+    let moving = [radians.sin() * distance, -radians.cos() * distance];
+    let mut offsets = [[0.0f32; 2]; 3];
+    let (first, second) = match shift_type.round().clamp(0.0, 5.0) as i32 % 3 {
+        0 => (0, 1), // 赤緑
+        1 => (0, 2), // 赤青
+        _ => (1, 2), // 緑青
+    };
+    offsets[first] = [-moving[0], -moving[1]];
+    offsets[second] = moving;
+    offsets
+}
+
 fn evaluated_effect_number(effect: &EvaluatedEffect, name: &str, fallback: f32) -> f32 {
     evaluated_effect_value(effect, name)
         .and_then(Value::as_f64)
@@ -1123,6 +1148,19 @@ fn layer_visual_effects(
                     evaluated_effect_number(effect, "blueY", 0.0),
                 ],
             }),
+            "exo_color_shift" => {
+                let [red, green, blue] = exo_color_shift_offsets(
+                    evaluated_effect_number(effect, "width", 5.0),
+                    evaluated_effect_number(effect, "angle", 0.0),
+                    evaluated_effect_number(effect, "strength", 100.0),
+                    evaluated_effect_number(effect, "shiftType", 0.0),
+                );
+                Some(VisualEffect::ChromaticAberration {
+                    red_offset: red,
+                    green_offset: green,
+                    blue_offset: blue,
+                })
+            }
             "image_loop" => Some(VisualEffect::ImageLoop {
                 count: [
                     evaluated_effect_number(effect, "countX", 2.0)
@@ -1468,7 +1506,7 @@ mod tests {
         let entries = catalog_entries("catalog/effects");
         assert_eq!(
             entries.len(),
-            44,
+            45,
             "new Qt effects require an explicit route"
         );
 
@@ -2550,5 +2588,26 @@ mod tests {
         planner.rebuild_with_media_directory(&document, None);
         let rebuilt = planner.build(&document, 1, 0).expect("scene plans");
         assert_eq!(rebuilt.warnings.len(), 1, "{:?}", rebuilt.warnings);
+    }
+    #[test]
+    fn exedit_color_shift_maps_angle_and_strength_to_channel_offsets() {
+        let close = |got: [[f32; 2]; 3], want: [[f32; 2]; 3]| {
+            got.iter()
+                .flatten()
+                .zip(want.iter().flatten())
+                .all(|(a, b)| (a - b).abs() < 1e-4)
+        };
+        assert!(close(
+            exo_color_shift_offsets(10.0, 0.0, 100.0, 0.0),
+            [[0.0, 10.0], [0.0, -10.0], [0.0, 0.0]]
+        ));
+        assert!(close(
+            exo_color_shift_offsets(10.0, 90.0, 100.0, 1.0),
+            [[-10.0, 0.0], [0.0, 0.0], [10.0, 0.0]]
+        ));
+        assert!(close(
+            exo_color_shift_offsets(10.0, 0.0, 50.0, 5.0),
+            [[0.0, 0.0], [0.0, 5.0], [0.0, -5.0]]
+        ));
     }
 }

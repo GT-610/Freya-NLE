@@ -605,6 +605,26 @@ pub const FILTERS: &[FilterMapping] = &[
         flags: &[],
     },
     FilterMapping {
+        // Classic ExEdit's 色ずれ is not the redX/greenX/blueX effect above: its
+        // two shifted channels, direction, strength and six type variants are
+        // evaluated by the preview from these source values.
+        effect_id: "exo_color_shift",
+        aliases: &["色ずれ", "色偏移", "色差", "Color shift"],
+        tracks: &[
+            track(&["ずれ幅", "偏移宽度", "width"], "width", 1.0),
+            track(&["角度", "角度", "angle"], "angle", 1.0),
+            track(&["強さ", "强度", "strength"], "strength", 1.0),
+        ],
+        colors: &[],
+        integers: &[IntegerMapping {
+            keys: &["type"],
+            param: "shiftType",
+            scale: 1.0,
+            offset: 0.0,
+        }],
+        flags: &[],
+    },
+    FilterMapping {
         effect_id: "image_loop",
         aliases: &["图像拼贴", "画像ループ", "イメージループ", "Image loop"],
         tracks: &[

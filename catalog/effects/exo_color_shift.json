@@ -1,0 +1,48 @@
+{
+    "id": "exo_color_shift",
+    "name": "色ずれ（ExEdit）",
+    "builtin": true,
+    "params": {
+        "width": 5.0,
+        "angle": 0.0,
+        "strength": 100.0,
+        "shiftType": 0
+    },
+    "ui": {
+        "controls": [
+            {
+                "type": "float",
+                "param": "width",
+                "label": "ずれ幅",
+                "min": 0,
+                "max": 2000
+            },
+            {
+                "type": "float",
+                "param": "angle",
+                "label": "角度",
+                "min": -360,
+                "max": 360
+            },
+            {
+                "type": "float",
+                "param": "strength",
+                "label": "強さ",
+                "min": 0,
+                "max": 100
+            },
+            {
+                "type": "int",
+                "param": "shiftType",
+                "label": "色ずれの種類",
+                "min": 0,
+                "max": 5
+            }
+        ]
+    },
+    "version": "1.0.0",
+    "kind": "effect",
+    "categories": [
+        "基本エフェクト"
+    ]
+}

@@ -832,6 +832,19 @@ fn translate_filter(
         mapping.flags,
         context,
     );
+    if mapping.effect_id == "exo_color_shift" && filter.named_integer("type").is_none() {
+        // AviUtl's project stores the type variant in the filter extension data;
+        // an object file exports it as `type=`.
+        if let Some(ext) = filter.hex_payload("_exdata")
+            && let Some(bytes) = ext.get(..4)
+            && let Ok(bytes) = <[u8; 4]>::try_from(bytes)
+        {
+            effect.params.insert(
+                "shiftType".to_owned(),
+                Value::from(i32::from_le_bytes(bytes) as f64),
+            );
+        }
+    }
     capture_source_entries(&mut effect, filter);
     effect.enabled = !filter.is_disabled();
     apply_metadata_defaults(&mut effect, metadata);
@@ -877,7 +890,6 @@ fn placeholder_note(display: &str, script: Option<&str>) -> String {
 /// all: the catalogue or the renderer may already have a capable effect, but
 /// guessing the units would change the picture.
 const UNTRANSLATED_BUILTIN_EFFECTS: &[&str] = &[
-    "色ずれ",
     "波紋",
     "ワイプ",
     "カラーキー",
@@ -2012,6 +2024,37 @@ mod tests {
     }
 
     #[test]
+    fn exedit_color_shift_imports_its_own_type_and_tracks() {
+        let (catalog, _) = EffectCatalog::load();
+        for (type_entry, expected_type) in [("type=2", 2.0), ("_exdata=01000000", 1.0)] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                 [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                 [0.1]\r\n_name=色ずれ\r\nずれ幅=5.0,10.0,1\r\n角度=30.0\r\n強さ=100.0\r\n{type_entry}\r\n\
+                 [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("color shift object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            let effect = outcome.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.id == "exo_color_shift")
+                .expect("color shift effect");
+            assert_eq!(effect.params["shiftType"], Value::from(expected_type));
+            assert_eq!(effect.params["angle"], Value::from(30.0));
+            assert_eq!(effect.params["width"], Value::from(5.0));
+        }
+    }
+
+    #[test]
     fn classic_group_control_imports_with_its_layer_range() {
         let (catalog, _) = EffectCatalog::load();
         for range in ["range=1", "_exdata=01000000"] {
@@ -2453,7 +2496,7 @@ mod tests {
         // Built-in ExEdit capabilities get their own wording so a reader can tell
         // "not ported yet" from "Freya has no counterpart at all".
         assert!(placeholder_note("グループ制御", None).contains("built-in ExEdit object"));
-        assert!(placeholder_note("色ずれ", None).contains("built-in ExEdit effect"));
+        assert!(placeholder_note("波紋", None).contains("built-in ExEdit effect"));
     }
 
     #[test]

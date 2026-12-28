@@ -55,11 +55,15 @@ All notable changes to Freya NLE are documented in this file.
   their tracks. `アニメーション効果` entries with an empty name now resolve the script
   by their exedit.anm index from the configured AviUtl package instead of becoming
   placeholders.
+- `色ずれ` is translated as a colour-shift effect: ずれ幅/角度/強さ keep their tracks and
+  the six type variants select which two RGB channels move in opposite directions.
+  The sample's 101 colour-shift filters are no longer placeholders (translated goes
+  426 → 527, notes 198 → 97 before scripts are configured).
 - A filter effect object in an AviUtl object or project file imports as a frame-buffer
   clip carrying that filter, instead of being treated as an unknown media object. A
   filter such as 放射ブラー now applies to the layers below it.
 - Import notes now distinguish a built-in ExEdit capability that is not ported yet
-  (group/camera control objects, 色ずれ, 波紋, ワイプ, …) from an effect with no Freya
+  (group/camera control objects, 波紋, ワイプ, …) from an effect with no Freya
   counterpart at all, so a preserved item no longer implies the feature is impossible.
 - HEVC exports in MP4 use the `hvc1` sample entry instead of FFmpeg's default `hev1`,
   which QuickTime reports as an incompatible format. H.264 exports were unaffected.
