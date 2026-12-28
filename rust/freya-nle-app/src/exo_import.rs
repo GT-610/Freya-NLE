@@ -360,6 +360,21 @@ fn translate_object(
             report.translated += 1;
             (clip_type, effect)
         }
+        None if is_group_control_display(display) => {
+            match build_group_control_effect(object_filter, catalog, &context) {
+                Some(effect) => {
+                    report.translated += 1;
+                    ("GroupControl".to_owned(), effect)
+                }
+                None => {
+                    report.placeholders += 1;
+                    report.notes.push(format!(
+                        "{display}: the GroupControl object has no usable layer range"
+                    ));
+                    (placeholder_type(display), object_placeholder())
+                }
+            }
+        }
         None => match object_mapping(display) {
             Some(mapping) => match build_object_effect(object_filter, mapping, catalog, &context) {
                 Some(effect) => {
@@ -558,6 +573,93 @@ fn figure_shape(
     effect.enabled = !filter.is_disabled();
     apply_metadata_defaults(&mut effect, metadata);
     Some((mapping.object_id.to_owned(), effect))
+}
+
+fn is_group_control_display(display: &str) -> bool {
+    matches!(
+        display,
+        "グループ制御" | "组控制" | "群组控制" | "群組控制" | "Group control"
+    )
+}
+
+/// The trackbar layout of ExEdit's classic グループ制御 filter.
+const GROUP_CONTROL_TRACKS: &[TrackMapping] = &[
+    TrackMapping {
+        keys: &["X", "x"],
+        param: "x",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Y", "y"],
+        param: "y",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Z", "z"],
+        param: "z",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["拡大率", "缩放率", "scale"],
+        param: "scale",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["X軸回転", "X轴旋转", "rotationX"],
+        param: "rotationX",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Y軸回転", "Y轴旋转", "rotationY"],
+        param: "rotationY",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Z軸回転", "Z轴旋转", "rotationZ"],
+        param: "rotationZ",
+        scale: 1.0,
+        offset: 0.0,
+    },
+];
+
+/// Reads 対象レイヤー数 from the object file key or the project's extension block.
+///
+/// ExEdit writes `range=` in an object file. AviUtl's `.aup` stores the same field
+/// as the first little-endian i32 of the filter extension data; the checked-in
+/// project sample reads back 1, one layer below its layer-2 object.
+fn group_control_layer_count(filter: &ExoFilter) -> Option<i32> {
+    if let Some(range) = filter.named_integer("range") {
+        return Some(range);
+    }
+    let ext = filter.hex_payload("_exdata")?;
+    let bytes: [u8; 4] = ext.get(0..4)?.try_into().ok()?;
+    Some(i32::from_le_bytes(bytes))
+}
+
+fn build_group_control_effect(
+    filter: &ExoFilter,
+    catalog: &EffectCatalog,
+    context: &FilterContext<'_>,
+) -> Option<EffectDocument> {
+    let metadata = catalog.find("GroupControl")?;
+    let range = group_control_layer_count(filter)?.max(1);
+    let mut effect = effect_from_metadata(metadata);
+    for mapping in GROUP_CONTROL_TRACKS {
+        apply_track(&mut effect, filter, mapping, context, true);
+    }
+    effect
+        .params
+        .insert("layerCount".to_owned(), Value::from(range));
+    capture_source_entries(&mut effect, filter);
+    effect.enabled = !filter.is_disabled();
+    apply_metadata_defaults(&mut effect, metadata);
+    Some(effect)
 }
 
 /// A clip type that no renderer claims, so an untranslated object draws nothing and the
@@ -1910,6 +2012,38 @@ mod tests {
     }
 
     #[test]
+    fn classic_group_control_imports_with_its_layer_range() {
+        let (catalog, _) = EffectCatalog::load();
+        for range in ["range=1", "_exdata=01000000"] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\n\
+                 [0.0]\r\n_name=グループ制御\r\nX=10.0\r\nY=20.0\r\nZ=0.0\r\n\
+                 拡大率=150.0\r\nX軸回転=0.0\r\nY軸回転=0.0\r\nZ軸回転=0.0\r\n{range}\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("group control object file");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            assert_eq!(outcome.clips.len(), 1, "{range}");
+            let clip = &outcome.clips[0];
+            assert_eq!(clip.clip_type, "GroupControl", "{range}");
+            assert_eq!(clip.effects.len(), 1, "{range}");
+            let effect = &clip.effects[0];
+            assert_eq!(effect.id, "GroupControl", "{range}");
+            assert_eq!(effect.params["layerCount"], Value::from(1), "{range}");
+            assert_eq!(effect.params["x"], Value::from(10.0), "{range}");
+            assert_eq!(effect.params["y"], Value::from(20.0), "{range}");
+            assert_eq!(effect.params["scale"], Value::from(150.0), "{range}");
+        }
+    }
+
+    #[test]
     fn a_filter_object_imports_as_a_frame_buffer_with_its_filter() {
         let (catalog, _) = EffectCatalog::load();
         let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
@@ -2849,6 +2983,45 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
             assert_eq!(params["exoTracks"]["track0"], "12.5");
             assert_eq!(params["exoChecks"]["check0"], "1");
         }
+    }
+
+    #[test]
+    fn nameless_builtin_animation_resolves_through_the_exedit_anm_index() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("exedit.anm"),
+            "@颤动\n--track0:幅度,0,500,5\nobj.ox = obj.ox + obj.track0\n",
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+                    [0]\nstart=1\nend=30\nlayer=1\n\
+                    [0.0]\n_name=テキスト\ntext=4F4D4F4D\nsize=2\n\
+                    [0.1]\n_name=アニメーション効果\ntype=0\nfilter=0\ntrack0=12,12,1\n\
+                    [0.2]\n_name=標準描画\nX=0.0\nY=0.0\n";
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, 1);
+        let effect = outcome.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "aviutl_anm_script")
+            .expect("the built-in animation resolves by its index");
+        assert!(effect.enabled);
+        assert!(
+            effect.params["scriptBody"]
+                .as_str()
+                .is_some_and(|body| body.contains("obj.ox = obj.ox + obj.track0"))
+        );
     }
 
     #[test]

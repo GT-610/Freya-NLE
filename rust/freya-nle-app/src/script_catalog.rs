@@ -193,7 +193,20 @@ impl ScriptCatalog {
         &self,
         filter: &ExoFilter,
     ) -> Option<(&ScriptEntry, &str, &Path)> {
-        let name = filter.script_name()?;
+        let Some(name) = filter.script_name() else {
+            // ExEdit leaves `name=` empty for the animations bundled as exedit.anm; the
+            // `type` field is then the zero-based index into that file's entries. The
+            // Japanese ExEdit defaults are 0 震える, 4 画面外から登場, 9 弾んで登場,
+            // 18 点滅, 21 リール回転, and so on; translated packages keep the order.
+            let index = usize::try_from(filter.named_integer("type")?).ok()?;
+            let script = self.lookup(Kind::Animation, "exedit")?;
+            if script.format != ScriptFormat::Classic {
+                return None;
+            }
+            let entry = script.file.entries.get(index)?;
+            let (directory, source) = script.source.as_ref()?;
+            return Some((entry, entry.source(source)?, directory));
+        };
         let (entry, stem) = split_name(name);
         let script = self.lookup(Kind::Animation, stem)?;
         if script.format != ScriptFormat::Classic {
