@@ -554,11 +554,11 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "drop_shadow",
-        aliases: &["阴影", "影", "Shadow"],
+        aliases: &["阴影", "影", "シャドー", "Shadow"],
         tracks: &[
             track(&["X", "x"], "x", 1.0),
             track(&["Y", "y"], "y", 1.0),
-            track(&["浓度", "濃度", "opacity"], "opacity", 0.01),
+            track(&["浓度", "濃度", "濃さ", "opacity"], "opacity", 0.01),
             track(&["扩散度", "拡散", "radius"], "radius", 1.0),
         ],
         colors: &[ColorMapping {

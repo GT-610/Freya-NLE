@@ -2182,6 +2182,34 @@ mod tests {
     }
 
     #[test]
+    fn japanese_shadow_name_and_its_strength_track_are_recognized() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                    [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                    [0.1]\r\n_name=シャドー\r\nX=12.0\r\nY=-8.0\r\n濃さ=40.0\r\n拡散=5.0\r\n\
+                    [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("shadow object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let effect = outcome.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "drop_shadow")
+            .expect("Japanese shadow alias resolves");
+        assert_eq!(effect.params["x"], Value::from(12.0));
+        assert_eq!(effect.params["y"], Value::from(-8.0));
+        assert_eq!(effect.params["radius"], Value::from(5.0));
+        assert_ne!(effect.params["opacity"], Value::from(100.0));
+    }
+
+    #[test]
     fn exedit_invert_maps_its_five_flags_to_the_existing_inverter() {
         let (catalog, _) = EffectCatalog::load();
         let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\

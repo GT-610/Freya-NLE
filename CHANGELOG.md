@@ -56,6 +56,9 @@ All notable changes to Freya NLE are documented in this file.
   stretch tracks are re-encoded into Freya's uniform scale plus aspect, so non-uniform
   and animated axis factors are kept. Sample import: translated 535 → 545,
   placeholders 89 → 79.
+- The Japanese ExEdit `シャドー` filter (and its `濃さ` track) now resolves through
+  the existing shadow mapping; previously only the Chinese and English aliases were
+  recognized and Japanese object files stayed placeholders.
 - The classic ExEdit `反転` filter now maps its five checkboxes (上下, 左右, 輝度,
   色相, 透明度) to the existing `aviutl_invert` renderer instead of becoming a
   placeholder. It is not used by the sample, so its counts are unchanged.
