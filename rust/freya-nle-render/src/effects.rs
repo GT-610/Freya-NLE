@@ -389,6 +389,7 @@ impl VisualEffect {
                 | Self::Mosaic { .. }
                 | Self::PolarTransform { .. }
                 | Self::Ripple { .. }
+                | Self::ExoRipple { .. }
                 | Self::Vibration { .. }
                 | Self::DisplacementMap { .. }
                 | Self::Glitch { .. }
@@ -1274,6 +1275,18 @@ mod tests {
             &ripple.encoded()[..8],
             &[37.0, 0.25, 6.0, -2.0, 0.4, 0.6, 12.0, 0.0]
         );
+        let exo_ripple = VisualEffect::ExoRipple {
+            center: [12.0, -3.0],
+            wavelength: 82.7,
+            amplitude: 86.4,
+            speed: 281.6,
+            time: 1.5,
+        };
+        assert_eq!(
+            &exo_ripple.encoded()[..7],
+            &[52.0, 12.0, -3.0, 82.7, 86.4, 281.6, 1.5]
+        );
+        assert!(exo_ripple.requires_sequential_passes());
 
         let displacement = VisualEffect::DisplacementMap {
             intensity: 0.75,

@@ -1292,6 +1292,7 @@ impl LifecycleUi {
 
     pub(super) fn hide_all_windows(&self) {
         self.persist_visible_window_geometries();
+        crate::dialogs::hide_info_dialog();
         hide_window(&self.timeline);
         hide_window(&self.object_settings);
         hide_window(&self.easing);

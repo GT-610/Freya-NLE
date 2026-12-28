@@ -643,6 +643,16 @@ pub(super) fn apply_info_dialog_theme(preference_index: i32, dark: bool) {
     });
 }
 
+/// Hides the retained report window without dropping it from its slot, so the
+/// same window can be reused by the next report after a cancelled quit.
+pub(super) fn hide_info_dialog() {
+    INFO_DIALOG.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            let _ = window.hide();
+        }
+    });
+}
+
 /// Shows an informational dialog, used for reports the user may want to read.
 pub(super) fn show_info_dialog(title: &str, message: &str) {
     INFO_DIALOG.with(|slot| {
@@ -696,6 +706,13 @@ mod tests {
             let window = slot.borrow();
             let window = window.as_ref().expect("info dialog is still open");
             assert_eq!(window.global::<AppTheme>().get_preference_index(), 0);
+        });
+
+        hide_info_dialog();
+        INFO_DIALOG.with(|slot| {
+            let window = slot.borrow();
+            let window = window.as_ref().expect("hiding keeps the retained window");
+            assert!(!window.window().is_visible());
         });
     }
 }

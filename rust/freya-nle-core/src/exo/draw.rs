@@ -297,6 +297,10 @@ pub struct ScriptCurve {
     pub fps: f64,
     pub points: Arc<[serde_json::Value]>,
     pub(crate) expression: Option<crate::bake_plan::TimedExpression>,
+    /// Seconds added before sampling. Inherited group-control trackbars use the
+    /// control's clock while `obj.time` stays object-relative, so their curve
+    /// queries need `(target start - source start) / fps` here.
+    pub(crate) time_offset: f64,
 }
 
 impl ScriptCurve {
@@ -307,7 +311,11 @@ impl ScriptCurve {
 
     fn frame_at(&self, time_seconds: f64) -> Option<i32> {
         use crate::keyframe_document::point_frame;
-        if !time_seconds.is_finite() || !self.fps.is_finite() || self.fps <= 0.0 {
+        if !time_seconds.is_finite()
+            || !self.time_offset.is_finite()
+            || !self.fps.is_finite()
+            || self.fps <= 0.0
+        {
             return None;
         }
         // A held keyframe stops changing the input, not the expression clock.
@@ -319,9 +327,12 @@ impl ScriptCurve {
                 point_frame(self.points.last()?),
             )
         };
+        // The timed query starts from the target's clock; an inherited filter's
+        // trackbars live on the control's clock, so shift before converting.
+        let seconds = time_seconds + self.time_offset;
         // Even finite seconds may overflow when scaled by the frame rate.
         Some(
-            (time_seconds * self.fps)
+            (seconds * self.fps)
                 .round()
                 .max(f64::from(first))
                 .min(f64::from(last)) as i32,
@@ -6211,6 +6222,7 @@ mod tests {
                 super::ScriptCurve {
                     fps: 30.0,
                     expression: None,
+                    time_offset: 0.0,
                     points: points([
                         (0, 0.0, "linear"),
                         (30, 100.0, "linear"),
@@ -6251,6 +6263,7 @@ mod tests {
                 super::ScriptCurve {
                     fps: 30.0,
                     expression: None,
+                    time_offset: 0.0,
                     points: points([
                         (0, 0.0, "none"),
                         (30, 100.0, "linear"),

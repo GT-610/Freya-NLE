@@ -398,6 +398,8 @@ impl PreviewPlanner {
         for layer in planned_layers {
             let clear_below = layer.clip_type == "frame_buffer"
                 && effect_bool(&layer, "frame_buffer", "clearBelow");
+            let replace_below = layer.clip_type == "frame_buffer"
+                && effect_bool(&layer, "frame_buffer", "replaceBelow");
             let blend_mode = if clear_below {
                 BlendMode::Normal
             } else {
@@ -583,6 +585,12 @@ impl PreviewPlanner {
             } else {
                 None
             };
+            if replace_below {
+                // An imported filter-effect object filters the composition below it.
+                // Its frame buffer already captured those sources; do not also keep
+                // the original lower layers in this outer scene.
+                sources.retain(|source| source.timeline_layer >= layer.timeline_layer);
+            }
             let animation = layer.animation.and_then(|plan| {
                 let last = plan.scripts.last()?.effect_index();
                 let mut passes = 0;
@@ -1217,7 +1225,8 @@ fn layer_visual_effects(
                 wavelength: evaluated_effect_number(effect, "wavelength", 30.0),
                 amplitude: evaluated_effect_number(effect, "amplitude", 15.0),
                 speed: evaluated_effect_number(effect, "speed", 150.0),
-                time: relative_frame as f32 / fps.max(1.0) as f32,
+                time: evaluated_effect_number(effect, "time", relative_frame as f32)
+                    / fps.max(1.0) as f32,
             }),
             "vibration" => Some(VisualEffect::Vibration {
                 strength: [
@@ -1368,6 +1377,40 @@ mod tests {
         TimelineState::from_json(&bytes)
             .expect("preview fixture parses")
             .snapshot()
+    }
+
+    #[test]
+    fn replacement_frame_buffers_remove_replaced_lower_sources() {
+        for replace_below in [false, true] {
+            let document = document(json!({
+                "version": 3,
+                "scenes": [{"id": 1, "name": "Root", "duration": 30}],
+                "clips": [
+                    {"id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+                     "layer": 0, "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]},
+                    {"id": 2, "sceneId": 1, "type": "frame_buffer", "start": 0, "duration": 30,
+                     "layer": 1, "effects": [
+                         {"id": "frame_buffer", "params": {"replaceBelow": replace_below}},
+                         {"id": "monochrome", "params": {"strength": 100.0}}
+                     ]}
+                ]
+            }));
+            let mut planner = PreviewPlanner::new(&document, None);
+            let planned = planner.build(&document, 1, 0).expect("scene plans");
+            if replace_below {
+                assert_eq!(planned.scene.layers.len(), 1);
+                let PreviewContent::Scene { scene } = &planned.scene.layers[0].content else {
+                    panic!("replacement buffer should contain a captured scene");
+                };
+                assert_eq!(
+                    scene.layers.len(),
+                    1,
+                    "the captured lower source is preserved"
+                );
+            } else {
+                assert_eq!(planned.scene.layers.len(), 2);
+            }
+        }
     }
 
     #[test]

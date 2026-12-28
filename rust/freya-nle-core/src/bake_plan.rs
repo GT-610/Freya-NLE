@@ -1926,6 +1926,7 @@ impl BakePlan {
                 .iter()
                 .filter(|effect| effect.id == "exo_rotation")
             {
+                render_input.has_transform = 1;
                 render_input.rotation_x +=
                     value_as_f64(rotation.params.get("rotationX"), 0.0) as f32;
                 render_input.rotation_y +=
@@ -2019,6 +2020,11 @@ impl BakePlan {
                     } else {
                         source_clip.script_stack()
                     };
+                    let clock_offset = if self.fps > 0.0 {
+                        f64::from(clip.start_frame - source_clip.start_frame) / self.fps
+                    } else {
+                        0.0
+                    };
                     script_render_plan(
                         effect,
                         &ScriptPlanInputs {
@@ -2050,6 +2056,7 @@ impl BakePlan {
                                 source_clip_index,
                                 source_effect_index,
                                 &curves,
+                                clock_offset,
                             ),
                         },
                     )
@@ -2781,6 +2788,7 @@ fn script_curve(
         fps: source.fps,
         points,
         expression,
+        time_offset: 0.0,
     })
 }
 
@@ -2791,6 +2799,7 @@ fn script_curves(
     clip: usize,
     effect: usize,
     base: &Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
+    time_offset: f64,
 ) -> Arc<BTreeMap<String, crate::exo::ScriptCurve>> {
     let source = &plan.clips[clip].effects[effect];
     let mut curves = Arc::clone(base);
@@ -2799,7 +2808,8 @@ fn script_curves(
         .iter()
         .filter(|key| key.starts_with("track"))
     {
-        if let Some(curve) = script_curve(plan, clip, effect, source, key) {
+        if let Some(mut curve) = script_curve(plan, clip, effect, source, key) {
+            curve.time_offset = time_offset;
             Arc::make_mut(&mut curves).insert(format!("track.{key}"), curve);
         }
     }
@@ -3592,7 +3602,10 @@ fn evaluated_group_control(
         opacity: effect.float_or("opacity", 1.0, relative_frame),
         inherits_upper: effect.flag_or("inheritsUpper", true, relative_frame),
         group: clip.group,
-        same_group_only: effect.flag_or("sameGroupOnly", true, relative_frame),
+        // A saved native project without this parameter predates the checkbox; it
+        // used layer range alone, so absence keeps that legacy behaviour. Classic
+        // imports always write the checkbox value explicitly.
+        same_group_only: effect.flag_or("sameGroupOnly", false, relative_frame),
     })
 }
 
@@ -3697,6 +3710,12 @@ fn append_group_control_effects(
     ) {
         return;
     }
+    let mut next_index = effects
+        .iter()
+        .map(|effect| effect.effect_index.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .max(effects.len());
     for control in effective_group_controls(clip.layer, clip.group, group_controls) {
         let group_clip = &clips[control.clip_index];
         let relative_frame = current_frame.saturating_sub(group_clip.start_frame).max(0);
@@ -3712,11 +3731,12 @@ fn append_group_control_effects(
                 params.insert(name.clone(), source.value(name, relative_frame));
             }
             effects.push(EvaluatedEffect {
-                effect_index: effects.len(),
+                effect_index: next_index,
                 id: source.id.clone(),
                 params,
                 group_source: Some((control.clip_index, source_index)),
             });
+            next_index = next_index.saturating_add(1);
         }
     }
 }
@@ -6116,6 +6136,115 @@ mod tests {
         assert!((x(2) - 110.0).abs() < 1e-6, "same group is controlled");
         assert_eq!(x(3), 10.0, "another group is not controlled");
         assert_eq!(x(4), 10.0, "ungrouped objects are not controlled");
+    }
+
+    #[test]
+    fn exo_rotation_applies_without_any_transform_effect() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "exo_rotation", "known": true, "params": {"rotationZ": 90}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize rotation-only fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid rotation-only plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!((frame.layers[0].transform.rotation_z - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inherited_effect_indices_clear_disabled_original_indices() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "obj.ox = 30"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "transform", "known": true, "enabled": false,
+                     "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}},
+                    {"id": "monochrome", "known": true, "params": {"strength": 100}}
+                ]
+            }]
+        }))
+        .expect("serialize index fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid index plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .unwrap();
+        let indices: Vec<usize> = layer
+            .effects
+            .iter()
+            .map(|effect| effect.effect_index)
+            .collect();
+        assert_eq!(indices, [1, 2, 3]);
+        assert!(layer.effects.iter().any(|effect| effect.id == "monochrome"));
+        assert!(
+            layer
+                .effects
+                .iter()
+                .any(|effect| effect.id == "aviutl_anm_script" && effect.group_source.is_some())
+        );
+    }
+
+    #[test]
+    fn inherited_track_queries_use_the_control_relative_clock() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "startFrame": 0, "durationFrames": 90,
+                "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {
+                         "track0": 10,
+                         "scriptBody": "obj.ox = obj.getvalue('track.track0', obj.time)"
+                     },
+                     "keyframes": {"track0": [
+                         {"frame": 0, "value": 10},
+                         {"frame": 90, "value": 100}
+                     ]}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "startFrame": 30, "durationFrames": 60,
+                "type": "rect",
+                "effects": [
+                    {"id": "transform", "known": true, "params": {}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize inherited-clock fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid inherited-clock plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 45 });
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .unwrap();
+        assert!(
+            (layer.transform.x - 55.0).abs() < 1e-4,
+            "timed inherited track query should see the control-relative frame, got {}",
+            layer.transform.x
+        );
     }
 
     #[test]

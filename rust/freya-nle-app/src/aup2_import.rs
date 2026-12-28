@@ -509,7 +509,12 @@ fn filter_object_clip(
     notes: &mut Vec<String>,
 ) -> Option<ClipDocument> {
     let metadata = catalog.find("frame_buffer")?;
-    let buffer = effect_from(metadata);
+    let mut buffer = effect_from(metadata);
+    // A filter effect object filters the composition under it; the unfiltered
+    // lower layers must not be drawn again beside the result.
+    buffer
+        .params
+        .insert("replaceBelow".to_owned(), Value::Bool(true));
     let duration = object.duration();
     let mut effects = vec![buffer];
     for effect in object.effects.iter().skip(start) {

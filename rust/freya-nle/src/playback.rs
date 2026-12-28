@@ -507,10 +507,19 @@ impl TimelineWaveformRuntime {
         };
         if self.source_key.as_ref() != Some(&source_key) {
             self.cancel_pending();
+            let project_changed = self.source_key.as_ref().is_some_and(|old| {
+                old.source.project_instance_id != source_key.source.project_instance_id
+            });
             self.source_key = Some(source_key.clone());
             self.completed_key = None;
             self.settle_ticks = 0;
-            // Keep the previous peaks on screen while the document is still
+            if project_changed {
+                // Peak arrays are keyed by clip id and mean nothing in another
+                // project. Keep them only while editing within the same project.
+                self.peaks.clear();
+                clear_timeline_waveforms(timeline);
+            }
+            // Keep the previous peaks on screen while the same document is still
             // changing. They are replaced once a settled build finishes.
         } else {
             self.settle_ticks = self.settle_ticks.saturating_add(1);
@@ -799,9 +808,39 @@ fn apply_timeline_waveforms(timeline: &TimelineWindow, peaks: &HashMap<i32, Vec<
         let Some(waveform) = peaks.get(&clip.id) else {
             continue;
         };
-        if clip.waveform.row_count() != waveform.len() {
+        let displayed_matches = clip.waveform.row_count() == waveform.len()
+            && waveform
+                .iter()
+                .enumerate()
+                .all(|(index, value)| clip.waveform.row_data(index) == Some(*value));
+        if !displayed_matches {
             clip.waveform = ModelRc::new(VecModel::from(waveform.clone()));
             clips.set_row_data(index, clip);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TimelineClipData;
+
+    #[test]
+    fn applying_waveforms_replaces_same_length_rows_with_new_values() {
+        i_slint_backend_testing::init_no_event_loop();
+        let timeline = TimelineWindow::new().expect("timeline window");
+        let new_waveform = vec![0.3_f32, 0.4, 0.5];
+        timeline.set_clips(ModelRc::new(VecModel::from(vec![TimelineClipData {
+            id: 1,
+            waveform: ModelRc::new(VecModel::from(vec![0.1_f32, 0.2, 0.3])),
+            ..Default::default()
+        }])));
+        apply_timeline_waveforms(&timeline, &HashMap::from([(1, new_waveform.clone())]));
+        let clips = timeline.get_clips();
+        let row = clips.row_data(0).expect("clip row");
+        assert_eq!(row.waveform.row_count(), new_waveform.len());
+        for (index, value) in new_waveform.into_iter().enumerate() {
+            assert_eq!(row.waveform.row_data(index), Some(value));
         }
     }
 }

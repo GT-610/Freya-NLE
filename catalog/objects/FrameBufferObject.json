@@ -3,7 +3,8 @@
     "name": "フレームバッファ",
     "builtin": true,
     "params": {
-        "clearBelow": false
+        "clearBelow": false,
+        "replaceBelow": false
     },
     "ui": {
         "controls": [
@@ -11,6 +12,11 @@
                 "param": "clearBelow",
                 "label": "下位レイヤーをクリア",
                 "type": "bool"
+            },
+            {
+                "type": "bool",
+                "param": "replaceBelow",
+                "label": "下位のレイヤーを置き換える"
             }
         ]
     },

@@ -45,6 +45,14 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Review fixes for the ExEdit work: imported standalone filter objects mark their frame
+  buffers as replacements so the unfiltered lower sources are not drawn a second time;
+  `exo_rotation` works without a separate transform; inherited effect indices clear
+  disabled originals; inherited track queries use the control-relative clock; absent
+  `sameGroupOnly` keeps the legacy layer-range behavior; shadow strength uses percent
+  units; Chinese 反転 flag aliases work; ripple is a sequential pass with the node's
+  clock; the import report closes with the app; waveform rows compare values and are
+  cleared when the project instance changes.
 - Preferences now has an AviUtl compatibility section with a folder picker for an
   installed AviUtl package. The classic ExEdit script bodies (exedit.anm and the
   script folder) are read from that folder by the next import; there was previously

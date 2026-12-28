@@ -324,7 +324,11 @@ fn translate_object(
         && filter_mapping(first.display_name()).is_some()
         && let Some(buffer) = catalog.find("frame_buffer")
     {
-        let mut effects = vec![effect_from_metadata(buffer)];
+        let mut buffer_effect = effect_from_metadata(buffer);
+        buffer_effect
+            .params
+            .insert("replaceBelow".to_owned(), Value::Bool(true));
+        let mut effects = vec![buffer_effect];
         let effect_end = drawing_index(&object.filters).unwrap_or(object.filters.len());
         for filter in object.filters.iter().take(effect_end) {
             effects.push(translate_filter(filter, catalog, report, &context));
@@ -353,7 +357,11 @@ fn translate_object(
         && let Some(transform) = basic_filter_transform(first, catalog, &context)
         && let Some(buffer) = catalog.find("frame_buffer")
     {
-        let mut effects = vec![effect_from_metadata(buffer), transform];
+        let mut buffer_effect = effect_from_metadata(buffer);
+        buffer_effect
+            .params
+            .insert("replaceBelow".to_owned(), Value::Bool(true));
+        let mut effects = vec![buffer_effect, transform];
         let effect_end = drawing_index(&object.filters).unwrap_or(object.filters.len());
         let internal = |filter: &ExoFilter| {
             matches!(
@@ -2206,39 +2214,56 @@ mod tests {
         assert_eq!(effect.params["x"], Value::from(12.0));
         assert_eq!(effect.params["y"], Value::from(-8.0));
         assert_eq!(effect.params["radius"], Value::from(5.0));
-        assert_ne!(effect.params["opacity"], Value::from(100.0));
+        assert_eq!(effect.params["opacity"], Value::from(40.0));
     }
 
     #[test]
     fn exedit_invert_maps_its_five_flags_to_the_existing_inverter() {
         let (catalog, _) = EffectCatalog::load();
-        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
-                    [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
-                    [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
-                    [0.1]\r\n_name=反転\r\n左右反転=1\r\n上下反転=1\r\n輝度反転=1\r\n色相反転=0\r\n透明度反転=1\r\n\
-                    [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n";
-        let file = ExoFile::parse(data.as_bytes()).expect("invert object");
-        let outcome = plan_import(
-            &file,
-            &scene(),
-            &empty_project(),
-            &catalog,
-            1,
-            ImportPlacement::default(),
-        );
-        let effect = outcome.clips[0]
-            .effects
-            .iter()
-            .find(|effect| effect.id == "aviutl_invert")
-            .expect("invert filter");
-        for (param, expected) in [
-            ("flipX", true),
-            ("flipY", true),
-            ("luma", true),
-            ("chroma", false),
-            ("alpha", true),
+        for (name, flags) in [
+            (
+                "反転",
+                "左右反転=1\r\n上下反転=1\r\n輝度反転=1\r\n色相反転=0\r\n透明度反転=1\r\n",
+            ),
+            (
+                "翻转",
+                "左右翻转=1\r\n上下翻转=1\r\n亮度反转=1\r\n色相反转=0\r\n透明度反转=1\r\n",
+            ),
         ] {
-            assert_eq!(effect.params[param], Value::Bool(expected), "{param}");
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                 [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                 [0.1]\r\n_name={name}\r\n{flags}\
+                 [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("invert object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            let effect = outcome.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.id == "aviutl_invert")
+                .expect("invert filter");
+            for (param, expected) in [
+                ("flipX", true),
+                ("flipY", true),
+                ("luma", true),
+                ("chroma", false),
+                ("alpha", true),
+            ] {
+                assert_eq!(
+                    effect.params[param],
+                    Value::Bool(expected),
+                    "{name}: {param}"
+                );
+            }
         }
     }
 
@@ -2335,6 +2360,7 @@ mod tests {
         assert_eq!(clip.clip_type, "frame_buffer");
         let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["frame_buffer", "exo_zoom"]);
+        assert_eq!(clip.effects[0].params["replaceBelow"], Value::Bool(true));
         assert_eq!(clip.effects[1].params["x"], Value::from(120.0));
         assert_eq!(clip.effects[1].params["y"], Value::from(100.0));
     }
@@ -2357,6 +2383,7 @@ mod tests {
         assert_eq!(clip.clip_type, "frame_buffer");
         let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["frame_buffer", "transform"]);
+        assert_eq!(clip.effects[0].params["replaceBelow"], Value::Bool(true));
         assert_eq!(clip.effects[1].params["x"], Value::from(58.0));
         assert_eq!(clip.effects[1].params["y"], Value::from(-58.0));
     }
@@ -2380,6 +2407,7 @@ mod tests {
         let clip = &outcome.clips[0];
         assert_eq!(clip.clip_type, "frame_buffer");
         assert_eq!(clip.effects[0].id, "frame_buffer");
+        assert_eq!(clip.effects[0].params["replaceBelow"], Value::Bool(true));
         assert_eq!(clip.effects[1].id, "radial_blur");
         assert!(clip.effects[1].enabled);
     }
