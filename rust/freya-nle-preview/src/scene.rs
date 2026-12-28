@@ -1470,6 +1470,7 @@ mod tests {
                 effect_index: 0,
                 id: "not.a.real.effect".to_owned(),
                 params: BTreeMap::new(),
+                group_source: None,
             }],
             0,
             60,
@@ -1490,6 +1491,7 @@ mod tests {
                     effect_index: index,
                     id: id.to_owned(),
                     params: BTreeMap::new(),
+                    group_source: None,
                 })
                 .collect::<Vec<_>>(),
             0,
@@ -1517,6 +1519,7 @@ mod tests {
                     effect_index: 0,
                     id: id.clone(),
                     params: params.clone(),
+                    group_source: None,
                 }],
                 12,
                 120,

@@ -235,6 +235,10 @@ pub struct EvaluatedEffect {
     pub effect_index: usize,
     pub id: String,
     pub params: BTreeMap<String, Value>,
+    /// When this effect is a filter inherited from an active グループ制御, the
+    /// owning clip index and the effect's index in that clip. `effect_index` is
+    /// then only the merge position in the target's effect list.
+    pub group_source: Option<(usize, usize)>,
 }
 
 /// Kind of media source attached to a render layer.
@@ -1023,6 +1027,7 @@ struct CachedClip {
 
 #[derive(Debug, Clone, Copy)]
 struct EvaluatedGroupControl {
+    clip_index: usize,
     layer: i32,
     layer_count: i32,
     x: f64,
@@ -1721,7 +1726,7 @@ impl BakePlan {
             .filter_map(|&index| {
                 let clip = &self.clips[index];
                 (clip.start_frame <= key.current_frame && key.current_frame < clip.end_frame)
-                    .then(|| evaluated_group_control(clip, key.current_frame))
+                    .then(|| evaluated_group_control(index, clip, key.current_frame))
                     .flatten()
             })
             .collect::<Vec<_>>();
@@ -1894,8 +1899,16 @@ impl BakePlan {
                     effect_index,
                     id: effect.id.clone(),
                     params: evaluated_params,
+                    group_source: None,
                 });
             }
+            append_group_control_effects(
+                &mut evaluated_effects,
+                clip,
+                &group_controls,
+                &self.clips,
+                key.current_frame,
+            );
             let render = bake_render(render_input);
             if clip.start_frame <= key.current_frame && key.current_frame < clip.end_frame {
                 let mut transform = EvaluatedTransform {
@@ -1957,17 +1970,37 @@ impl BakePlan {
                 // group transforms and layer offsets change the composite.
                 let standard = transform;
                 let make_script = |effect: &EvaluatedEffect| {
+                    // A filter inherited from a group control keeps that control's
+                    // filter stack and its own trackbars. The target still supplies
+                    // layer, object id and time: one group animation runs once per
+                    // target object, which is what seeded effects such as 点滅 use.
+                    let (source_clip_index, source_effect_index) =
+                        effect.group_source.unwrap_or((index, effect.effect_index));
+                    let source_clip = &self.clips[source_clip_index];
+                    let source_frame = key
+                        .current_frame
+                        .saturating_sub(source_clip.start_frame)
+                        .max(0);
+                    let script_stack = if source_clip_index == index {
+                        Arc::clone(&stack)
+                    } else {
+                        source_clip.script_stack()
+                    };
                     script_render_plan(
                         effect,
                         &ScriptPlanInputs {
-                            stack: Arc::clone(&stack),
+                            stack: reindexed_group_stack(
+                                script_stack,
+                                source_effect_index,
+                                effect.effect_index,
+                            ),
                             layers: ScriptLayers {
                                 scene: self.timed_scene(),
                                 start: clip.start_frame,
                             },
                             track_modes: script_track_modes(
-                                &clip.effects[effect.effect_index],
-                                relative_frame,
+                                &source_clip.effects[source_effect_index],
+                                source_frame,
                             ),
                             saving: self.saving,
                             layer: clip.layer,
@@ -1979,7 +2012,12 @@ impl BakePlan {
                             transform: standard,
                             camera: script_camera_at(camera_targets, clip.layer, &camera),
                             filter_object: clip.clip_type == "frame_buffer",
-                            base_curve: script_curves(self, index, effect.effect_index, &curves),
+                            base_curve: script_curves(
+                                self,
+                                source_clip_index,
+                                source_effect_index,
+                                &curves,
+                            ),
                         },
                     )
                 };
@@ -3069,6 +3107,7 @@ fn animation_draw_passes(
                 ("first".into(), Value::from(index == 0)),
                 ("last".into(), Value::from(index + 1 == output.draws.len())),
             ]),
+            group_source: None,
         });
     }
     Some(passes)
@@ -3204,6 +3243,7 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
         effect_index,
         id: id.into(),
         params,
+        group_source: None,
     }
 }
 
@@ -3279,6 +3319,35 @@ struct ScriptPlanInputs {
     base_curve: Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
     /// The clip is a frame-buffer filter object.
     filter_object: bool,
+}
+
+/// A group control's script keeps its source filter stack, but its `effect_index`
+/// is the merge position in the target's layer effect list (which is what the
+/// preview uses to place script-generated passes). Copy the source stack positions
+/// to that index so neighbour queries still name the right filters.
+fn reindexed_group_stack(
+    mut stack: Arc<crate::exo::ScriptStack>,
+    source_index: usize,
+    render_index: usize,
+) -> Arc<crate::exo::ScriptStack> {
+    if source_index == render_index {
+        return stack;
+    }
+    let Some(position) = stack.positions.get(source_index).copied() else {
+        return stack;
+    };
+    let mut next = crate::exo::ScriptStack {
+        names: stack.names.clone(),
+        enabled: stack.enabled.clone(),
+        positions: stack.positions.clone(),
+        midpoints: Arc::clone(&stack.midpoints),
+    };
+    if next.positions.len() <= render_index {
+        next.positions.resize(render_index + 1, 0);
+    }
+    next.positions[render_index] = position;
+    stack = Arc::new(next);
+    stack
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -3440,7 +3509,11 @@ fn procedural_object_render_plan(
     }
 }
 
-fn evaluated_group_control(clip: &CachedClip, current_frame: i32) -> Option<EvaluatedGroupControl> {
+fn evaluated_group_control(
+    clip_index: usize,
+    clip: &CachedClip,
+    current_frame: i32,
+) -> Option<EvaluatedGroupControl> {
     if clip.clip_type != "GroupControl" {
         return None;
     }
@@ -3450,6 +3523,7 @@ fn evaluated_group_control(clip: &CachedClip, current_frame: i32) -> Option<Eval
         .iter()
         .find(|effect| effect.enabled && effect.id == "GroupControl")?;
     Some(EvaluatedGroupControl {
+        clip_index,
         layer: clip.layer,
         layer_count: effect
             .float_or("layerCount", 1.0, relative_frame)
@@ -3549,6 +3623,51 @@ fn is_control_object(clip_type: &str) -> bool {
         clip_type,
         "camera" | "camera_control" | "GroupControl" | "frame_buffer"
     )
+}
+
+/// Active group controls also carry filters, and ExEdit applies them to every
+/// object in their layer range (not only the transform fields). Merge those
+/// filters into the target's evaluated stack for this frame.
+fn append_group_control_effects(
+    effects: &mut Vec<EvaluatedEffect>,
+    clip: &CachedClip,
+    group_controls: &[EvaluatedGroupControl],
+    clips: &[CachedClip],
+    current_frame: i32,
+) {
+    if matches!(
+        clip.clip_type.as_str(),
+        "GroupControl" | "camera_control" | "camera"
+    ) {
+        return;
+    }
+    for control in group_controls {
+        if !(control.layer < clip.layer
+            && clip.layer <= control.layer.saturating_add(control.layer_count))
+        {
+            continue;
+        }
+        let group_clip = &clips[control.clip_index];
+        let relative_frame = current_frame.saturating_sub(group_clip.start_frame).max(0);
+        for (source_index, source) in group_clip.effects.iter().enumerate() {
+            if !source.enabled
+                || !source.known
+                || matches!(source.id.as_str(), "GroupControl" | "transform")
+            {
+                continue;
+            }
+            let mut params = BTreeMap::new();
+            for name in &source.all_keys {
+                params.insert(name.clone(), source.value(name, relative_frame));
+            }
+            effects.push(EvaluatedEffect {
+                effect_index: effects.len(),
+                id: source.id.clone(),
+                params,
+                group_source: Some((control.clip_index, source_index)),
+            });
+        }
+    }
 }
 
 fn apply_group_controls(
@@ -5739,6 +5858,89 @@ mod tests {
         assert_eq!(outside_range.transform.x, 10.0);
         assert_eq!(outside_range.transform.rotation_z, 0.0);
         assert!((outside_range.transform.opacity - 0.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn group_control_filters_are_applied_to_each_covered_layer() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1,
+                "layer": 1,
+                "durationFrames": 30,
+                "type": "GroupControl",
+                "effects": [{
+                    "id": "aviutl_anm_script",
+                    "known": true,
+                    "params": {"scriptBody": "obj.ox = 30"}
+                }, {
+                    "id": "exo_color_shift",
+                    "known": true,
+                    "params": {"width": 10, "angle": 0, "strength": 100, "shiftType": 0}
+                }, {
+                    "id": "GroupControl",
+                    "known": true,
+                    "params": {"layerCount": 1}
+                }]
+            }, {
+                "id": 2,
+                "layer": 2,
+                "durationFrames": 30,
+                "type": "rect",
+                "effects": [{
+                    "id": "transform",
+                    "known": true,
+                    "params": {"x": 10}
+                }, {
+                    "id": "rect",
+                    "known": true,
+                    "params": {"sizeW": 20, "sizeH": 20}
+                }]
+            }, {
+                "id": 3,
+                "layer": 3,
+                "durationFrames": 30,
+                "type": "rect",
+                "effects": [{
+                    "id": "transform",
+                    "known": true,
+                    "params": {"x": 10}
+                }, {
+                    "id": "rect",
+                    "known": true,
+                    "params": {"sizeW": 20, "sizeH": 20}
+                }]
+            }]
+        }))
+        .expect("serialize group-filter fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid group-filter plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let controlled = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .expect("controlled layer");
+        assert!((controlled.transform.x - 40.0).abs() < 1e-6);
+        assert!(
+            controlled
+                .effects
+                .iter()
+                .any(|effect| effect.id == "exo_color_shift" && effect.group_source.is_some())
+        );
+        let outside = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 3)
+            .expect("outside layer");
+        assert_eq!(outside.transform.x, 10.0);
+        assert!(
+            outside
+                .effects
+                .iter()
+                .all(|effect| effect.id != "exo_color_shift")
+        );
     }
 
     #[test]

@@ -49,6 +49,11 @@ All notable changes to Freya NLE are documented in this file.
   installed AviUtl package. The classic ExEdit script bodies (exedit.anm and the
   script folder) are read from that folder by the next import; there was previously
   no way to configure the package root without editing settings.json by hand.
+- A グループ制御's extra filters now reach the layers it controls: each frame, active
+  group controls' colour shift, fade, blur and animation scripts are merged into every
+  covered layer's effect stack. Group scripts keep the control's own trackbars and
+  filter stack while running with the target's object identity and time. This closes
+  the last gap that kept the imported sample's 61 animation scripts from animating.
 - Classic AviUtl imports translate グループ制御 objects into GroupControl clips. The
   対象レイヤー数 comes from an object file's `range=` or the first little-endian i32
   of the project's filter extension block; X/Y/Z, scale and the three rotations keep
