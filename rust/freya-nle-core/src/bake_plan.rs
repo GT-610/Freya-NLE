@@ -1038,6 +1038,9 @@ struct EvaluatedGroupControl {
     rotation_y: f64,
     rotation_z: f64,
     opacity: f32,
+    /// ExEdit's 上位グループ制御の影響を受ける checkbox. When off, this control
+    /// blocks group controls above it for the layers it covers.
+    inherits_upper: bool,
 }
 
 impl CachedClip {
@@ -3537,6 +3540,7 @@ fn evaluated_group_control(
         rotation_y: f64::from(effect.float_or("rotationY", 0.0, relative_frame)),
         rotation_z: f64::from(effect.float_or("rotationZ", 0.0, relative_frame)),
         opacity: effect.float_or("opacity", 1.0, relative_frame),
+        inherits_upper: effect.flag_or("inheritsUpper", true, relative_frame),
     })
 }
 
@@ -3641,12 +3645,7 @@ fn append_group_control_effects(
     ) {
         return;
     }
-    for control in group_controls {
-        if !(control.layer < clip.layer
-            && clip.layer <= control.layer.saturating_add(control.layer_count))
-        {
-            continue;
-        }
+    for control in effective_group_controls(clip.layer, group_controls) {
         let group_clip = &clips[control.clip_index];
         let relative_frame = current_frame.saturating_sub(group_clip.start_frame).max(0);
         for (source_index, source) in group_clip.effects.iter().enumerate() {
@@ -3670,17 +3669,32 @@ fn append_group_control_effects(
     }
 }
 
+/// Group controls that actually reach a layer, after the inheritance barrier:
+/// a control with 上位グループ制御の影響を受ける off stops every control above
+/// it from affecting the layers it covers. The list is already ordered by layer.
+fn effective_group_controls(
+    layer: i32,
+    controls: &[EvaluatedGroupControl],
+) -> Vec<&EvaluatedGroupControl> {
+    let mut active = Vec::new();
+    for control in controls {
+        if control.layer >= layer || layer > control.layer.saturating_add(control.layer_count) {
+            continue;
+        }
+        if !control.inherits_upper {
+            active.clear();
+        }
+        active.push(control);
+    }
+    active
+}
+
 fn apply_group_controls(
     transform: &mut EvaluatedTransform,
     layer: i32,
     controls: &[EvaluatedGroupControl],
 ) -> [f64; 16] {
-    let active = controls
-        .iter()
-        .filter(|control| {
-            control.layer < layer && layer <= control.layer.saturating_add(control.layer_count)
-        })
-        .collect::<Vec<_>>();
+    let active = effective_group_controls(layer, controls);
     if active.is_empty() {
         return identity_matrix();
     }
@@ -5941,6 +5955,42 @@ mod tests {
                 .iter()
                 .all(|effect| effect.id != "exo_color_shift")
         );
+    }
+
+    #[test]
+    fn a_group_control_can_block_group_controls_above_it() {
+        for (inherits, expected_x) in [(false, 10.0), (true, 110.0)] {
+            let input = serde_json::to_vec(&json!({
+                "fps": 30.0,
+                "clips": [{
+                    "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                    "effects": [{"id": "GroupControl", "known": true, "params": {
+                        "layerCount": 2, "x": 100, "inheritsUpper": true
+                    }}]
+                }, {
+                    "id": 2, "layer": 2, "durationFrames": 30, "type": "GroupControl",
+                    "effects": [{"id": "GroupControl", "known": true, "params": {
+                        "layerCount": 1, "x": 0, "inheritsUpper": inherits
+                    }}]
+                }, {
+                    "id": 3, "layer": 3, "durationFrames": 30, "type": "rect",
+                    "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                        {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+                }]
+            }))
+            .expect("serialize inheritance fixture");
+            let mut plan = BakePlan::parse(&input).expect("valid inheritance plan");
+            let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+            let layer = frame
+                .layers
+                .iter()
+                .find(|layer| layer.clip_id == 3)
+                .unwrap();
+            assert!(
+                (layer.transform.x - expected_x).abs() < 1e-6,
+                "inherits {inherits}"
+            );
+        }
     }
 
     #[test]

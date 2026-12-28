@@ -656,6 +656,11 @@ fn build_group_control_effect(
     effect
         .params
         .insert("layerCount".to_owned(), Value::from(range));
+    if let Some(inherits) = filter.named_flag("上位グループ制御の影響を受ける") {
+        effect
+            .params
+            .insert("inheritsUpper".to_owned(), Value::Bool(inherits));
+    }
     capture_source_entries(&mut effect, filter);
     effect.enabled = !filter.is_disabled();
     apply_metadata_defaults(&mut effect, metadata);

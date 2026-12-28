@@ -11,7 +11,8 @@
         "rotationX": 0,
         "rotationY": 0,
         "rotationZ": 0,
-        "opacity": 1.0
+        "opacity": 1.0,
+        "inheritsUpper": true
     },
     "ui": {
         "group": "object",
@@ -79,6 +80,11 @@
                 "min": 0,
                 "max": 1,
                 "step": 0.01
+            },
+            {
+                "type": "bool",
+                "param": "inheritsUpper",
+                "label": "上位グループ制御の影響を受ける"
             }
         ]
     },
