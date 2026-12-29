@@ -107,6 +107,9 @@ pub(super) struct TimelineWaveformRuntime {
 /// that is cancelled before it can finish.
 const WAVEFORM_SETTLE_TICKS: u8 = 6;
 
+/// Upper bound on remembered omission messages for preview-log deduplication.
+const MAX_LOGGED_PREVIEW_OMISSIONS: usize = 64;
+
 impl PreviewRuntime {
     pub(super) fn new(surface: PreviewSurface) -> Self {
         Self {
@@ -155,6 +158,19 @@ impl PreviewRuntime {
         };
         let Some(workspace) = model.current_workspace() else {
             return false;
+        };
+        // Drain a completed same-project frame before a new revision can
+        // invalidate the request it belongs to. This preserves the previous
+        // frame for one tick across continuous edits; a different project must
+        // not reuse anything from the old decoder state.
+        let same_project = self
+            .source_key
+            .as_ref()
+            .is_some_and(|key| key.project_instance_id == project_instance_id);
+        let completed_before_edit = if same_project {
+            self.decoder.poll()
+        } else {
+            None
         };
         let source_key = PreviewSourceKey {
             project_instance_id,
@@ -232,7 +248,11 @@ impl PreviewRuntime {
                     self.logged_omissions.clear();
                 }
                 for omission in &planned.omitted_animation {
-                    if self.logged_omissions.insert(omission.clone()) {
+                    if !self.logged_omissions.contains(omission) {
+                        if self.logged_omissions.len() >= MAX_LOGGED_PREVIEW_OMISSIONS {
+                            self.logged_omissions.clear();
+                        }
+                        self.logged_omissions.insert(omission.clone());
                         log::warn!(target: "preview", "Preview planning omission: {omission}");
                     }
                 }
@@ -247,7 +267,7 @@ impl PreviewRuntime {
             }
             self.requested_frame = Some(frame_key);
         }
-        let Some(batch) = self.decoder.poll() else {
+        let Some(batch) = completed_before_edit.or_else(|| self.decoder.poll()) else {
             return false;
         };
         for error in &batch.errors {

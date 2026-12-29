@@ -45,6 +45,9 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Audio-only group targets no longer run visual animation scripts, and the live
+  preview drains a completed same-project frame before an edit invalidates pending
+  work. The preview omission log dedupe set is bounded.
 - A normal-return animation script whose transform is rejected as non-finite now
   records the same omission as other script failures. Preview omission logs are
   deduplicated for the current source revision and scene.

@@ -3600,6 +3600,29 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_frame_can_be_drained_before_an_edit_invalidates_pending_work() {
+        let (ready, received) = std::sync::mpsc::channel();
+        let mut preview = MediaPreview::new(Arc::new(move || {
+            let _ = ready.send(());
+        }));
+        let scene = empty_scene();
+        preview.request_fresh(scene.clone());
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let completed = preview.generation;
+        assert_eq!(
+            preview.poll().expect("completed frame").generation,
+            completed
+        );
+
+        preview.invalidate_pending();
+        preview.request_fresh(scene);
+        assert!(!preview.accepts_completed_generation(completed));
+        assert!(preview.accepts_completed_generation(preview.generation));
+    }
+
+    #[test]
     fn reset_rejects_results_from_the_previous_preview_source() {
         let mut preview = MediaPreview::new(Arc::new(|| {}));
         let scene = PreviewScene {

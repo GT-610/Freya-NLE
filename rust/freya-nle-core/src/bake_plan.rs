@@ -1976,8 +1976,9 @@ impl BakePlan {
                 // A group control's filters run once per covered target through
                 // `group_source`; running the same animation on the control clip
                 // itself would preview nothing and spend its scripts twice.
-                let animate =
-                    clip.clip_type != "GroupControl" && runnable("aviutl_anm_script").is_some();
+                let animate = clip.clip_type != "GroupControl"
+                    && clip.clip_type != "audio"
+                    && runnable("aviutl_anm_script").is_some();
                 let custom =
                     runnable("aviutl_script").filter(|_| clip.clip_type == "aviutl_script");
                 let stack = std::cell::LazyCell::new(|| clip.script_stack());
@@ -6496,6 +6497,34 @@ mod tests {
                 .omitted_animation
                 .iter()
                 .any(|reason| reason.contains("non-finite transform")),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn audio_only_group_targets_do_not_evaluate_visual_animations() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "obj.ry = 1e100"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "audio",
+                "effects": [{"id": "audio", "known": true, "params": {}}]
+            }]
+        }))
+        .expect("serialize audio-group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid audio-group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame.omitted_animation.is_empty(),
             "{:?}",
             frame.omitted_animation
         );
