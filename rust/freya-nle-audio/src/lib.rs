@@ -65,10 +65,29 @@ struct DecodedTrack {
     samples: Vec<f32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AudioFileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn audio_file_stamp(path: &Path) -> Option<AudioFileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(AudioFileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+struct CachedAudioDecoder {
+    decoder: AudioDecoder,
+    stamp: Option<AudioFileStamp>,
+}
+
 /// Reuses per-source FFmpeg decoders while producing independently owned mix blocks.
 #[derive(Default)]
 pub struct TimelineAudioMixer {
-    decoders: HashMap<PathBuf, AudioDecoder>,
+    decoders: HashMap<PathBuf, CachedAudioDecoder>,
     plugin_chains: HashMap<(Option<u64>, i32), AudioPluginChain>,
     noted_rate_limits: HashSet<(Option<u64>, i32)>,
 }
@@ -372,21 +391,24 @@ impl TimelineAudioMixer {
         path: &Path,
         sample_rate: u32,
     ) -> Result<&mut AudioDecoder, freya_nle_media::MediaError> {
-        let replace = self
-            .decoders
-            .get(path)
-            .is_some_and(|decoder| decoder.sample_rate() != sample_rate);
+        let stamp = audio_file_stamp(path);
+        let replace = self.decoders.get(path).is_some_and(|cached| {
+            cached.decoder.sample_rate() != sample_rate
+                || matches!((cached.stamp, stamp), (Some(cached), Some(current)) if cached != current)
+        });
         if replace {
             self.decoders.remove(path);
         }
         if !self.decoders.contains_key(path) {
+            let decoder = AudioDecoder::open(path, sample_rate)?;
             self.decoders
-                .insert(path.to_path_buf(), AudioDecoder::open(path, sample_rate)?);
+                .insert(path.to_path_buf(), CachedAudioDecoder { decoder, stamp });
         }
-        Ok(self
+        Ok(&mut self
             .decoders
             .get_mut(path)
-            .expect("audio decoder was inserted above"))
+            .expect("audio decoder was inserted above")
+            .decoder)
     }
 }
 
@@ -766,6 +788,72 @@ mod tests {
             file.write_all(&value.to_le_bytes()).unwrap();
         }
         sample_count
+    }
+
+    fn write_constant_wav(path: &Path, sample_count: u32, value: i16) {
+        use std::io::Write;
+        let bytes = sample_count * 2;
+        let mut file = std::fs::File::create(path).expect("constant fixture creates");
+        file.write_all(b"RIFF").unwrap();
+        file.write_all(&(36 + bytes).to_le_bytes()).unwrap();
+        file.write_all(b"WAVEfmt ").unwrap();
+        file.write_all(&16_u32.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&1_u16.to_le_bytes()).unwrap();
+        file.write_all(&48_000_u32.to_le_bytes()).unwrap();
+        file.write_all(&96_000_u32.to_le_bytes()).unwrap();
+        file.write_all(&2_u16.to_le_bytes()).unwrap();
+        file.write_all(&16_u16.to_le_bytes()).unwrap();
+        file.write_all(b"data").unwrap();
+        file.write_all(&bytes.to_le_bytes()).unwrap();
+        for _ in 0..sample_count {
+            file.write_all(&value.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn replacing_an_audio_file_at_the_same_path_reopens_the_mixer_decoder() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "freya-audio-replace-{}-{nonce}.wav",
+            std::process::id()
+        ));
+        write_constant_wav(&path, 4800, 8192);
+        let mut layer = plan(13);
+        layer.source_start_time = 0.0;
+        layer.playback_speed = 1.0;
+        let source = TimelineAudioSource {
+            path: path.clone(),
+            plan: layer,
+        };
+        let mix = |mixer: &mut TimelineAudioMixer| {
+            mixer
+                .mix_frame_with_sample_count_and_plugin_block_size(
+                    0,
+                    60.0,
+                    48_000,
+                    800,
+                    DEFAULT_PLUGIN_BLOCK_SIZE,
+                    std::slice::from_ref(&source),
+                )
+                .expect("the valid frame mixes")
+        };
+
+        let mut mixer = TimelineAudioMixer::default();
+        let first = mix(&mut mixer);
+        assert!(first.samples[0] > 0.1, "first file must be audible");
+        write_constant_wav(&path, 4801, 0);
+        let second = mix(&mut mixer);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert!(
+            second.samples[0].abs() < 1.0e-6,
+            "the replacement silent file must replace cached samples"
+        );
+        drop(mixer);
+        std::fs::remove_file(&path).expect("audio fixture removes");
     }
 
     #[test]

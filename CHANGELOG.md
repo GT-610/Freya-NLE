@@ -45,6 +45,9 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Timeline audio decoders now carry the source file's modified time and length;
+  replacing an audio file at the same path reopens the decoder and updates script
+  audio on the next preview mix while ordinary edits keep the warm decoder.
 - Audio-only group targets no longer run visual animation scripts, and the live
   preview drains a completed same-project frame before an edit invalidates pending
   work. The preview omission log dedupe set is bounded.
