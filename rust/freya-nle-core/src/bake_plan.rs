@@ -1923,21 +1923,6 @@ impl BakePlan {
                 &self.clips,
                 key.current_frame,
             );
-            // ExEdit's basic-effect 回転 filter adds to the object's rotation rather
-            // than replacing its whole transform. It may arrive directly or through a
-            // group control; both are already evaluated in `evaluated_effects`.
-            for rotation in evaluated_effects
-                .iter()
-                .filter(|effect| effect.id == "exo_rotation")
-            {
-                render_input.has_transform = 1;
-                render_input.rotation_x +=
-                    value_as_f64(rotation.params.get("rotationX"), 0.0) as f32;
-                render_input.rotation_y +=
-                    value_as_f64(rotation.params.get("rotationY"), 0.0) as f32;
-                render_input.rotation_z +=
-                    value_as_f64(rotation.params.get("rotationZ"), 0.0) as f32;
-            }
             let render = bake_render(render_input);
             if clip.start_frame <= key.current_frame && key.current_frame < clip.end_frame {
                 let mut transform = EvaluatedTransform {
@@ -1954,15 +1939,6 @@ impl BakePlan {
                     pivot_y: render_input.pivot_y,
                     pivot_z: render_input.pivot_z,
                 };
-                for zoom in evaluated_effects
-                    .iter()
-                    .filter(|effect| effect.id == "exo_zoom")
-                {
-                    let base = value_as_f64(zoom.params.get("zoom"), 100.0) / 100.0;
-                    let scale_x = base * value_as_f64(zoom.params.get("x"), 100.0) / 100.0;
-                    let scale_y = base * value_as_f64(zoom.params.get("y"), 100.0) / 100.0;
-                    scale_transform_xy(&mut transform, scale_x as f32, scale_y as f32);
-                }
                 let media = media_playback_plan(
                     &clip.clip_type,
                     relative_frame,
@@ -1997,7 +1973,11 @@ impl BakePlan {
                                 .is_some_and(|body| !body.is_empty())
                     })
                 };
-                let animate = runnable("aviutl_anm_script").is_some();
+                // A group control's filters run once per covered target through
+                // `group_source`; running the same animation on the control clip
+                // itself would preview nothing and spend its scripts twice.
+                let animate =
+                    clip.clip_type != "GroupControl" && runnable("aviutl_anm_script").is_some();
                 let custom =
                     runnable("aviutl_script").filter(|_| clip.clip_type == "aviutl_script");
                 let stack = std::cell::LazyCell::new(|| clip.script_stack());
@@ -2006,7 +1986,33 @@ impl BakePlan {
                 });
                 // Both script kinds see standard drawing, before animation,
                 // group transforms and layer offsets change the composite.
+                // `standard` is also the untimed base for `getvalue`; keep the
+                // basic-effect contributions below that snapshot so timed and
+                // untimed queries describe the same evaluation stage.
                 let standard = transform;
+                for zoom in evaluated_effects
+                    .iter()
+                    .filter(|effect| effect.id == "exo_zoom")
+                {
+                    let base = value_as_f64(zoom.params.get("zoom"), 100.0) / 100.0;
+                    let scale_x = base * value_as_f64(zoom.params.get("x"), 100.0) / 100.0;
+                    let scale_y = base * value_as_f64(zoom.params.get("y"), 100.0) / 100.0;
+                    scale_transform_xy(&mut transform, scale_x as f32, scale_y as f32);
+                }
+                // ExEdit's basic-effect 回転 adds to the object's rotation rather
+                // than replacing its whole transform. Direct filters and filters
+                // inherited from a group control are both in `evaluated_effects`.
+                for rotation in evaluated_effects
+                    .iter()
+                    .filter(|effect| effect.id == "exo_rotation")
+                {
+                    transform.rotation_x +=
+                        value_as_f64(rotation.params.get("rotationX"), 0.0) as f32;
+                    transform.rotation_y +=
+                        value_as_f64(rotation.params.get("rotationY"), 0.0) as f32;
+                    transform.rotation_z +=
+                        value_as_f64(rotation.params.get("rotationZ"), 0.0) as f32;
+                }
                 let make_script = |effect: &EvaluatedEffect| {
                     // A filter inherited from a group control keeps that control's
                     // filter stack and its own trackbars. The target still supplies
@@ -3072,12 +3078,28 @@ fn apply_animation_scripts(
                 continue;
             }
             Some(Err(DrawError::InvalidInput)) => {
+                let message = format!(
+                    "clip #{clip_id} animation script input was invalid or oversized; the animation was omitted"
+                );
+                if !omitted_animation
+                    .iter()
+                    .any(|existing| existing == &message)
+                {
+                    omitted_animation.push(message);
+                }
                 state_prefix.clear();
                 reset_state = true;
                 suspended = false;
                 continue;
             }
-            Some(Err(_)) => {
+            Some(Err(error)) => {
+                let message = format!("clip #{clip_id} animation script failed: {error}");
+                if !omitted_animation
+                    .iter()
+                    .any(|existing| existing == &message)
+                {
+                    omitted_animation.push(message);
+                }
                 state_prefix.push(AnimationStateStep {
                     script,
                     size: input_size,
@@ -3821,6 +3843,9 @@ fn apply_group_controls(
         transform.rotation_y += control.rotation_y as f32;
         transform.rotation_z += control.rotation_z as f32;
         transform.opacity *= control.opacity;
+        // The matrix above places the already-scaled child offset correctly, but
+        // normal object rendering reads scale_percent directly from the transform.
+        transform.scale_percent = (f64::from(transform.scale_percent) * control.scale) as f32;
     }
     matrix = multiply_matrix(
         matrix,
@@ -5975,6 +6000,7 @@ mod tests {
         assert!((controlled.transform.z - 9.0).abs() < 0.001);
         assert_eq!(controlled.transform.rotation_z, 95.0);
         assert!((controlled.transform.opacity - 0.4).abs() < 0.001);
+        assert!((controlled.transform.scale_percent - 200.0).abs() < 0.001);
 
         let outside_range = frame
             .layers
@@ -6346,6 +6372,95 @@ mod tests {
             "{:?}",
             frame.omitted_animation
         );
+    }
+
+    #[test]
+    fn an_unused_group_control_does_not_run_its_animation_or_omit_export() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "while true do end"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }]
+        }))
+        .expect("serialize unused group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid unused group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame.omitted_animation.is_empty(),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn a_group_animation_runtime_failure_is_reported_as_an_omission() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "assert(false, 'boom')"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "rect",
+                "effects": [{"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }]
+        }))
+        .expect("serialize failing group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid failing group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("animation script failed")),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn timed_and_untimed_queries_keep_the_same_transform_stage() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "transform", "known": true, "params": {"scale": 100},
+                     "keyframes": {"scale": [
+                         {"frame": 0, "value": 100}, {"frame": 29, "value": 100}
+                     ]}},
+                    {"id": "exo_zoom", "known": true,
+                     "params": {"zoom": 200, "x": 100, "y": 100}},
+                    {"id": "exo_rotation", "known": true, "params": {"rotationZ": 30}},
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "assert(obj.getvalue('zoom') == 100); assert(obj.getvalue('zoom', obj.time) == 100); assert(obj.getvalue('rz') == 0); assert(obj.getvalue('rz', obj.time) == 0); obj.ox = 10"}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize transform-query fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid transform-query plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame.omitted_animation.is_empty(),
+            "{:?}",
+            frame.omitted_animation
+        );
+        let layer = &frame.layers[0];
+        assert!((layer.transform.scale_percent - 200.0).abs() < 1e-4);
+        assert!((layer.transform.rotation_z - 30.0).abs() < 1e-4);
     }
 
     #[test]

@@ -221,6 +221,9 @@ impl PreviewRuntime {
                 for warning in planned.warnings {
                     log::warn!(target: "preview", "Preview planning warning: {warning}");
                 }
+                for omission in &planned.omitted_animation {
+                    log::warn!(target: "preview", "Preview planning omission: {omission}");
+                }
                 if source_changed {
                     // The planned scene may compare equal after editing (a relinked
                     // missing file, for instance). A source-key change must still

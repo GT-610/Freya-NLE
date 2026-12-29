@@ -23,7 +23,7 @@ pub enum DecodeKind {
     Video,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum PreviewContent {
     Media {
         path: PathBuf,
@@ -55,7 +55,7 @@ pub enum PreviewContent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreviewScene {
     pub instance_key: u64,
     /// Root timeline input, shared by nested layers, masks and frame buffers.
@@ -65,6 +65,134 @@ pub struct PreviewScene {
     pub camera: Option<CameraRenderPlan>,
     pub opaque_background: bool,
     pub layers: Vec<PreviewSource>,
+}
+
+type SceneEqPairs = HashMap<(usize, usize), bool>;
+
+impl PartialEq for PreviewScene {
+    fn eq(&self, other: &Self) -> bool {
+        preview_scene_eq(self, other, &mut SceneEqPairs::new())
+    }
+}
+
+impl PartialEq for PreviewSource {
+    fn eq(&self, other: &Self) -> bool {
+        preview_source_eq(self, other, &mut SceneEqPairs::new())
+    }
+}
+
+impl PartialEq for PreviewContent {
+    fn eq(&self, other: &Self) -> bool {
+        preview_content_eq(self, other, &mut SceneEqPairs::new())
+    }
+}
+
+fn preview_scene_eq(left: &PreviewScene, right: &PreviewScene, seen: &mut SceneEqPairs) -> bool {
+    if std::ptr::eq(left, right) {
+        return true;
+    }
+    let pair = (
+        left as *const PreviewScene as usize,
+        right as *const PreviewScene as usize,
+    );
+    if let Some(&equal) = seen.get(&pair) {
+        return equal;
+    }
+    // An optimistic entry terminates repeated visits through shared references.
+    seen.insert(pair, true);
+    let equal = left.instance_key == right.instance_key
+        && left.script_audio == right.script_audio
+        && left.width == right.width
+        && left.height == right.height
+        && left.camera == right.camera
+        && left.opaque_background == right.opaque_background
+        && left.layers.len() == right.layers.len()
+        && left
+            .layers
+            .iter()
+            .zip(&right.layers)
+            .all(|(left, right)| preview_source_eq(left, right, seen));
+    seen.insert(pair, equal);
+    equal
+}
+
+fn preview_source_eq(left: &PreviewSource, right: &PreviewSource, seen: &mut SceneEqPairs) -> bool {
+    left.clip_id == right.clip_id
+        && left.animation == right.animation
+        && preview_content_eq(&left.content, &right.content, seen)
+        && left.timeline_layer == right.timeline_layer
+        && left.transform == right.transform
+        && left.blend_mode == right.blend_mode
+        && left.crop == right.crop
+        && match (&left.mask, &right.mask) {
+            (Some(left), Some(right)) => preview_scene_eq(left, right, seen),
+            (None, None) => true,
+            _ => false,
+        }
+        && left.effects == right.effects
+}
+
+fn preview_content_eq(
+    left: &PreviewContent,
+    right: &PreviewContent,
+    seen: &mut SceneEqPairs,
+) -> bool {
+    match (left, right) {
+        (
+            PreviewContent::Media {
+                path: left_path,
+                kind: left_kind,
+                playback: left_playback,
+            },
+            PreviewContent::Media {
+                path: right_path,
+                kind: right_kind,
+                playback: right_playback,
+            },
+        ) => left_path == right_path && left_kind == right_kind && left_playback == right_playback,
+        (
+            PreviewContent::Shape {
+                plan: left_plan,
+                timestamp_seconds: left_time,
+            },
+            PreviewContent::Shape {
+                plan: right_plan,
+                timestamp_seconds: right_time,
+            },
+        ) => left_plan == right_plan && left_time == right_time,
+        (PreviewContent::Text { plan: left_plan }, PreviewContent::Text { plan: right_plan }) => {
+            left_plan == right_plan
+        }
+        (
+            PreviewContent::Procedural {
+                plan: left_plan,
+                timestamp_seconds: left_time,
+            },
+            PreviewContent::Procedural {
+                plan: right_plan,
+                timestamp_seconds: right_time,
+            },
+        ) => left_plan == right_plan && left_time == right_time,
+        (
+            PreviewContent::Script { plan: left_plan },
+            PreviewContent::Script { plan: right_plan },
+        ) => left_plan == right_plan,
+        (
+            PreviewContent::NativeCanvas {
+                width: left_width,
+                height: left_height,
+            },
+            PreviewContent::NativeCanvas {
+                width: right_width,
+                height: right_height,
+            },
+        ) => left_width == right_width && left_height == right_height,
+        (
+            PreviewContent::Scene { scene: left_scene },
+            PreviewContent::Scene { scene: right_scene },
+        ) => preview_scene_eq(left_scene, right_scene, seen),
+        _ => false,
+    }
 }
 
 impl PreviewScene {
@@ -122,7 +250,7 @@ impl ScriptAudioPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreviewSource {
     pub clip_id: i32,
     /// CPU animation prefix and number of baked GPU passes it replaces on success.
@@ -770,7 +898,7 @@ fn run_worker(
     wake: Arc<dyn Fn() + Send + Sync>,
     capture: &mut CaptureFrame<'_>,
 ) {
-    let mut videos = HashMap::<PathBuf, VideoDecoder>::new();
+    let mut videos = VideoCache::new();
     let mut images = ImageCache::default();
     let mut native_canvases = HashMap::<(u32, u32), Arc<VideoFrame>>::new();
     let mut mixer = TimelineAudioMixer::default();
@@ -882,6 +1010,13 @@ fn image_stamp(path: &PathBuf) -> Option<ImageStamp> {
     })
 }
 
+struct CachedVideo {
+    decoder: VideoDecoder,
+    stamp: Option<ImageStamp>,
+}
+
+type VideoCache = HashMap<PathBuf, CachedVideo>;
+
 #[derive(Default)]
 struct ImageCache {
     frames: HashMap<PathBuf, CachedImage>,
@@ -966,7 +1101,7 @@ struct FrameReaders<'a> {
 
 fn decode_with_capture(
     scene: PreviewScene,
-    videos: &mut HashMap<PathBuf, VideoDecoder>,
+    videos: &mut VideoCache,
     images: &mut ImageCache,
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
@@ -992,7 +1127,7 @@ fn decode_with_capture(
 #[allow(clippy::too_many_arguments)]
 fn decode_shared(
     scene: Arc<PreviewScene>,
-    videos: &mut HashMap<PathBuf, VideoDecoder>,
+    videos: &mut VideoCache,
     images: &mut ImageCache,
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
@@ -1185,7 +1320,7 @@ fn decode_shared(
 
 fn decode_source(
     content: &PreviewContent,
-    videos: &mut HashMap<PathBuf, VideoDecoder>,
+    videos: &mut VideoCache,
     images: &mut ImageCache,
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
@@ -1208,13 +1343,21 @@ fn decode_source(
             kind: DecodeKind::Video,
             playback,
         } => {
+            let stamp = image_stamp(path);
+            let stale = videos.get(path).is_some_and(|cached| {
+                matches!((cached.stamp, stamp), (Some(cached), Some(current)) if cached != current)
+            });
+            if stale {
+                videos.remove(path);
+            }
             if !videos.contains_key(path) {
                 let decoder = VideoDecoder::open(path).map_err(|error| error.to_string())?;
-                videos.insert(path.clone(), decoder);
+                videos.insert(path.clone(), CachedVideo { decoder, stamp });
             }
-            let decoder = videos
+            let decoder = &mut videos
                 .get_mut(path)
-                .expect("video decoder was inserted above");
+                .expect("video decoder was inserted above")
+                .decoder;
             let timestamp_seconds = playback.timestamp_seconds(decoder.source_fps());
             Ok(Arc::new(
                 decoder
@@ -1290,7 +1433,7 @@ mod tests {
 
     fn decode_scene(
         scene: PreviewScene,
-        videos: &mut HashMap<PathBuf, VideoDecoder>,
+        videos: &mut VideoCache,
         images: &mut ImageCache,
         native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
         text: &TextRasterizer,
@@ -3732,7 +3875,7 @@ mod tests {
 
     #[test]
     fn repeated_frame_buffer_and_clipped_captures_share_one_tree_and_one_decode() {
-        const PAIRS: i32 = 8;
+        const PAIRS: i32 = 22;
         let mut clips = vec![json!({
             "id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
             "layer": 0, "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]
@@ -3772,6 +3915,13 @@ mod tests {
             preview_nodes <= 4 * PAIRS as usize + 2,
             "the retained preview tree must stay linear, got {preview_nodes} nodes"
         );
+        // Build the same capture graph independently: pointer equality must not be
+        // the only route to a quick answer for content-equivalent scenes.
+        let mut second_planner = PreviewPlanner::new(&document, None);
+        let second = second_planner
+            .build(&document, 1, 0)
+            .expect("second scene plan");
+        assert_eq!(planned.scene, second.scene);
 
         let mut videos = HashMap::new();
         let mut images = ImageCache::default();

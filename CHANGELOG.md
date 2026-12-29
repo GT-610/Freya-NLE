@@ -45,6 +45,12 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Review follow-up: group animations run only on their covered targets (not on the
+  control clip itself) and report runtime/invalid script failures as export omissions;
+  live preview now logs the same omissions. Group control scale multiplies the target's
+  scale, timed and untimed script transform queries share one pre-basic-effect stage,
+  scene equality memoizes shared capture pairs, and cached video decoders are evicted
+  when the file's stamp changes.
 - Animation script budget exhaustion is now carried from `SceneFramePlan` through
   `PreviewPlanner.omitted_animation`, so desktop export fails instead of encoding a
   frame with silently missing animations. Same-project source revisions reject pending
