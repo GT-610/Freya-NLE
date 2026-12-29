@@ -79,6 +79,17 @@ fn audio_file_stamp(path: &Path) -> Option<AudioFileStamp> {
     })
 }
 
+fn audio_stamp_requires_reopen(
+    cached: Option<AudioFileStamp>,
+    current: Option<AudioFileStamp>,
+) -> bool {
+    match (cached, current) {
+        (None, Some(_)) => true,
+        (Some(cached), Some(current)) => cached != current,
+        _ => false,
+    }
+}
+
 struct CachedAudioDecoder {
     decoder: AudioDecoder,
     stamp: Option<AudioFileStamp>,
@@ -394,7 +405,7 @@ impl TimelineAudioMixer {
         let stamp = audio_file_stamp(path);
         let replace = self.decoders.get(path).is_some_and(|cached| {
             cached.decoder.sample_rate() != sample_rate
-                || matches!((cached.stamp, stamp), (Some(cached), Some(current)) if cached != current)
+                || audio_stamp_requires_reopen(cached.stamp, stamp)
         });
         if replace {
             self.decoders.remove(path);
@@ -809,6 +820,25 @@ mod tests {
         for _ in 0..sample_count {
             file.write_all(&value.to_le_bytes()).unwrap();
         }
+    }
+
+    #[test]
+    fn an_unstamped_audio_decoder_reopens_when_metadata_becomes_available() {
+        let stamp = AudioFileStamp {
+            modified: None,
+            len: 12,
+        };
+        assert!(audio_stamp_requires_reopen(None, Some(stamp)));
+        assert!(!audio_stamp_requires_reopen(None, None));
+        assert!(!audio_stamp_requires_reopen(Some(stamp), None));
+        assert!(!audio_stamp_requires_reopen(Some(stamp), Some(stamp)));
+        assert!(audio_stamp_requires_reopen(
+            Some(stamp),
+            Some(AudioFileStamp {
+                modified: None,
+                len: 13
+            })
+        ));
     }
 
     #[test]

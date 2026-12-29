@@ -47,7 +47,8 @@ All notable changes to Freya NLE are documented in this file.
 ### Fixed
 - Timeline audio decoders now carry the source file's modified time and length;
   replacing an audio file at the same path reopens the decoder and updates script
-  audio on the next preview mix while ordinary edits keep the warm decoder.
+  audio on the next preview mix while ordinary edits keep the warm decoder. A
+  decoder cached while metadata was unavailable also reopens once the stamp appears.
 - Audio-only group targets no longer run visual animation scripts, and the live
   preview drains a completed same-project frame before an edit invalidates pending
   work. The preview omission log dedupe set is bounded.
