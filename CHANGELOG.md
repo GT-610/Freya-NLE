@@ -45,6 +45,9 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- A normal-return animation script whose transform is rejected as non-finite now
+  records the same omission as other script failures. Preview omission logs are
+  deduplicated for the current source revision and scene.
 - Review follow-up: group animations run only on their covered targets (not on the
   control clip itself) and report runtime/invalid script failures as export omissions;
   live preview now logs the same omissions. Group control scale multiplies the target's

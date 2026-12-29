@@ -7,7 +7,7 @@ use freya_nle_app::{ApplicationModel, ProjectDocument};
 use freya_nle_audio::{AudioLayerPlan, AudioOutput, TimelineAudioMixer, TimelineAudioSource};
 use freya_nle_preview::{MediaPreview, PreviewPlanner, PreviewSurface};
 use slint::{Model, ModelRc, VecModel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -52,6 +52,9 @@ pub(super) struct PreviewRuntime {
     pub(super) planner: Option<PreviewPlanner>,
     pub(super) source_key: Option<PreviewSourceKey>,
     pub(super) requested_frame: Option<PreviewFrameKey>,
+    /// Source key + scene the omission log set belongs to.
+    logged_omission_scope: Option<(PreviewSourceKey, i32)>,
+    logged_omissions: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -112,6 +115,8 @@ impl PreviewRuntime {
             planner: None,
             source_key: None,
             requested_frame: None,
+            logged_omission_scope: None,
+            logged_omissions: HashSet::new(),
         }
     }
 
@@ -205,6 +210,7 @@ impl PreviewRuntime {
             self.source_key = Some(source_key.clone());
             self.requested_frame = None;
         }
+        let omission_scope = (source_key.clone(), workspace.selected_scene());
         let frame_key = PreviewFrameKey {
             source: source_key,
             scene_id: workspace.selected_scene(),
@@ -221,8 +227,14 @@ impl PreviewRuntime {
                 for warning in planned.warnings {
                     log::warn!(target: "preview", "Preview planning warning: {warning}");
                 }
+                if self.logged_omission_scope.as_ref() != Some(&omission_scope) {
+                    self.logged_omission_scope = Some(omission_scope);
+                    self.logged_omissions.clear();
+                }
                 for omission in &planned.omitted_animation {
-                    log::warn!(target: "preview", "Preview planning omission: {omission}");
+                    if self.logged_omissions.insert(omission.clone()) {
+                        log::warn!(target: "preview", "Preview planning omission: {omission}");
+                    }
                 }
                 if source_changed {
                     // The planned scene may compare equal after editing (a relinked

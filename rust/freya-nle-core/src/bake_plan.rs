@@ -3126,6 +3126,16 @@ fn apply_animation_scripts(
                             effects.push(animation_filter(effect_index, filter));
                         }
                     }
+                } else {
+                    let message = format!(
+                        "clip #{clip_id} animation produced a non-finite transform; the animation was omitted"
+                    );
+                    if !omitted_animation
+                        .iter()
+                        .any(|existing| existing == &message)
+                    {
+                        omitted_animation.push(message);
+                    }
                 }
                 if effects.len() == before {
                     state_prefix.push(AnimationStateStep {
@@ -6461,6 +6471,34 @@ mod tests {
         let layer = &frame.layers[0];
         assert!((layer.transform.scale_percent - 200.0).abs() < 1e-4);
         assert!((layer.transform.rotation_z - 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn nonfinite_animation_transform_is_reported_as_an_omission() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "obj.ry = 1e100"}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize non-finite fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid non-finite plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("non-finite transform")),
+            "{:?}",
+            frame.omitted_animation
+        );
     }
 
     #[test]
