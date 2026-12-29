@@ -316,6 +316,83 @@ fn translate_object(
         .saturating_sub(1)
         .saturating_add(placement.layer_offset)
         .clamp(0, maximum_layer);
+    // ExEdit's "filter object" has no media object of its own: the first filter is the
+    // effect to apply to the layers below. Treating that first filter as an object type
+    // dropped filters we can already translate, such as 放射ブラー. A filter mapping is
+    // only attached to filters, never to a media object, so it identifies the object kind.
+    if let Some(first) = object.filters.first()
+        && filter_mapping(first.display_name()).is_some()
+        && let Some(buffer) = catalog.find("frame_buffer")
+    {
+        let mut buffer_effect = effect_from_metadata(buffer);
+        buffer_effect
+            .params
+            .insert("replaceBelow".to_owned(), Value::Bool(true));
+        let mut effects = vec![buffer_effect];
+        let effect_end = drawing_index(&object.filters).unwrap_or(object.filters.len());
+        for filter in object.filters.iter().take(effect_end) {
+            effects.push(translate_filter(filter, catalog, report, &context));
+        }
+        return Some(ClipDocument {
+            id: clip_id,
+            scene_id: scene.id,
+            clip_type: "frame_buffer".to_owned(),
+            start,
+            duration,
+            layer,
+            clip_by_upper_object: object.clipping,
+            group: None,
+            params: Map::new(),
+            audio_plugins: Vec::new(),
+            effects,
+            extra: preserved_clip_extras(object),
+        });
+    }
+    // A standalone 基本効果 filter object transforms the composition below it. Its
+    // 座標 / 拡大率 fields are the same units as our transform; a frame-buffer clip
+    // captures the layers below and the transform then moves that capture. (The
+    // per-object pivot form used inside a group control still goes through the
+    // group filter path below.)
+    if let Some(first) = object.filters.first()
+        && let Some(transform) = basic_filter_transform(first, catalog, &context)
+        && let Some(buffer) = catalog.find("frame_buffer")
+    {
+        let mut buffer_effect = effect_from_metadata(buffer);
+        buffer_effect
+            .params
+            .insert("replaceBelow".to_owned(), Value::Bool(true));
+        let mut effects = vec![buffer_effect, transform];
+        let effect_end = drawing_index(&object.filters).unwrap_or(object.filters.len());
+        let internal = |filter: &ExoFilter| {
+            matches!(
+                filter.display_name(),
+                "上层物件缓存"
+                    | "上層オブジェクトバッファ"
+                    | "直前オブジェクト"
+                    | "フレームバッファ"
+            )
+        };
+        for filter in object.filters.iter().take(effect_end).skip(1) {
+            if !internal(filter) {
+                effects.push(translate_filter(filter, catalog, report, &context));
+            }
+        }
+        report.translated += 1;
+        return Some(ClipDocument {
+            id: clip_id,
+            scene_id: scene.id,
+            clip_type: "frame_buffer".to_owned(),
+            start,
+            duration,
+            layer,
+            clip_by_upper_object: object.clipping,
+            group: None,
+            params: Map::new(),
+            audio_plugins: Vec::new(),
+            effects,
+            extra: preserved_clip_extras(object),
+        });
+    }
     let Some(object_filter) = object.object_filter() else {
         report.placeholders += 1;
         report
@@ -331,6 +408,21 @@ fn translate_object(
         Some((clip_type, effect)) => {
             report.translated += 1;
             (clip_type, effect)
+        }
+        None if is_group_control_display(display) => {
+            match build_group_control_effect(object_filter, catalog, &context) {
+                Some(effect) => {
+                    report.translated += 1;
+                    ("GroupControl".to_owned(), effect)
+                }
+                None => {
+                    report.placeholders += 1;
+                    report.notes.push(format!(
+                        "{display}: the GroupControl object has no usable layer range"
+                    ));
+                    (placeholder_type(display), object_placeholder())
+                }
+            }
         }
         None => match object_mapping(display) {
             Some(mapping) => match build_object_effect(object_filter, mapping, catalog, &context) {
@@ -532,6 +624,148 @@ fn figure_shape(
     Some((mapping.object_id.to_owned(), effect))
 }
 
+const BASIC_POSITION_TRACKS: &[TrackMapping] = &[
+    TrackMapping {
+        keys: &["X", "x"],
+        param: "x",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Y", "y"],
+        param: "y",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Z", "z"],
+        param: "z",
+        scale: 1.0,
+        offset: 0.0,
+    },
+];
+
+/// Builds the transform for a standalone 基本効果 座標 filter object. 拡大率 goes
+/// through the ordinary filter mapping as `exo_zoom`, so its separate X/Y axis
+/// tracks (and animations) survive too.
+fn basic_filter_transform(
+    filter: &ExoFilter,
+    catalog: &EffectCatalog,
+    context: &FilterContext<'_>,
+) -> Option<EffectDocument> {
+    let mappings = match filter.display_name() {
+        "座標" => BASIC_POSITION_TRACKS,
+        _ => return None,
+    };
+    let metadata = catalog.find("transform")?;
+    let mut transform = effect_from_metadata(metadata);
+    for mapping in mappings {
+        apply_track(&mut transform, filter, mapping, context, true);
+    }
+    capture_source_entries(&mut transform, filter);
+    transform.enabled = !filter.is_disabled();
+    apply_metadata_defaults(&mut transform, metadata);
+    Some(transform)
+}
+
+fn is_group_control_display(display: &str) -> bool {
+    matches!(
+        display,
+        "グループ制御" | "组控制" | "群组控制" | "群組控制" | "Group control"
+    )
+}
+
+/// The trackbar layout of ExEdit's classic グループ制御 filter.
+const GROUP_CONTROL_TRACKS: &[TrackMapping] = &[
+    TrackMapping {
+        keys: &["X", "x"],
+        param: "x",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Y", "y"],
+        param: "y",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Z", "z"],
+        param: "z",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["拡大率", "缩放率", "scale"],
+        param: "scale",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["X軸回転", "X轴旋转", "rotationX"],
+        param: "rotationX",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Y軸回転", "Y轴旋转", "rotationY"],
+        param: "rotationY",
+        scale: 1.0,
+        offset: 0.0,
+    },
+    TrackMapping {
+        keys: &["Z軸回転", "Z轴旋转", "rotationZ"],
+        param: "rotationZ",
+        scale: 1.0,
+        offset: 0.0,
+    },
+];
+
+/// Reads 対象レイヤー数 from the object file key or the project's extension block.
+///
+/// ExEdit writes `range=` in an object file. AviUtl's `.aup` stores the same field
+/// as the first little-endian i32 of the filter extension data; the checked-in
+/// project sample reads back 1, one layer below its layer-2 object.
+fn group_control_layer_count(filter: &ExoFilter) -> Option<i32> {
+    if let Some(range) = filter.named_integer("range") {
+        return Some(range);
+    }
+    let ext = filter.hex_payload("_exdata")?;
+    let bytes: [u8; 4] = ext.get(0..4)?.try_into().ok()?;
+    Some(i32::from_le_bytes(bytes))
+}
+
+fn build_group_control_effect(
+    filter: &ExoFilter,
+    catalog: &EffectCatalog,
+    context: &FilterContext<'_>,
+) -> Option<EffectDocument> {
+    let metadata = catalog.find("GroupControl")?;
+    let range = group_control_layer_count(filter)?.max(1);
+    let mut effect = effect_from_metadata(metadata);
+    for mapping in GROUP_CONTROL_TRACKS {
+        apply_track(&mut effect, filter, mapping, context, true);
+    }
+    effect
+        .params
+        .insert("layerCount".to_owned(), Value::from(range));
+    if let Some(inherits) = filter.named_flag("上位グループ制御の影響を受ける") {
+        effect
+            .params
+            .insert("inheritsUpper".to_owned(), Value::Bool(inherits));
+    }
+    if let Some(same_group) = filter.named_flag("同じグループのオブジェクトを対象にする")
+    {
+        effect
+            .params
+            .insert("sameGroupOnly".to_owned(), Value::Bool(same_group));
+    }
+    capture_source_entries(&mut effect, filter);
+    effect.enabled = !filter.is_disabled();
+    apply_metadata_defaults(&mut effect, metadata);
+    Some(effect)
+}
+
 /// A clip type that no renderer claims, so an untranslated object draws nothing and the
 /// effect stack still explains what it was.
 fn placeholder_type(display: &str) -> String {
@@ -692,6 +926,13 @@ fn translate_filter(
         ));
         return context.placeholder(filter);
     };
+    if mapping.effect_id == "exo_ripple" && ripple_uses_advanced_mode(filter) {
+        report.placeholders += 1;
+        report.notes.push(format!(
+            "{display}: 波紋数/波紋間隔/増幅減衰回数 settings are not translated yet, preserved as a disabled placeholder"
+        ));
+        return context.placeholder(filter);
+    }
     let mut effect = effect_from_metadata(metadata);
     apply_mappings(
         &mut effect,
@@ -702,11 +943,37 @@ fn translate_filter(
         mapping.flags,
         context,
     );
+    if mapping.effect_id == "exo_color_shift" && filter.named_integer("type").is_none() {
+        // AviUtl's project stores the type variant in the filter extension data;
+        // an object file exports it as `type=`.
+        if let Some(ext) = filter.hex_payload("_exdata")
+            && let Some(bytes) = ext.get(..4)
+            && let Ok(bytes) = <[u8; 4]>::try_from(bytes)
+        {
+            effect.params.insert(
+                "shiftType".to_owned(),
+                Value::from(i32::from_le_bytes(bytes) as f64),
+            );
+        }
+    }
     capture_source_entries(&mut effect, filter);
     effect.enabled = !filter.is_disabled();
     apply_metadata_defaults(&mut effect, metadata);
     report.translated += 1;
     effect
+}
+
+/// Base-mode ripple only. The advanced fields (multiple waves, their interval and
+/// amplitude ramp) are stored in the 12-byte extension block by a project and as
+/// num/interval/add in an object file; do not silently drop them.
+fn ripple_uses_advanced_mode(filter: &ExoFilter) -> bool {
+    filter.named_flag("詳細設定").unwrap_or(false)
+        || ["num", "interval", "add"]
+            .iter()
+            .any(|key| filter.named_integer(key).is_some_and(|value| value != 0))
+        || filter
+            .hex_payload("_exdata")
+            .is_some_and(|ext| ext.iter().take(12).any(|byte| *byte != 0))
 }
 
 /// Explains why something was preserved, naming the script when there is one.
@@ -720,11 +987,49 @@ fn placeholder_note(display: &str, script: Option<&str>) -> String {
         Some(script) => format!(
             "{display}: needs the ExEdit script {script}, preserved as a disabled placeholder"
         ),
+        None if matches!(display, "グループ制御" | "组控制" | "群组控制") => {
+            format!(
+                "{display}: built-in ExEdit object; not imported yet, its filters stay as disabled placeholders"
+            )
+        }
+        None if matches!(display, "カメラ制御" | "摄像机控制" | "摄影机控制") => {
+            format!(
+                "{display}: built-in ExEdit object; not imported yet, its filters stay as disabled placeholders"
+            )
+        }
+        None if UNTRANSLATED_BUILTIN_EFFECTS.contains(&display) => {
+            format!(
+                "{display}: built-in ExEdit effect; not translated yet, kept as a disabled placeholder"
+            )
+        }
         None => {
             format!("{display}: no Freya NLE equivalent, preserved as a disabled placeholder")
         }
     }
 }
+
+/// ExEdit's own filters whose parameter model this build cannot translate yet.
+///
+/// The wording keeps them distinct from filters with no Freya counterpart at
+/// all: the catalogue or the renderer may already have a capable effect, but
+/// guessing the units would change the picture.
+const UNTRANSLATED_BUILTIN_EFFECTS: &[&str] = &[
+    "波紋",
+    "ワイプ",
+    "カラーキー",
+    "ライト",
+    "マスク",
+    "モーションブラー",
+    "ディスプレイスメントマップ",
+    "オフスクリーン描画",
+    "特定色域変換",
+    "拡張色設定",
+    "反転",
+    "座標",
+    "拡大率",
+    "回転",
+    "透明度",
+];
 
 /// Preserves an object or filter this build cannot translate.
 ///
@@ -1843,6 +2148,271 @@ mod tests {
     }
 
     #[test]
+    fn base_ripple_maps_pixel_units_and_advanced_mode_stays_a_placeholder() {
+        let (catalog, _) = EffectCatalog::load();
+        for (tail, placeholders) in [
+            ("_exdata=000000000000000000000000\r\n", 0),
+            ("_exdata=010000000000000000000000\r\n", 1),
+            ("num=2\r\ninterval=1\r\nadd=0\r\n", 1),
+        ] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                 [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                 [0.1]\r\n_name=波紋\r\n中心X=12.0\r\n中心Y=-3.0\r\n幅=82.7\r\n高さ=86.4,0.0,1\r\n速度=281.6\r\n{tail}\
+                 [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("ripple object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            assert_eq!(outcome.report.placeholders, placeholders, "{tail}");
+            let effect = outcome.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.id == "exo_ripple");
+            if placeholders == 0 {
+                let effect = effect.expect("base ripple maps");
+                assert_eq!(effect.params["centerX"], Value::from(12.0));
+                assert_eq!(effect.params["centerY"], Value::from(-3.0));
+                assert_eq!(effect.params["wavelength"], Value::from(82.7));
+                assert_eq!(effect.params["amplitude"], Value::from(86.4));
+                assert_eq!(effect.params["speed"], Value::from(281.6));
+            } else {
+                assert!(effect.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn japanese_shadow_name_and_its_strength_track_are_recognized() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                    [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                    [0.1]\r\n_name=シャドー\r\nX=12.0\r\nY=-8.0\r\n濃さ=40.0\r\n拡散=5.0\r\n\
+                    [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("shadow object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let effect = outcome.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "drop_shadow")
+            .expect("Japanese shadow alias resolves");
+        assert_eq!(effect.params["x"], Value::from(12.0));
+        assert_eq!(effect.params["y"], Value::from(-8.0));
+        assert_eq!(effect.params["radius"], Value::from(5.0));
+        assert_eq!(effect.params["opacity"], Value::from(40.0));
+    }
+
+    #[test]
+    fn exedit_invert_maps_its_five_flags_to_the_existing_inverter() {
+        let (catalog, _) = EffectCatalog::load();
+        for (name, flags) in [
+            (
+                "反転",
+                "左右反転=1\r\n上下反転=1\r\n輝度反転=1\r\n色相反転=0\r\n透明度反転=1\r\n",
+            ),
+            (
+                "翻转",
+                "左右翻转=1\r\n上下翻转=1\r\n亮度反转=1\r\n色相反转=0\r\n透明度反转=1\r\n",
+            ),
+        ] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                 [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                 [0.1]\r\n_name={name}\r\n{flags}\
+                 [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("invert object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            let effect = outcome.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.id == "aviutl_invert")
+                .expect("invert filter");
+            for (param, expected) in [
+                ("flipX", true),
+                ("flipY", true),
+                ("luma", true),
+                ("chroma", false),
+                ("alpha", true),
+            ] {
+                assert_eq!(
+                    effect.params[param],
+                    Value::Bool(expected),
+                    "{name}: {param}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exedit_color_shift_imports_its_own_type_and_tracks() {
+        let (catalog, _) = EffectCatalog::load();
+        for (type_entry, expected_type) in [("type=2", 2.0), ("_exdata=01000000", 1.0)] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=1\r\n\
+                 [0.0]\r\n_name=テキスト\r\ntext=4F4D4F4D\r\nsize=2\r\n\
+                 [0.1]\r\n_name=色ずれ\r\nずれ幅=5.0,10.0,1\r\n角度=30.0\r\n強さ=100.0\r\n{type_entry}\r\n\
+                 [0.2]\r\n_name=標準描画\r\nX=0.0\r\nY=0.0\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("color shift object");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            let effect = outcome.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.id == "exo_color_shift")
+                .expect("color shift effect");
+            assert_eq!(effect.params["shiftType"], Value::from(expected_type));
+            assert_eq!(effect.params["angle"], Value::from(30.0));
+            assert_eq!(effect.params["width"], Value::from(5.0));
+        }
+    }
+
+    #[test]
+    fn classic_group_control_imports_with_its_layer_range() {
+        let (catalog, _) = EffectCatalog::load();
+        for range in ["range=1", "_exdata=01000000"] {
+            let data = format!(
+                "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                 [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\n\
+                 [0.0]\r\n_name=グループ制御\r\nX=10.0\r\nY=20.0\r\nZ=0.0\r\n\
+                 拡大率=150.0\r\nX軸回転=0.0\r\nY軸回転=0.0\r\nZ軸回転=0.0\r\n\
+                 上位グループ制御の影響を受ける=0\r\n同じグループのオブジェクトを対象にする=0\r\n{range}\r\n"
+            );
+            let file = ExoFile::parse(data.as_bytes()).expect("group control object file");
+            let outcome = plan_import(
+                &file,
+                &scene(),
+                &empty_project(),
+                &catalog,
+                1,
+                ImportPlacement::default(),
+            );
+            assert_eq!(outcome.clips.len(), 1, "{range}");
+            let clip = &outcome.clips[0];
+            assert_eq!(clip.clip_type, "GroupControl", "{range}");
+            assert_eq!(clip.effects.len(), 1, "{range}");
+            let effect = &clip.effects[0];
+            assert_eq!(effect.id, "GroupControl", "{range}");
+            assert_eq!(effect.params["layerCount"], Value::from(1), "{range}");
+            assert_eq!(effect.params["x"], Value::from(10.0), "{range}");
+            assert_eq!(effect.params["y"], Value::from(20.0), "{range}");
+            assert_eq!(effect.params["scale"], Value::from(150.0), "{range}");
+            assert_eq!(
+                effect.params["inheritsUpper"],
+                Value::Bool(false),
+                "{range}"
+            );
+            assert_eq!(
+                effect.params["sameGroupOnly"],
+                Value::Bool(false),
+                "{range}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonuniform_zoom_keeps_its_axis_tracks() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\n\
+                    [0.0]\r\n_name=拡大率\r\n拡大率=100.0\r\nX=120.0,100.0,1\r\nY=100.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("zoom object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "frame_buffer");
+        let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["frame_buffer", "exo_zoom"]);
+        assert_eq!(clip.effects[0].params["replaceBelow"], Value::Bool(true));
+        assert_eq!(clip.effects[1].params["x"], Value::from(120.0));
+        assert_eq!(clip.effects[1].params["y"], Value::from(100.0));
+    }
+
+    #[test]
+    fn standalone_position_becomes_a_frame_buffer_transform() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=3\r\n[0.0]\r\n_name=座標\r\nX=58.0\r\nY=-58.0\r\nZ=0.0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("basic effect object");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "frame_buffer");
+        let ids: Vec<&str> = clip.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["frame_buffer", "transform"]);
+        assert_eq!(clip.effects[0].params["replaceBelow"], Value::Bool(true));
+        assert_eq!(clip.effects[1].params["x"], Value::from(58.0));
+        assert_eq!(clip.effects[1].params["y"], Value::from(-58.0));
+    }
+
+    #[test]
+    fn a_filter_object_imports_as_a_frame_buffer_with_its_filter() {
+        let (catalog, _) = EffectCatalog::load();
+        let data = "[exedit]\r\nwidth=640\r\nheight=360\r\nrate=30\r\nscale=1\r\nlength=30\r\n\
+                    [0]\r\nstart=1\r\nend=30\r\nlayer=2\r\noverlay=1\r\n\
+                    [0.0]\r\n_name=放射ブラー\r\n範囲=50.0,0.0,1\r\nX=0\r\nY=0\r\nサイズ固定=0\r\n";
+        let file = ExoFile::parse(data.as_bytes()).expect("object file");
+        let outcome = plan_import(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.clips.len(), 1);
+        let clip = &outcome.clips[0];
+        assert_eq!(clip.clip_type, "frame_buffer");
+        assert_eq!(clip.effects[0].id, "frame_buffer");
+        assert_eq!(clip.effects[0].params["replaceBelow"], Value::Bool(true));
+        assert_eq!(clip.effects[1].id, "radial_blur");
+        assert!(clip.effects[1].enabled);
+    }
+
+    #[test]
     fn only_the_clipping_flag_clips_a_clip_by_the_object_above() {
         let (catalog, _) = EffectCatalog::load();
         // ExEdit writes overlay=1 for every media/media-filter object and a
@@ -2226,6 +2796,10 @@ mod tests {
         let plain = placeholder_note("图形", None);
         assert!(plain.contains("no Freya NLE equivalent"));
         assert!(!plain.contains("needs the ExEdit script"));
+        // Built-in ExEdit capabilities get their own wording so a reader can tell
+        // "not ported yet" from "Freya has no counterpart at all".
+        assert!(placeholder_note("グループ制御", None).contains("built-in ExEdit object"));
+        assert!(placeholder_note("波紋", None).contains("built-in ExEdit effect"));
     }
 
     #[test]
@@ -2755,6 +3329,45 @@ assert(obj.track0 == 20 and obj.check0 and obj.layer == 1)
             assert_eq!(params["exoTracks"]["track0"], "12.5");
             assert_eq!(params["exoChecks"]["check0"], "1");
         }
+    }
+
+    #[test]
+    fn nameless_builtin_animation_resolves_through_the_exedit_anm_index() {
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("exedit.anm"),
+            "@颤动\n--track0:幅度,0,500,5\nobj.ox = obj.ox + obj.track0\n",
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(package.path());
+        let data = "[exedit]\nwidth=640\nheight=360\nrate=30\nscale=1\nlength=60\n\
+                    [0]\nstart=1\nend=30\nlayer=1\n\
+                    [0.0]\n_name=テキスト\ntext=4F4D4F4D\nsize=2\n\
+                    [0.1]\n_name=アニメーション効果\ntype=0\nfilter=0\ntrack0=12,12,1\n\
+                    [0.2]\n_name=標準描画\nX=0.0\nY=0.0\n";
+        let file = ExoFile::parse(data.as_bytes()).unwrap();
+        let (catalog, _) = EffectCatalog::load();
+        let outcome = plan_import_with_scripts(
+            &file,
+            &scene(),
+            &empty_project(),
+            &catalog,
+            Some(&scripts),
+            1,
+            ImportPlacement::default(),
+        );
+        assert_eq!(outcome.report.scripts, 1);
+        let effect = outcome.clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == "aviutl_anm_script")
+            .expect("the built-in animation resolves by its index");
+        assert!(effect.enabled);
+        assert!(
+            effect.params["scriptBody"]
+                .as_str()
+                .is_some_and(|body| body.contains("obj.ox = obj.ox + obj.track0"))
+        );
     }
 
     #[test]

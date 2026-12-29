@@ -2778,6 +2778,26 @@ pub(super) fn install_callbacks(
             ));
         }
     });
+    let system_aviutl_folder_window = system_settings.as_weak();
+    system_settings.on_choose_aviutl_package_root(move || {
+        let Some(window) = system_aviutl_folder_window.upgrade() else {
+            return;
+        };
+        let title = crate::localization::localized(
+            "Choose the AviUtl package folder",
+            "选择 AviUtl 包文件夹",
+            "AviUtl パッケージのフォルダを指定",
+        );
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        let current = std::path::PathBuf::from(window.get_aviutl_package_root().trim());
+        if current.is_dir() {
+            dialog = dialog.set_directory(current);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            window
+                .set_aviutl_package_root(SharedString::from(folder.to_string_lossy().into_owned()));
+        }
+    });
     let system_shortcut_window = system_settings.as_weak();
     system_settings
         .on_matches_query(|text, query| text.to_lowercase().contains(&query.to_lowercase()));
@@ -2807,6 +2827,7 @@ pub(super) fn install_callbacks(
             return false;
         };
         let Some(value) = crate::shortcuts::record_shortcut(crate::shortcuts::ShortcutInput {
+            repeat: false,
             text: text.to_string(),
             alt,
             control,

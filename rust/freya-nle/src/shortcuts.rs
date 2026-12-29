@@ -60,6 +60,67 @@ pub(super) struct ShortcutInput {
     pub(super) control: bool,
     pub(super) shift: bool,
     pub(super) meta: bool,
+    pub(super) repeat: bool,
+}
+
+const ALT_MODIFIER: u8 = 1;
+const CONTROL_MODIFIER: u8 = 2;
+const SHIFT_MODIFIER: u8 = 4;
+const META_MODIFIER: u8 = 8;
+
+fn shortcut_modifier_bits(alt: bool, control: bool, shift: bool, meta: bool) -> u8 {
+    (if alt { ALT_MODIFIER } else { 0 })
+        | (if control { CONTROL_MODIFIER } else { 0 })
+        | (if shift { SHIFT_MODIFIER } else { 0 })
+        | (if meta { META_MODIFIER } else { 0 })
+}
+
+/// The modifier a backend's text names when the key itself is that modifier.
+///
+/// Slint reports a modifier key as a control code: Control is U+0011, Shift
+/// U+0010, Alt U+0012, Meta U+0017 (the right-hand keys have their own codes).
+/// Those code points overlap the control characters a terminal-style backend
+/// may deliver for Ctrl+letter, so the text alone cannot say which one it is.
+fn modifier_key_bits(text: &str) -> u8 {
+    match text {
+        "\u{0010}" | "\u{0015}" => SHIFT_MODIFIER,
+        "\u{0011}" | "\u{0016}" => CONTROL_MODIFIER,
+        "\u{0012}" => ALT_MODIFIER,
+        "\u{0017}" | "\u{0018}" => META_MODIFIER,
+        _ => 0,
+    }
+}
+
+/// Separates a modifier key going down from a chord that arrives as a control
+/// character.
+///
+/// Slint turns the macOS Command key (and Control elsewhere) into modifier bits
+/// and sends the modifier key itself as its control code. That code is also the
+/// control character of a letter: a bare Command press is U+0011, which the
+/// terminal-style control-letter fallback reads as `Ctrl+Q` - the default Quit
+/// binding. The press that turns the modifier bit on is the modifier key; a
+/// later press with the modifier already held is the letter of a chord.
+#[derive(Default)]
+pub(super) struct ShortcutModifierGate {
+    held: u8,
+}
+
+impl ShortcutModifierGate {
+    /// Records a key press and returns true when it is only a modifier going
+    /// down (or auto-repeating), which must not trigger a shortcut.
+    pub(super) fn suppress_modifier_press(&mut self, input: &ShortcutInput) -> bool {
+        let current = shortcut_modifier_bits(input.alt, input.control, input.shift, input.meta);
+        let key = modifier_key_bits(&input.text);
+        let newly_held = key & current & !self.held;
+        let suppress = key != 0 && (input.repeat || newly_held != 0);
+        self.held = current;
+        suppress
+    }
+
+    /// A key release reports the modifiers that remain held afterwards.
+    pub(super) fn note_release(&mut self, alt: bool, control: bool, shift: bool, meta: bool) {
+        self.held = shortcut_modifier_bits(alt, control, shift, meta);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,15 +171,22 @@ pub(super) fn install_keyboard_shortcuts(
     let main_model = model.clone();
     let main_settings = settings.clone();
     let main_audio = audio_playback.clone();
-    main.on_keyboard_shortcut(move |text, alt, control, shift, meta| {
+    let modifier_gate = Rc::new(RefCell::new(ShortcutModifierGate::default()));
+    let main_gate = modifier_gate.clone();
+    main.on_keyboard_shortcut(move |text, alt, control, shift, meta, repeat| {
+        let input = ShortcutInput {
+            text: text.to_string(),
+            alt,
+            control,
+            shift,
+            meta,
+            repeat,
+        };
+        if main_gate.borrow_mut().suppress_modifier_press(&input) {
+            return false;
+        }
         handle_keyboard_shortcut(
-            ShortcutInput {
-                text: text.to_string(),
-                alt,
-                control,
-                shift,
-                meta,
-            },
+            input,
             true,
             false,
             &main_window,
@@ -134,15 +202,21 @@ pub(super) fn install_keyboard_shortcuts(
     let timeline_model = model.clone();
     let timeline_settings = settings.clone();
     let timeline_audio = audio_playback;
-    timeline.on_keyboard_shortcut(move |text, alt, control, shift, meta| {
+    let timeline_gate = modifier_gate.clone();
+    timeline.on_keyboard_shortcut(move |text, alt, control, shift, meta, repeat| {
+        let input = ShortcutInput {
+            text: text.to_string(),
+            alt,
+            control,
+            shift,
+            meta,
+            repeat,
+        };
+        if timeline_gate.borrow_mut().suppress_modifier_press(&input) {
+            return false;
+        }
         handle_keyboard_shortcut(
-            ShortcutInput {
-                text: text.to_string(),
-                alt,
-                control,
-                shift,
-                meta,
-            },
+            input,
             true,
             true,
             &timeline_main,
@@ -151,6 +225,17 @@ pub(super) fn install_keyboard_shortcuts(
             &timeline_settings,
             &timeline_audio,
         )
+    });
+    let main_gate = modifier_gate.clone();
+    main.on_keyboard_shortcut_released(move |alt, control, shift, meta| {
+        main_gate
+            .borrow_mut()
+            .note_release(alt, control, shift, meta);
+    });
+    timeline.on_keyboard_shortcut_released(move |alt, control, shift, meta| {
+        modifier_gate
+            .borrow_mut()
+            .note_release(alt, control, shift, meta);
     });
 
     let scroll_window = timeline.as_weak();

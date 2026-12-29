@@ -109,6 +109,7 @@ fn screen_recovery_moves_only_fully_off_screen_windows() {
 fn shortcut_recording_and_conflicts_preserve_special_keys() {
     use crate::shortcuts::{record_shortcut, validate_shortcuts};
     let input = ShortcutInput {
+        repeat: false,
         text: "+".into(),
         alt: false,
         control: true,
@@ -171,7 +172,8 @@ use crate::object_settings::{
     timeline_context_catalog_categories, timeline_context_catalog_items,
 };
 use crate::playback::{
-    audio_queue_lead_frames, samples_for_timeline_frame, scene_fps, stereo_levels,
+    PreviewSourceKey, audio_queue_lead_frames, preview_needs_decoder_reset,
+    samples_for_timeline_frame, scene_fps, stereo_levels,
 };
 use crate::projection::{
     frame_counter_text, mark_label, mark_timecode, scene_frame_rate, scene_resolution_text,
@@ -183,8 +185,8 @@ use crate::settings::{
     SYSTEM_UI_LANGUAGE_VALUES, choice_f64, choice_i32, choice_str, plugin_paths_value,
 };
 use crate::shortcuts::{
-    ShortcutInput, TimelineScrollInput, parse_shortcut, plan_timeline_scroll_with,
-    scale_to_zoom_percent, shortcut_matches, zoom_percent_to_scale,
+    ShortcutInput, ShortcutModifierGate, TimelineScrollInput, parse_shortcut,
+    plan_timeline_scroll_with, scale_to_zoom_percent, shortcut_matches, zoom_percent_to_scale,
 };
 use freya_nle_app::audio_plugin::AudioPluginCatalog;
 use freya_nle_app::easing::BezierCurve;
@@ -211,6 +213,19 @@ fn playback_audio_frame_sizes_follow_the_timeline_rate() {
     assert_eq!(samples_for_timeline_frame(0, 0.0, 48_000, 1.0), None);
     assert_eq!(samples_for_timeline_frame(0, 60.0, 0, 1.0), None);
     assert_eq!(samples_for_timeline_frame(0, 60.0, 48_000, 0.0), None);
+}
+
+#[test]
+fn preview_decoder_is_reset_only_when_the_project_changes() {
+    let key = |project_instance_id, document_revision| PreviewSourceKey {
+        project_instance_id,
+        document_revision,
+        project_path: None,
+    };
+    assert!(preview_needs_decoder_reset(None, &key(1, 1)));
+    // A drag bumps the revision every tick; the decoder must keep working.
+    assert!(!preview_needs_decoder_reset(Some(&key(1, 1)), &key(1, 2)));
+    assert!(preview_needs_decoder_reset(Some(&key(1, 2)), &key(2, 2)));
 }
 
 #[test]
@@ -524,6 +539,7 @@ fn shortcut_matching_uses_the_platform_accelerator_modifier() {
     // What the backend reports for Control on Windows and Linux, and for Command
     // on macOS, where the Command key arrives in the meta bit.
     let control_save = ShortcutInput {
+        repeat: false,
         text: "s".to_owned(),
         alt: false,
         control: true,
@@ -538,6 +554,7 @@ fn shortcut_matching_uses_the_platform_accelerator_modifier() {
 
     // Case is carried by the modifier bits, not by the character.
     let shifted = ShortcutInput {
+        repeat: false,
         text: "S".to_owned(),
         shift: true,
         ..control_save.clone()
@@ -548,6 +565,7 @@ fn shortcut_matching_uses_the_platform_accelerator_modifier() {
 #[test]
 fn macos_command_matches_the_ctrl_bindings_and_keeps_ctrl_working() {
     let command_save = ShortcutInput {
+        repeat: false,
         text: "s".to_owned(),
         alt: false,
         control: false,
@@ -562,6 +580,7 @@ fn macos_command_matches_the_ctrl_bindings_and_keeps_ctrl_working() {
         assert!(shortcut_matches("Meta+S", &command_save));
         // The AviUtl habit keeps working: Control is the accelerator as well.
         let physical_control = ShortcutInput {
+            repeat: false,
             control: true,
             meta: false,
             ..command_save.clone()
@@ -579,6 +598,7 @@ fn a_control_character_answers_the_letter_it_stands_for() {
     // Backends that follow the terminal convention report `^Z` as `\u{1a}`
     // while Control is held.
     let control_z = ShortcutInput {
+        repeat: false,
         text: "\u{1a}".to_owned(),
         alt: false,
         control: true,
@@ -590,6 +610,7 @@ fn a_control_character_answers_the_letter_it_stands_for() {
 
     // Without Control the same character is just a character, not a binding.
     let bare = ShortcutInput {
+        repeat: false,
         control: false,
         ..control_z.clone()
     };
@@ -597,9 +618,60 @@ fn a_control_character_answers_the_letter_it_stands_for() {
 }
 
 #[test]
+fn a_bare_modifier_press_is_not_the_control_letter_its_code_names() {
+    let command = ShortcutInput {
+        repeat: false,
+        text: "\u{0011}".to_owned(),
+        alt: false,
+        control: true,
+        shift: false,
+        meta: false,
+    };
+    let mut gate = ShortcutModifierGate::default();
+    assert!(gate.suppress_modifier_press(&command));
+
+    // With the modifier held, the next press is the letter of the chord. A
+    // terminal-style backend may still report it as the control character.
+    let chord = ShortcutInput {
+        repeat: false,
+        text: "\u{0011}".to_owned(),
+        ..command.clone()
+    };
+    assert!(!gate.suppress_modifier_press(&chord));
+    assert!(shortcut_matches("Ctrl+Q", &chord));
+
+    // Auto-repeat of the held modifier is the modifier again, not a letter.
+    let repeat = ShortcutInput {
+        repeat: true,
+        ..chord.clone()
+    };
+    assert!(gate.suppress_modifier_press(&repeat));
+
+    // Releasing the modifier starts the next press from rest again.
+    gate.note_release(false, false, false, false);
+    assert!(gate.suppress_modifier_press(&command));
+    assert!(gate.suppress_modifier_press(&ShortcutInput {
+        repeat: true,
+        ..command.clone()
+    }));
+
+    // On macOS a Command chord arrives as the literal letter, not a control
+    // character; it must still match after the modifier press was ignored.
+    let letter_q = ShortcutInput {
+        text: "q".to_owned(),
+        ..command.clone()
+    };
+    let mut gate = ShortcutModifierGate::default();
+    assert!(gate.suppress_modifier_press(&command));
+    assert!(!gate.suppress_modifier_press(&letter_q));
+    assert!(shortcut_matches("Ctrl+Q", &letter_q));
+}
+
+#[test]
 fn recording_a_command_shortcut_on_macos_keeps_the_ctrl_spelling() {
     use crate::shortcuts::record_shortcut;
     let recorded = record_shortcut(ShortcutInput {
+        repeat: false,
         text: "s".to_owned(),
         alt: false,
         control: false,
@@ -612,6 +684,7 @@ fn recording_a_command_shortcut_on_macos_keeps_the_ctrl_spelling() {
         assert!(shortcut_matches(
             recorded.as_deref().expect("recorded"),
             &ShortcutInput {
+                repeat: false,
                 text: "s".to_owned(),
                 alt: false,
                 control: false,

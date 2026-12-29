@@ -45,6 +45,120 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Timeline audio decoders now carry the source file's modified time and length;
+  replacing an audio file at the same path reopens the decoder and updates script
+  audio on the next preview mix while ordinary edits keep the warm decoder. A
+  decoder cached while metadata was unavailable also reopens once the stamp appears.
+- Audio-only group targets no longer run visual animation scripts, and the live
+  preview drains a completed same-project frame before an edit invalidates pending
+  work. The preview omission log dedupe set is bounded.
+- A normal-return animation script whose transform is rejected as non-finite now
+  records the same omission as other script failures. Preview omission logs are
+  deduplicated for the current source revision and scene.
+- Review follow-up: group animations run only on their covered targets (not on the
+  control clip itself) and report runtime/invalid script failures as export omissions;
+  live preview now logs the same omissions. Group control scale multiplies the target's
+  scale, timed and untimed script transform queries share one pre-basic-effect stage,
+  scene equality memoizes shared capture pairs, and cached video decoders are evicted
+  when the file's stamp changes.
+- Animation script budget exhaustion is now carried from `SceneFramePlan` through
+  `PreviewPlanner.omitted_animation`, so desktop export fails instead of encoding a
+  frame with silently missing animations. Same-project source revisions reject pending
+  older decode generations while retaining caches, and image-cache hits verify the
+  file's modification time and size so a replaced image at the same path is reread.
+- Frame-buffer captures and clipping masks now share Arc-backed scene trees instead of
+  cloning each captured subtree. Decoding is memoized per shared scene, nested textures
+  are rendered once per compose generation, and script/video-path scans visit shared
+  captures once. A regression test with alternating clipped objects and frame buffers
+  bounds both the retained preview/decoded node counts.
+- Review follow-up: inherited section queries now use the target clip's midpoint
+  origins before applying the clock offset; frame-buffer captures preserve lower
+  sources' clipping masks; and source changes submit a fresh preview request so a
+  relinked file retries even when the planned scene compares equal.
+- Review fixes for the ExEdit work: imported standalone filter objects mark their frame
+  buffers as replacements so the unfiltered lower sources are not drawn a second time;
+  `exo_rotation` works without a separate transform; inherited effect indices clear
+  disabled originals; inherited track queries use the control-relative clock; absent
+  `sameGroupOnly` keeps the legacy layer-range behavior; shadow strength uses percent
+  units; Chinese 反転 flag aliases work; ripple is a sequential pass with the node's
+  clock; the import report closes with the app; waveform rows compare values and are
+  cleared when the project instance changes.
+- Preferences now has an AviUtl compatibility section with a folder picker for an
+  installed AviUtl package. The classic ExEdit script bodies (exedit.anm and the
+  script folder) are read from that folder by the next import; there was previously
+  no way to configure the package root without editing settings.json by hand.
+- Standalone ExEdit 基本効果 `座標` filter objects import as frame-buffer clips with a
+  transform, applying to the composition below them.
+- ExEdit 基本効果 `回転` now adds to the object's rotation (directly or through a
+  group control). `拡大率` is an additive `exo_zoom` effect whose separate X and Y
+  stretch tracks are re-encoded into Freya's uniform scale plus aspect, so non-uniform
+  and animated axis factors are kept. Sample import: translated 535 → 545,
+  placeholders 89 → 79.
+- The Japanese ExEdit `シャドー` filter (and its `濃さ` track) now resolves through
+  the existing shadow mapping; previously only the Chinese and English aliases were
+  recognized and Japanese object files stayed placeholders.
+- The classic ExEdit `反転` filter now maps its five checkboxes (上下, 左右, 輝度,
+  色相, 透明度) to the existing `aviutl_invert` renderer instead of becoming a
+  placeholder. It is not used by the sample, so its counts are unchanged.
+- Classic ExEdit 波紋 (base mode) imports as `exo_ripple` and renders with its pixel
+  units: 中心X/Y is a screen-relative centre, 幅 the wavelength, 高さ the radial
+  amplitude and 速度 the outward speed. 波紋数/間隔/増幅減衰回数 (advanced mode) stay
+  a disabled placeholder. Sample import: translated 545 → 553, placeholders 79 → 71.
+- The グループ制御 `同じグループのオブジェクトを対象にする` checkbox is imported and
+  honored: when on, a group control only targets objects with its own native group id
+  (an ungrouped control targets ungrouped objects). The imported clip group is now
+  carried into cached layer evaluation, and `.aup` project imports map each source
+  `exoGroup` number to a fresh native group id per scene, so the checkbox can tell
+  members apart on that path too.
+- The グループ制御 `上位グループ制御の影響を受ける` checkbox now has effect: a group
+  control with it off blocks group controls above it for the layers it covers (both
+  transforms and inherited filters). It is imported from the old `.aup`/`.exo` checkbox
+  and exposed on the GroupControl object for native projects.
+- A グループ制御's extra filters now reach the layers it controls: each frame, active
+  group controls' colour shift, fade, blur and animation scripts are merged into every
+  covered layer's effect stack. Group scripts keep the control's own trackbars and
+  filter stack while running with the target's object identity and time. This closes
+  the last gap that kept the imported sample's 61 animation scripts from animating.
+- Classic AviUtl imports translate グループ制御 objects into GroupControl clips. The
+  対象レイヤー数 comes from an object file's `range=` or the first little-endian i32
+  of the project's filter extension block; X/Y/Z, scale and the three rotations keep
+  their tracks. `アニメーション効果` entries with an empty name now resolve the script
+  by their exedit.anm index from the configured AviUtl package instead of becoming
+  placeholders.
+- `色ずれ` is translated as a colour-shift effect: ずれ幅/角度/強さ keep their tracks and
+  the six type variants select which two RGB channels move in opposite directions.
+  The sample's 101 colour-shift filters are no longer placeholders (translated goes
+  426 → 527, notes 198 → 97 before scripts are configured).
+- A filter effect object in an AviUtl object or project file imports as a frame-buffer
+  clip carrying that filter, instead of being treated as an unknown media object. A
+  filter such as 放射ブラー now applies to the layers below it.
+- Import notes now distinguish a built-in ExEdit capability that is not ported yet
+  (group/camera control objects, 波紋, ワイプ, …) from an effect with no Freya
+  counterpart at all, so a preserved item no longer implies the feature is impossible.
+- HEVC exports in MP4 use the `hvc1` sample entry instead of FFmpeg's default `hev1`,
+  which QuickTime reports as an incompatible format. H.264 exports were unaffected.
+- Reaching the end of the timeline pauses playback without moving the playhead, and
+  that state change is now reported to the window. Previously the transport controls
+  could stay on their "playing" state at the end, so pressing pause did nothing.
+- Import reports open in a scrollable window with a reachable Close button instead of
+  the native message box, which grew past the screen when an AviUtl project had
+  hundreds of notes and left only Enter able to dismiss it. Repeated notes are
+  grouped with a count, so a 237-object import shows a handful of lines rather than
+  hundreds of identical ones. The window also follows the configured light/dark
+  theme instead of always starting from the system appearance.
+- Timeline layers stack like AviUtl again: layer 1 is at the back and every higher
+  number is drawn over it. The compositor sorted equal-depth layers in the opposite
+  order, so an object on layer 2 appeared behind the one on layer 1.
+- Preview redraw and audio waveforms keep up with an object-settings drag. The preview
+  decoder was reset on every document revision, discarding each in-flight frame, and
+  the waveform cache was cleared and rebuilt on every revision as well. The decoder
+  is now reset only when the project changes, and waveforms rebuild once the document
+  has settled, keeping the previous bars visible meanwhile.
+- A modifier key pressed on its own no longer runs the shortcut whose control character
+  shares its key code. On macOS a bare Command press was read as Ctrl+Q and quit the
+  application without logging anything. A modifier press is now recognized only when
+  it is the press that turns the modifier on; the chord letter and auto-repeat keep
+  their shortcuts.
 - AviUtl object and project imports no longer read the object-file `overlay` marker as
   clip-by-upper-object. ExEdit writes `overlay=1` for every media or media-filter object
   and marks 上のオブジェクトでクリッピング with its own `clipping=1`; ordinary imported

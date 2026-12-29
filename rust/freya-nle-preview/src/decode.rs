@@ -23,7 +23,7 @@ pub enum DecodeKind {
     Video,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum PreviewContent {
     Media {
         path: PathBuf,
@@ -51,11 +51,11 @@ pub enum PreviewContent {
         height: u32,
     },
     Scene {
-        scene: Box<PreviewScene>,
+        scene: Arc<PreviewScene>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreviewScene {
     pub instance_key: u64,
     /// Root timeline input, shared by nested layers, masks and frame buffers.
@@ -67,14 +67,152 @@ pub struct PreviewScene {
     pub layers: Vec<PreviewSource>,
 }
 
+type SceneEqPairs = HashMap<(usize, usize), bool>;
+
+impl PartialEq for PreviewScene {
+    fn eq(&self, other: &Self) -> bool {
+        preview_scene_eq(self, other, &mut SceneEqPairs::new())
+    }
+}
+
+impl PartialEq for PreviewSource {
+    fn eq(&self, other: &Self) -> bool {
+        preview_source_eq(self, other, &mut SceneEqPairs::new())
+    }
+}
+
+impl PartialEq for PreviewContent {
+    fn eq(&self, other: &Self) -> bool {
+        preview_content_eq(self, other, &mut SceneEqPairs::new())
+    }
+}
+
+fn preview_scene_eq(left: &PreviewScene, right: &PreviewScene, seen: &mut SceneEqPairs) -> bool {
+    if std::ptr::eq(left, right) {
+        return true;
+    }
+    let pair = (
+        left as *const PreviewScene as usize,
+        right as *const PreviewScene as usize,
+    );
+    if let Some(&equal) = seen.get(&pair) {
+        return equal;
+    }
+    // An optimistic entry terminates repeated visits through shared references.
+    seen.insert(pair, true);
+    let equal = left.instance_key == right.instance_key
+        && left.script_audio == right.script_audio
+        && left.width == right.width
+        && left.height == right.height
+        && left.camera == right.camera
+        && left.opaque_background == right.opaque_background
+        && left.layers.len() == right.layers.len()
+        && left
+            .layers
+            .iter()
+            .zip(&right.layers)
+            .all(|(left, right)| preview_source_eq(left, right, seen));
+    seen.insert(pair, equal);
+    equal
+}
+
+fn preview_source_eq(left: &PreviewSource, right: &PreviewSource, seen: &mut SceneEqPairs) -> bool {
+    left.clip_id == right.clip_id
+        && left.animation == right.animation
+        && preview_content_eq(&left.content, &right.content, seen)
+        && left.timeline_layer == right.timeline_layer
+        && left.transform == right.transform
+        && left.blend_mode == right.blend_mode
+        && left.crop == right.crop
+        && match (&left.mask, &right.mask) {
+            (Some(left), Some(right)) => preview_scene_eq(left, right, seen),
+            (None, None) => true,
+            _ => false,
+        }
+        && left.effects == right.effects
+}
+
+fn preview_content_eq(
+    left: &PreviewContent,
+    right: &PreviewContent,
+    seen: &mut SceneEqPairs,
+) -> bool {
+    match (left, right) {
+        (
+            PreviewContent::Media {
+                path: left_path,
+                kind: left_kind,
+                playback: left_playback,
+            },
+            PreviewContent::Media {
+                path: right_path,
+                kind: right_kind,
+                playback: right_playback,
+            },
+        ) => left_path == right_path && left_kind == right_kind && left_playback == right_playback,
+        (
+            PreviewContent::Shape {
+                plan: left_plan,
+                timestamp_seconds: left_time,
+            },
+            PreviewContent::Shape {
+                plan: right_plan,
+                timestamp_seconds: right_time,
+            },
+        ) => left_plan == right_plan && left_time == right_time,
+        (PreviewContent::Text { plan: left_plan }, PreviewContent::Text { plan: right_plan }) => {
+            left_plan == right_plan
+        }
+        (
+            PreviewContent::Procedural {
+                plan: left_plan,
+                timestamp_seconds: left_time,
+            },
+            PreviewContent::Procedural {
+                plan: right_plan,
+                timestamp_seconds: right_time,
+            },
+        ) => left_plan == right_plan && left_time == right_time,
+        (
+            PreviewContent::Script { plan: left_plan },
+            PreviewContent::Script { plan: right_plan },
+        ) => left_plan == right_plan,
+        (
+            PreviewContent::NativeCanvas {
+                width: left_width,
+                height: left_height,
+            },
+            PreviewContent::NativeCanvas {
+                width: right_width,
+                height: right_height,
+            },
+        ) => left_width == right_width && left_height == right_height,
+        (
+            PreviewContent::Scene { scene: left_scene },
+            PreviewContent::Scene { scene: right_scene },
+        ) => preview_scene_eq(left_scene, right_scene, seen),
+        _ => false,
+    }
+}
+
 impl PreviewScene {
     pub(crate) fn has_scripts(&self) -> bool {
+        self.has_scripts_in(&mut HashSet::new())
+    }
+
+    fn has_scripts_in(&self, seen: &mut HashSet<usize>) -> bool {
+        if !seen.insert(self as *const Self as usize) {
+            return false;
+        }
         self.layers.iter().any(|layer| {
             layer.animation.is_some()
-                || layer.mask.as_ref().is_some_and(|mask| mask.has_scripts())
+                || layer
+                    .mask
+                    .as_deref()
+                    .is_some_and(|mask| mask.has_scripts_in(seen))
                 || match &layer.content {
                     PreviewContent::Script { .. } => true,
-                    PreviewContent::Scene { scene } => scene.has_scripts(),
+                    PreviewContent::Scene { scene } => scene.has_scripts_in(seen),
                     _ => false,
                 }
         })
@@ -112,7 +250,7 @@ impl ScriptAudioPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PreviewSource {
     pub clip_id: i32,
     /// CPU animation prefix and number of baked GPU passes it replaces on success.
@@ -122,7 +260,7 @@ pub struct PreviewSource {
     pub transform: LayerTransform,
     pub blend_mode: BlendMode,
     pub crop: LayerCrop,
-    pub mask: Option<Box<PreviewScene>>,
+    pub mask: Option<Arc<PreviewScene>>,
     pub effects: Vec<VisualEffect>,
 }
 
@@ -508,11 +646,13 @@ struct DecodeResult {
     batch: PreviewBatch,
 }
 
+#[derive(Clone)]
 pub enum DecodedContent {
     Frame(Arc<VideoFrame>),
-    Scene(Box<DecodedScene>),
+    Scene(Arc<DecodedScene>),
 }
 
+#[derive(Clone)]
 pub struct DecodedLayer {
     pub cache_key: u64,
     /// True only when this layer actually sampled earlier timeline layers.
@@ -523,7 +663,7 @@ pub struct DecodedLayer {
     pub transform: LayerTransform,
     pub blend_mode: BlendMode,
     pub crop: LayerCrop,
-    pub mask: Option<Box<DecodedScene>>,
+    pub mask: Option<Arc<DecodedScene>>,
     pub effects: Vec<VisualEffect>,
     pub content: DecodedContent,
 }
@@ -552,6 +692,7 @@ impl DecodedLayer {
     }
 }
 
+#[derive(Clone)]
 pub struct DecodedScene {
     pub instance_key: u64,
     pub width: u32,
@@ -581,10 +722,6 @@ pub fn frame_buffer_scene(
             .iter()
             .filter(|source| source.timeline_layer < timeline_layer)
             .cloned()
-            .map(|mut source| {
-                source.mask = None;
-                source
-            })
             .collect(),
     }
 }
@@ -679,6 +816,13 @@ impl MediaPreview {
         self.submit(scene, None);
     }
 
+    /// Reject completions of requests already in flight without clearing decoder
+    /// caches. Playback calls this when a document revision makes an older result
+    /// stale, then submits the revised scene as a fresh request.
+    pub fn invalidate_pending(&mut self) {
+        self.minimum_valid_generation = self.generation.wrapping_add(1);
+    }
+
     /// Use the encoder's own mix, including its exact audio clock and plugin
     /// history. Only the decode worker waits for it, and only on first use.
     pub fn request_export(
@@ -754,7 +898,7 @@ fn run_worker(
     wake: Arc<dyn Fn() + Send + Sync>,
     capture: &mut CaptureFrame<'_>,
 ) {
-    let mut videos = HashMap::<PathBuf, VideoDecoder>::new();
+    let mut videos = VideoCache::new();
     let mut images = ImageCache::default();
     let mut native_canvases = HashMap::<(u32, u32), Arc<VideoFrame>>::new();
     let mut mixer = TimelineAudioMixer::default();
@@ -817,6 +961,17 @@ fn run_worker(
 }
 
 fn collect_video_paths(scene: &PreviewScene, paths: &mut HashSet<PathBuf>) {
+    collect_video_paths_in(scene, paths, &mut HashSet::new());
+}
+
+fn collect_video_paths_in(
+    scene: &PreviewScene,
+    paths: &mut HashSet<PathBuf>,
+    seen: &mut HashSet<usize>,
+) {
+    if !seen.insert(scene as *const PreviewScene as usize) {
+        return;
+    }
     for source in &scene.layers {
         match &source.content {
             PreviewContent::Media {
@@ -826,18 +981,45 @@ fn collect_video_paths(scene: &PreviewScene, paths: &mut HashSet<PathBuf>) {
             } => {
                 paths.insert(path.clone());
             }
-            PreviewContent::Scene { scene } => collect_video_paths(scene, paths),
+            PreviewContent::Scene { scene } => collect_video_paths_in(scene, paths, seen),
             _ => {}
         }
         if let Some(mask) = &source.mask {
-            collect_video_paths(mask, paths);
+            collect_video_paths_in(mask, paths, seen);
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ImageStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+struct CachedImage {
+    frame: Arc<VideoFrame>,
+    access: u64,
+    stamp: Option<ImageStamp>,
+}
+
+fn image_stamp(path: &PathBuf) -> Option<ImageStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(ImageStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+struct CachedVideo {
+    decoder: VideoDecoder,
+    stamp: Option<ImageStamp>,
+}
+
+type VideoCache = HashMap<PathBuf, CachedVideo>;
+
 #[derive(Default)]
 struct ImageCache {
-    frames: HashMap<PathBuf, (Arc<VideoFrame>, u64)>,
+    frames: HashMap<PathBuf, CachedImage>,
     bytes: usize,
     budget: usize,
     access: u64,
@@ -860,22 +1042,34 @@ impl ImageCache {
             let Some(path) = self
                 .frames
                 .iter()
-                .min_by_key(|(_, (_, access))| *access)
+                .min_by_key(|(_, entry)| entry.access)
                 .map(|(path, _)| path.clone())
             else {
                 break;
             };
-            if let Some((frame, _)) = self.frames.remove(&path) {
-                self.bytes -= frame.rgba.len();
+            if let Some(entry) = self.frames.remove(&path) {
+                self.bytes -= entry.frame.rgba.len();
             }
         }
     }
 
     fn get(&mut self, path: &PathBuf) -> Option<Arc<VideoFrame>> {
-        let (frame, access) = self.frames.get_mut(path)?;
+        let cached_stamp = self.frames.get(path)?.stamp;
+        // A file replaced under the same path (or restored after being missing)
+        // changes its metadata. Drop that entry so the caller decodes it again
+        // instead of replaying stale pixels for the new document revision.
+        if let (Some(cached), Some(current)) = (cached_stamp, image_stamp(path))
+            && cached != current
+        {
+            if let Some(old) = self.frames.remove(path) {
+                self.bytes -= old.frame.rgba.len();
+            }
+            return None;
+        }
+        let entry = self.frames.get_mut(path)?;
         self.access = self.access.saturating_add(1);
-        *access = self.access;
-        Some(Arc::clone(frame))
+        entry.access = self.access;
+        Some(Arc::clone(&entry.frame))
     }
 
     fn insert(&mut self, path: PathBuf, frame: Arc<VideoFrame>) {
@@ -883,12 +1077,19 @@ impl ImageCache {
         if bytes > self.budget {
             return;
         }
-        if let Some((old, _)) = self.frames.remove(&path) {
-            self.bytes -= old.rgba.len();
+        if let Some(old) = self.frames.remove(&path) {
+            self.bytes -= old.frame.rgba.len();
         }
         self.evict_to(self.budget - bytes);
         self.access = self.access.saturating_add(1);
-        self.frames.insert(path, (frame, self.access));
+        self.frames.insert(
+            path.clone(),
+            CachedImage {
+                frame,
+                access: self.access,
+                stamp: image_stamp(&path),
+            },
+        );
         self.bytes += bytes;
     }
 }
@@ -900,13 +1101,48 @@ struct FrameReaders<'a> {
 
 fn decode_with_capture(
     scene: PreviewScene,
-    videos: &mut HashMap<PathBuf, VideoDecoder>,
+    videos: &mut VideoCache,
     images: &mut ImageCache,
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
     errors: &mut Vec<String>,
     readers: &mut FrameReaders<'_>,
 ) -> DecodedScene {
+    // One memo table per decode request. Captured scenes are shared by pointer, so
+    // a repeated capture reuses both the retained tree and its decoded result.
+    let mut decoded_scenes = HashMap::new();
+    let decoded = decode_shared(
+        Arc::new(scene),
+        videos,
+        images,
+        native_canvases,
+        text,
+        errors,
+        readers,
+        &mut decoded_scenes,
+    );
+    (*decoded).clone()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_shared(
+    scene: Arc<PreviewScene>,
+    videos: &mut VideoCache,
+    images: &mut ImageCache,
+    native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
+    text: &TextRasterizer,
+    errors: &mut Vec<String>,
+    readers: &mut FrameReaders<'_>,
+    decoded_scenes: &mut HashMap<usize, Arc<DecodedScene>>,
+) -> Arc<DecodedScene> {
+    let cache_key = Arc::as_ptr(&scene) as usize;
+    if let Some(cached) = decoded_scenes.get(&cache_key) {
+        return Arc::clone(cached);
+    }
+    let scene = match Arc::try_unwrap(scene) {
+        Ok(scene) => scene,
+        Err(scene) => (*scene).clone(),
+    };
     let mut prefix = DecodedScene {
         instance_key: scene.instance_key,
         width: scene.width,
@@ -931,17 +1167,16 @@ fn decode_with_capture(
         } = source;
         let mut reads_frame = false;
         let decoded = match content {
-            PreviewContent::Scene { scene } => {
-                DecodedContent::Scene(Box::new(decode_with_capture(
-                    *scene,
-                    videos,
-                    images,
-                    native_canvases,
-                    text,
-                    errors,
-                    readers,
-                )))
-            }
+            PreviewContent::Scene { scene } => DecodedContent::Scene(decode_shared(
+                scene,
+                videos,
+                images,
+                native_canvases,
+                text,
+                errors,
+                readers,
+                decoded_scenes,
+            )),
             content => {
                 let mut read = || {
                     if prefix
@@ -1063,26 +1298,29 @@ fn decode_with_capture(
             blend_mode,
             crop,
             mask: mask.map(|scene| {
-                Box::new(decode_with_capture(
-                    *scene,
+                decode_shared(
+                    scene,
                     videos,
                     images,
                     native_canvases,
                     text,
                     errors,
                     readers,
-                ))
+                    decoded_scenes,
+                )
             }),
             effects,
             content: decoded,
         });
     }
-    prefix
+    let decoded = Arc::new(prefix);
+    decoded_scenes.insert(cache_key, Arc::clone(&decoded));
+    decoded
 }
 
 fn decode_source(
     content: &PreviewContent,
-    videos: &mut HashMap<PathBuf, VideoDecoder>,
+    videos: &mut VideoCache,
     images: &mut ImageCache,
     native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
     text: &TextRasterizer,
@@ -1105,13 +1343,21 @@ fn decode_source(
             kind: DecodeKind::Video,
             playback,
         } => {
+            let stamp = image_stamp(path);
+            let stale = videos.get(path).is_some_and(|cached| {
+                matches!((cached.stamp, stamp), (Some(cached), Some(current)) if cached != current)
+            });
+            if stale {
+                videos.remove(path);
+            }
             if !videos.contains_key(path) {
                 let decoder = VideoDecoder::open(path).map_err(|error| error.to_string())?;
-                videos.insert(path.clone(), decoder);
+                videos.insert(path.clone(), CachedVideo { decoder, stamp });
             }
-            let decoder = videos
+            let decoder = &mut videos
                 .get_mut(path)
-                .expect("video decoder was inserted above");
+                .expect("video decoder was inserted above")
+                .decoder;
             let timestamp_seconds = playback.timestamp_seconds(decoder.source_fps());
             Ok(Arc::new(
                 decoder
@@ -1179,13 +1425,15 @@ fn decode_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PreviewPlanner;
     use freya_nle_core::api::{
-        RgbaColor, ShapeGradientKind, ShapeKind, TextAlignment, TextRenderPlan,
+        RgbaColor, ShapeGradientKind, ShapeKind, TextAlignment, TextRenderPlan, TimelineState,
     };
+    use serde_json::json;
 
     fn decode_scene(
         scene: PreviewScene,
-        videos: &mut HashMap<PathBuf, VideoDecoder>,
+        videos: &mut VideoCache,
         images: &mut ImageCache,
         native_canvases: &mut HashMap<(u32, u32), Arc<VideoFrame>>,
         text: &TextRasterizer,
@@ -3115,6 +3363,32 @@ mod tests {
     }
 
     #[test]
+    fn replacing_an_image_at_the_same_path_invalidates_cached_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.img");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let frame = || {
+            Arc::new(VideoFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+                timestamp_seconds: 0.0,
+            })
+        };
+        let mut cache = ImageCache::default();
+        cache.set_budget(1024);
+        cache.insert(path.clone(), frame());
+        assert!(cache.get(&path).is_some());
+
+        std::fs::write(&path, b"bbbbbbbb").unwrap();
+        assert!(cache.get(&path).is_none());
+        assert_eq!(cache.bytes, 0);
+
+        cache.insert(path.clone(), frame());
+        assert!(cache.get(&path).is_some());
+    }
+
+    #[test]
     fn active_video_paths_include_nested_scenes_and_masks() {
         use freya_nle_core::api::{SceneRenderPlan, TimelineState};
         let document = TimelineState::from_json(br#"{
@@ -3147,9 +3421,9 @@ mod tests {
         mask.layers.push(source);
         let mut root_source = shape_source(20);
         root_source.content = PreviewContent::Scene {
-            scene: Box::new(nested),
+            scene: Arc::new(nested),
         };
-        root_source.mask = Some(Box::new(mask));
+        root_source.mask = Some(Arc::new(mask));
         let mut root = empty_scene();
         root.layers.push(root_source);
         let mut paths = HashSet::new();
@@ -3305,6 +3579,50 @@ mod tests {
     }
 
     #[test]
+    fn invalidating_pending_rejects_in_flight_results_before_the_next_request() {
+        let mut preview = MediaPreview::new(Arc::new(|| {}));
+        let scene = PreviewScene {
+            instance_key: 1,
+            script_audio: None,
+            width: 1,
+            height: 1,
+            camera: None,
+            opaque_background: false,
+            layers: Vec::new(),
+        };
+
+        preview.request_fresh(scene.clone());
+        let stale = preview.generation;
+        preview.invalidate_pending();
+        preview.request_fresh(scene);
+        assert!(!preview.accepts_completed_generation(stale));
+        assert!(preview.accepts_completed_generation(preview.generation));
+    }
+
+    #[test]
+    fn a_completed_frame_can_be_drained_before_an_edit_invalidates_pending_work() {
+        let (ready, received) = std::sync::mpsc::channel();
+        let mut preview = MediaPreview::new(Arc::new(move || {
+            let _ = ready.send(());
+        }));
+        let scene = empty_scene();
+        preview.request_fresh(scene.clone());
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let completed = preview.generation;
+        assert_eq!(
+            preview.poll().expect("completed frame").generation,
+            completed
+        );
+
+        preview.invalidate_pending();
+        preview.request_fresh(scene);
+        assert!(!preview.accepts_completed_generation(completed));
+        assert!(preview.accepts_completed_generation(preview.generation));
+    }
+
+    #[test]
     fn reset_rejects_results_from_the_previous_preview_source() {
         let mut preview = MediaPreview::new(Arc::new(|| {}));
         let scene = PreviewScene {
@@ -3406,7 +3724,7 @@ mod tests {
                 clip_id: 9,
                 animation: None,
                 content: PreviewContent::Scene {
-                    scene: Box::new(PreviewScene {
+                    scene: Arc::new(PreviewScene {
                         instance_key: 22,
                         script_audio: None,
                         width: 640,
@@ -3544,5 +3862,109 @@ mod tests {
         .expect("nearest upper mask");
         assert_eq!(scene.layers, vec![first_layer_two]);
         assert!(!scene.opaque_background);
+    }
+
+    fn count_preview_scene_nodes(scene: &PreviewScene, seen: &mut HashSet<usize>) -> usize {
+        if !seen.insert(scene as *const PreviewScene as usize) {
+            return 0;
+        }
+        let mut count = 1;
+        for layer in &scene.layers {
+            if let PreviewContent::Scene { scene } = &layer.content {
+                count += count_preview_scene_nodes(scene, seen);
+            }
+            if let Some(mask) = &layer.mask {
+                count += count_preview_scene_nodes(mask, seen);
+            }
+        }
+        count
+    }
+
+    fn count_decoded_scene_nodes(scene: &DecodedScene, seen: &mut HashSet<usize>) -> usize {
+        if !seen.insert(scene as *const DecodedScene as usize) {
+            return 0;
+        }
+        let mut count = 1;
+        for layer in &scene.layers {
+            if let DecodedContent::Scene(scene) = &layer.content {
+                count += count_decoded_scene_nodes(scene, seen);
+            }
+            if let Some(mask) = &layer.mask {
+                count += count_decoded_scene_nodes(mask, seen);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn repeated_frame_buffer_and_clipped_captures_share_one_tree_and_one_decode() {
+        const PAIRS: i32 = 22;
+        let mut clips = vec![json!({
+            "id": 1, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+            "layer": 0, "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]
+        })];
+        let mut id = 2;
+        for pair in 0..PAIRS {
+            clips.push(json!({
+                "id": id, "sceneId": 1, "type": "rect", "start": 0, "duration": 30,
+                "layer": pair * 2 + 1, "clipByUpperObject": true,
+                "effects": [{"id": "rect", "params": {"sizeW": 20, "sizeH": 20}}]
+            }));
+            id += 1;
+            clips.push(json!({
+                "id": id, "sceneId": 1, "type": "frame_buffer", "start": 0, "duration": 30,
+                "layer": pair * 2 + 2,
+                "effects": [
+                    {"id": "frame_buffer", "params": {"replaceBelow": true}},
+                    {"id": "monochrome", "params": {"strength": 100.0}}
+                ]
+            }));
+            id += 1;
+        }
+        let value = json!({
+            "version": 3,
+            "scenes": [{"id": 1, "name": "Root", "duration": 30}],
+            "clips": clips
+        });
+        let document = TimelineState::from_json(&serde_json::to_vec(&value).unwrap())
+            .expect("shared-capture fixture")
+            .snapshot();
+        let mut planner = PreviewPlanner::new(&document, None);
+        let planned = planner.build(&document, 1, 0).expect("scene plans");
+
+        let mut seen = HashSet::new();
+        let preview_nodes = count_preview_scene_nodes(&planned.scene, &mut seen);
+        assert!(
+            preview_nodes <= 4 * PAIRS as usize + 2,
+            "the retained preview tree must stay linear, got {preview_nodes} nodes"
+        );
+        // Build the same capture graph independently: pointer equality must not be
+        // the only route to a quick answer for content-equivalent scenes.
+        let mut second_planner = PreviewPlanner::new(&document, None);
+        let second = second_planner
+            .build(&document, 1, 0)
+            .expect("second scene plan");
+        assert_eq!(planned.scene, second.scene);
+
+        let mut videos = HashMap::new();
+        let mut images = ImageCache::default();
+        let mut native_canvases = HashMap::new();
+        let text = TextRasterizer::new();
+        let mut errors = Vec::new();
+        let decoded = decode_scene(
+            planned.scene,
+            &mut videos,
+            &mut images,
+            &mut native_canvases,
+            &text,
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut seen = HashSet::new();
+        let decoded_nodes = count_decoded_scene_nodes(&decoded, &mut seen);
+        assert!(
+            decoded_nodes <= preview_nodes + 1,
+            "shared captures must decode once: {decoded_nodes} decoded nodes for {preview_nodes} preview nodes"
+        );
     }
 }

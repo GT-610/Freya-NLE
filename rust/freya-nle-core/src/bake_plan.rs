@@ -164,6 +164,9 @@ pub struct SceneFramePlan {
     pub layers: Vec<RenderLayerPlan>,
     pub audio: Vec<AudioLayerPlan>,
     pub camera: Option<CameraRenderPlan>,
+    /// Animations the planner refused because the shared frame script budget was
+    /// exhausted. Export must fail rather than encode the incomplete picture.
+    pub omitted_animation: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,6 +238,10 @@ pub struct EvaluatedEffect {
     pub effect_index: usize,
     pub id: String,
     pub params: BTreeMap<String, Value>,
+    /// When this effect is a filter inherited from an active グループ制御, the
+    /// owning clip index and the effect's index in that clip. `effect_index` is
+    /// then only the merge position in the target's effect list.
+    pub group_source: Option<(usize, usize)>,
 }
 
 /// Kind of media source attached to a render layer.
@@ -1016,6 +1023,7 @@ struct CachedClip {
     end_frame: i32,
     midpoints: Arc<[i32]>,
     clip_by_upper_object: bool,
+    group: Option<i32>,
     clip_type: String,
     audio_plugins: Vec<CachedEffect>,
     effects: Vec<CachedEffect>,
@@ -1023,6 +1031,7 @@ struct CachedClip {
 
 #[derive(Debug, Clone, Copy)]
 struct EvaluatedGroupControl {
+    clip_index: usize,
     layer: i32,
     layer_count: i32,
     x: f64,
@@ -1033,6 +1042,14 @@ struct EvaluatedGroupControl {
     rotation_y: f64,
     rotation_z: f64,
     opacity: f32,
+    /// ExEdit's 上位グループ制御の影響を受ける checkbox. When off, this control
+    /// blocks group controls above it for the layers it covers.
+    inherits_upper: bool,
+    /// The clip group the control belongs to (None = ungrouped).
+    group: Option<i32>,
+    /// 同じグループのオブジェクトを対象にする: when on, only objects in the same
+    /// group are targeted (ungrouped controls target ungrouped objects).
+    same_group_only: bool,
 }
 
 impl CachedClip {
@@ -1094,6 +1111,7 @@ impl CachedClip {
             .frames()
             .into(),
             clip_by_upper_object: clip.clip_by_upper_object,
+            group: clip.group,
             clip_type: clip.clip_type.clone(),
             audio_plugins,
             effects,
@@ -1691,6 +1709,7 @@ impl BakePlan {
         let selected = self.selected_clips(key);
         let mut frame_layers = Vec::new();
         let mut frame_audio = Vec::new();
+        let mut omitted_animation = Vec::new();
         // One instruction allowance per frame for every animation script in it, so a
         // runaway script cannot eat the bake thread indefinitely.
         let mut script_budget = crate::exo::ScriptDrawBudget::default();
@@ -1721,7 +1740,7 @@ impl BakePlan {
             .filter_map(|&index| {
                 let clip = &self.clips[index];
                 (clip.start_frame <= key.current_frame && key.current_frame < clip.end_frame)
-                    .then(|| evaluated_group_control(clip, key.current_frame))
+                    .then(|| evaluated_group_control(index, clip, key.current_frame))
                     .flatten()
             })
             .collect::<Vec<_>>();
@@ -1894,8 +1913,16 @@ impl BakePlan {
                     effect_index,
                     id: effect.id.clone(),
                     params: evaluated_params,
+                    group_source: None,
                 });
             }
+            append_group_control_effects(
+                &mut evaluated_effects,
+                clip,
+                &group_controls,
+                &self.clips,
+                key.current_frame,
+            );
             let render = bake_render(render_input);
             if clip.start_frame <= key.current_frame && key.current_frame < clip.end_frame {
                 let mut transform = EvaluatedTransform {
@@ -1946,7 +1973,12 @@ impl BakePlan {
                                 .is_some_and(|body| !body.is_empty())
                     })
                 };
-                let animate = runnable("aviutl_anm_script").is_some();
+                // A group control's filters run once per covered target through
+                // `group_source`; running the same animation on the control clip
+                // itself would preview nothing and spend its scripts twice.
+                let animate = clip.clip_type != "GroupControl"
+                    && clip.clip_type != "audio"
+                    && runnable("aviutl_anm_script").is_some();
                 let custom =
                     runnable("aviutl_script").filter(|_| clip.clip_type == "aviutl_script");
                 let stack = std::cell::LazyCell::new(|| clip.script_stack());
@@ -1955,19 +1987,71 @@ impl BakePlan {
                 });
                 // Both script kinds see standard drawing, before animation,
                 // group transforms and layer offsets change the composite.
+                // `standard` is also the untimed base for `getvalue`; keep the
+                // basic-effect contributions below that snapshot so timed and
+                // untimed queries describe the same evaluation stage.
                 let standard = transform;
+                for zoom in evaluated_effects
+                    .iter()
+                    .filter(|effect| effect.id == "exo_zoom")
+                {
+                    let base = value_as_f64(zoom.params.get("zoom"), 100.0) / 100.0;
+                    let scale_x = base * value_as_f64(zoom.params.get("x"), 100.0) / 100.0;
+                    let scale_y = base * value_as_f64(zoom.params.get("y"), 100.0) / 100.0;
+                    scale_transform_xy(&mut transform, scale_x as f32, scale_y as f32);
+                }
+                // ExEdit's basic-effect 回転 adds to the object's rotation rather
+                // than replacing its whole transform. Direct filters and filters
+                // inherited from a group control are both in `evaluated_effects`.
+                for rotation in evaluated_effects
+                    .iter()
+                    .filter(|effect| effect.id == "exo_rotation")
+                {
+                    transform.rotation_x +=
+                        value_as_f64(rotation.params.get("rotationX"), 0.0) as f32;
+                    transform.rotation_y +=
+                        value_as_f64(rotation.params.get("rotationY"), 0.0) as f32;
+                    transform.rotation_z +=
+                        value_as_f64(rotation.params.get("rotationZ"), 0.0) as f32;
+                }
                 let make_script = |effect: &EvaluatedEffect| {
+                    // A filter inherited from a group control keeps that control's
+                    // filter stack and its own trackbars. The target still supplies
+                    // layer, object id and time: one group animation runs once per
+                    // target object, which is what seeded effects such as 点滅 use.
+                    let (source_clip_index, source_effect_index) =
+                        effect.group_source.unwrap_or((index, effect.effect_index));
+                    let source_clip = &self.clips[source_clip_index];
+                    let source_frame = key
+                        .current_frame
+                        .saturating_sub(source_clip.start_frame)
+                        .max(0);
+                    let script_stack = if source_clip_index == index {
+                        Arc::clone(&stack)
+                    } else {
+                        source_clip.script_stack()
+                    };
+                    let clock_offset = if self.fps > 0.0 {
+                        f64::from(clip.start_frame - source_clip.start_frame) / self.fps
+                    } else {
+                        0.0
+                    };
                     script_render_plan(
                         effect,
                         &ScriptPlanInputs {
-                            stack: Arc::clone(&stack),
+                            stack: reindexed_group_stack(
+                                script_stack,
+                                source_effect_index,
+                                effect.effect_index,
+                                Arc::clone(&stack.midpoints),
+                            ),
                             layers: ScriptLayers {
                                 scene: self.timed_scene(),
                                 start: clip.start_frame,
                             },
                             track_modes: script_track_modes(
-                                &clip.effects[effect.effect_index],
-                                relative_frame,
+                                &source_clip.effects[source_effect_index],
+                                source_frame,
                             ),
                             saving: self.saving,
                             layer: clip.layer,
@@ -1979,7 +2063,13 @@ impl BakePlan {
                             transform: standard,
                             camera: script_camera_at(camera_targets, clip.layer, &camera),
                             filter_object: clip.clip_type == "frame_buffer",
-                            base_curve: script_curves(self, index, effect.effect_index, &curves),
+                            base_curve: script_curves(
+                                self,
+                                source_clip_index,
+                                source_effect_index,
+                                &curves,
+                                clock_offset,
+                            ),
                         },
                     )
                 };
@@ -1995,6 +2085,8 @@ impl BakePlan {
                             .map(|s| (s.width.round() as u32, s.height.round() as u32)),
                         make_script,
                         &script_budget,
+                        clip.clip_id,
+                        &mut omitted_animation,
                     )
                 } else {
                     None
@@ -2002,7 +2094,8 @@ impl BakePlan {
                 // A text script sees and writes the object's own transform, so
                 // the group control and layer nudge are applied on top of what
                 // the script left rather than being folded into its inputs.
-                let group = apply_group_controls(&mut transform, clip.layer, &group_controls);
+                let group =
+                    apply_group_controls(&mut transform, clip.layer, clip.group, &group_controls);
                 if let Some(plan) = &mut animation {
                     plan.group = group;
                 }
@@ -2054,6 +2147,7 @@ impl BakePlan {
             layers: frame_layers,
             audio: frame_audio,
             camera,
+            omitted_animation,
         }
     }
 }
@@ -2709,6 +2803,7 @@ fn script_curve(
         fps: source.fps,
         points,
         expression,
+        time_offset: 0.0,
     })
 }
 
@@ -2719,6 +2814,7 @@ fn script_curves(
     clip: usize,
     effect: usize,
     base: &Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
+    time_offset: f64,
 ) -> Arc<BTreeMap<String, crate::exo::ScriptCurve>> {
     let source = &plan.clips[clip].effects[effect];
     let mut curves = Arc::clone(base);
@@ -2727,7 +2823,8 @@ fn script_curves(
         .iter()
         .filter(|key| key.starts_with("track"))
     {
-        if let Some(curve) = script_curve(plan, clip, effect, source, key) {
+        if let Some(mut curve) = script_curve(plan, clip, effect, source, key) {
+            curve.time_offset = time_offset;
             Arc::make_mut(&mut curves).insert(format!("track.{key}"), curve);
         }
     }
@@ -2895,12 +2992,33 @@ fn independent_filter(script: &ScriptRenderPlan) -> bool {
 /// zero, zoom and alpha at one — and `obj.getvalue` reads the standard drawing
 /// before the chain. Insert visual passes at the script's own stack position.
 /// A failed evaluation must leave neither a partial transform nor filters.
+/// Applies an ExEdit 拡大率 filter's independent X/Y factors on top of the
+/// transform's existing uniform scale and aspect. Freya's transform stores one
+/// uniform scale plus a signed aspect, so re-encode the resulting axis scales.
+fn scale_transform_xy(transform: &mut EvaluatedTransform, x_factor: f32, y_factor: f32) {
+    let scale = transform.scale_percent / 100.0;
+    let aspect = transform.aspect;
+    let current_x = scale * if aspect >= 0.0 { 1.0 + aspect } else { 1.0 };
+    let current_y = scale * if aspect < 0.0 { 1.0 - aspect } else { 1.0 };
+    let x = current_x * x_factor.max(0.0);
+    let y = current_y * y_factor.max(0.0);
+    if x >= y {
+        transform.scale_percent = y * 100.0;
+        transform.aspect = if y > 0.0 { x / y - 1.0 } else { 0.0 };
+    } else {
+        transform.scale_percent = x * 100.0;
+        transform.aspect = if x > 0.0 { 1.0 - y / x } else { 0.0 };
+    }
+}
+
 fn apply_animation_scripts(
     effects: &mut Vec<EvaluatedEffect>,
     transform: &mut EvaluatedTransform,
     object_size: Option<(u32, u32)>,
     make_script: impl Fn(&EvaluatedEffect) -> ScriptRenderPlan,
     budget: &crate::exo::ScriptDrawBudget,
+    clip_id: i32,
+    omitted_animation: &mut Vec<String>,
 ) -> Option<Box<AnimationRasterPlan>> {
     use crate::exo::ScriptDrawError as DrawError;
     let mut batch = crate::exo::ScriptAnimationBatch::default();
@@ -2945,13 +3063,44 @@ fn apply_animation_scripts(
                 object_size = None;
                 false
             }
-            Some(Err(DrawError::Budget | DrawError::InvalidInput)) => {
+            Some(Err(DrawError::Budget)) => {
+                let message = format!(
+                    "clip #{clip_id} animation exceeded the shared frame script allowance; later animations were omitted"
+                );
+                if !omitted_animation
+                    .iter()
+                    .any(|existing| existing == &message)
+                {
+                    omitted_animation.push(message);
+                }
                 state_prefix.clear();
                 reset_state = true;
                 suspended = false;
                 continue;
             }
-            Some(Err(_)) => {
+            Some(Err(DrawError::InvalidInput)) => {
+                let message = format!(
+                    "clip #{clip_id} animation script input was invalid or oversized; the animation was omitted"
+                );
+                if !omitted_animation
+                    .iter()
+                    .any(|existing| existing == &message)
+                {
+                    omitted_animation.push(message);
+                }
+                state_prefix.clear();
+                reset_state = true;
+                suspended = false;
+                continue;
+            }
+            Some(Err(error)) => {
+                let message = format!("clip #{clip_id} animation script failed: {error}");
+                if !omitted_animation
+                    .iter()
+                    .any(|existing| existing == &message)
+                {
+                    omitted_animation.push(message);
+                }
                 state_prefix.push(AnimationStateStep {
                     script,
                     size: input_size,
@@ -2977,6 +3126,16 @@ fn apply_animation_scripts(
                             object_size = object_size.map(|(w, h)| filter.dimensions(w, h));
                             effects.push(animation_filter(effect_index, filter));
                         }
+                    }
+                } else {
+                    let message = format!(
+                        "clip #{clip_id} animation produced a non-finite transform; the animation was omitted"
+                    );
+                    if !omitted_animation
+                        .iter()
+                        .any(|existing| existing == &message)
+                    {
+                        omitted_animation.push(message);
                     }
                 }
                 if effects.len() == before {
@@ -3069,6 +3228,7 @@ fn animation_draw_passes(
                 ("first".into(), Value::from(index == 0)),
                 ("last".into(), Value::from(index + 1 == output.draws.len())),
             ]),
+            group_source: None,
         });
     }
     Some(passes)
@@ -3204,6 +3364,7 @@ fn animation_filter(effect_index: usize, filter: crate::exo::ScriptFilter) -> Ev
         effect_index,
         id: id.into(),
         params,
+        group_source: None,
     }
 }
 
@@ -3279,6 +3440,42 @@ struct ScriptPlanInputs {
     base_curve: Arc<BTreeMap<String, crate::exo::ScriptCurve>>,
     /// The clip is a frame-buffer filter object.
     filter_object: bool,
+}
+
+/// A group control's script keeps its source filter stack, but its `effect_index`
+/// is the merge position in the target's layer effect list (which is what the
+/// preview uses to place script-generated passes). Copy the source stack positions
+/// to that index so neighbour queries still name the right filters.
+fn reindexed_group_stack(
+    stack: Arc<crate::exo::ScriptStack>,
+    source_index: usize,
+    render_index: usize,
+    target_midpoints: Arc<[i32]>,
+) -> Arc<crate::exo::ScriptStack> {
+    // The control's names and positions describe the filter stack whose script runs,
+    // but `getvalue(..., section)` belongs to the target object's timeline. Section
+    // origins therefore come from the target, not from the group control.
+    let same_index = source_index == render_index;
+    if same_index && stack.midpoints == target_midpoints {
+        return stack;
+    }
+    let position = stack.positions.get(source_index).copied();
+    if !same_index && position.is_none() {
+        return stack;
+    }
+    let mut next = crate::exo::ScriptStack {
+        names: stack.names.clone(),
+        enabled: stack.enabled.clone(),
+        positions: stack.positions.clone(),
+        midpoints: target_midpoints,
+    };
+    if let Some(position) = position {
+        if next.positions.len() <= render_index {
+            next.positions.resize(render_index + 1, 0);
+        }
+        next.positions[render_index] = position;
+    }
+    Arc::new(next)
 }
 
 /// Builds the per-frame script plan for an `aviutl_script` clip. Every value is read
@@ -3440,7 +3637,11 @@ fn procedural_object_render_plan(
     }
 }
 
-fn evaluated_group_control(clip: &CachedClip, current_frame: i32) -> Option<EvaluatedGroupControl> {
+fn evaluated_group_control(
+    clip_index: usize,
+    clip: &CachedClip,
+    current_frame: i32,
+) -> Option<EvaluatedGroupControl> {
     if clip.clip_type != "GroupControl" {
         return None;
     }
@@ -3450,6 +3651,7 @@ fn evaluated_group_control(clip: &CachedClip, current_frame: i32) -> Option<Eval
         .iter()
         .find(|effect| effect.enabled && effect.id == "GroupControl")?;
     Some(EvaluatedGroupControl {
+        clip_index,
         layer: clip.layer,
         layer_count: effect
             .float_or("layerCount", 1.0, relative_frame)
@@ -3463,6 +3665,12 @@ fn evaluated_group_control(clip: &CachedClip, current_frame: i32) -> Option<Eval
         rotation_y: f64::from(effect.float_or("rotationY", 0.0, relative_frame)),
         rotation_z: f64::from(effect.float_or("rotationZ", 0.0, relative_frame)),
         opacity: effect.float_or("opacity", 1.0, relative_frame),
+        inherits_upper: effect.flag_or("inheritsUpper", true, relative_frame),
+        group: clip.group,
+        // A saved native project without this parameter predates the checkbox; it
+        // used layer range alone, so absence keeps that legacy behaviour. Classic
+        // imports always write the checkbox value explicitly.
+        same_group_only: effect.flag_or("sameGroupOnly", false, relative_frame),
     })
 }
 
@@ -3551,17 +3759,84 @@ fn is_control_object(clip_type: &str) -> bool {
     )
 }
 
+/// Active group controls also carry filters, and ExEdit applies them to every
+/// object in their layer range (not only the transform fields). Merge those
+/// filters into the target's evaluated stack for this frame.
+fn append_group_control_effects(
+    effects: &mut Vec<EvaluatedEffect>,
+    clip: &CachedClip,
+    group_controls: &[EvaluatedGroupControl],
+    clips: &[CachedClip],
+    current_frame: i32,
+) {
+    if matches!(
+        clip.clip_type.as_str(),
+        "GroupControl" | "camera_control" | "camera"
+    ) {
+        return;
+    }
+    let mut next_index = effects
+        .iter()
+        .map(|effect| effect.effect_index.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .max(effects.len());
+    for control in effective_group_controls(clip.layer, clip.group, group_controls) {
+        let group_clip = &clips[control.clip_index];
+        let relative_frame = current_frame.saturating_sub(group_clip.start_frame).max(0);
+        for (source_index, source) in group_clip.effects.iter().enumerate() {
+            if !source.enabled
+                || !source.known
+                || matches!(source.id.as_str(), "GroupControl" | "transform")
+            {
+                continue;
+            }
+            let mut params = BTreeMap::new();
+            for name in &source.all_keys {
+                params.insert(name.clone(), source.value(name, relative_frame));
+            }
+            effects.push(EvaluatedEffect {
+                effect_index: next_index,
+                id: source.id.clone(),
+                params,
+                group_source: Some((control.clip_index, source_index)),
+            });
+            next_index = next_index.saturating_add(1);
+        }
+    }
+}
+
+/// Group controls that actually reach a layer, after the inheritance barrier:
+/// a control with 上位グループ制御の影響を受ける off stops every control above
+/// it from affecting the layers it covers. The list is already ordered by layer.
+fn effective_group_controls(
+    layer: i32,
+    group: Option<i32>,
+    controls: &[EvaluatedGroupControl],
+) -> Vec<&EvaluatedGroupControl> {
+    let mut active = Vec::new();
+    for control in controls {
+        if control.layer >= layer || layer > control.layer.saturating_add(control.layer_count) {
+            continue;
+        }
+        if control.same_group_only && control.group != group {
+            continue;
+        }
+        if !control.inherits_upper {
+            active.clear();
+        }
+        active.push(control);
+    }
+    active
+}
+
 fn apply_group_controls(
     transform: &mut EvaluatedTransform,
     layer: i32,
+    group: Option<i32>,
     controls: &[EvaluatedGroupControl],
 ) -> [f64; 16] {
-    let active = controls
-        .iter()
-        .filter(|control| {
-            control.layer < layer && layer <= control.layer.saturating_add(control.layer_count)
-        })
-        .collect::<Vec<_>>();
+    let active = effective_group_controls(layer, group, controls);
     if active.is_empty() {
         return identity_matrix();
     }
@@ -3579,6 +3854,9 @@ fn apply_group_controls(
         transform.rotation_y += control.rotation_y as f32;
         transform.rotation_z += control.rotation_z as f32;
         transform.opacity *= control.opacity;
+        // The matrix above places the already-scaled child offset correctly, but
+        // normal object rendering reads scale_percent directly from the transform.
+        transform.scale_percent = (f64::from(transform.scale_percent) * control.scale) as f32;
     }
     matrix = multiply_matrix(
         matrix,
@@ -3859,6 +4137,8 @@ mod tests {
         duration_frames: i32,
         #[serde(default)]
         clip_by_upper_object: bool,
+        #[serde(default)]
+        group: Option<i32>,
         #[serde(default, rename = "type")]
         clip_type: String,
         #[serde(default)]
@@ -3976,6 +4256,7 @@ mod tests {
                     .saturating_add(input.duration_frames.max(0)),
                 midpoints: Arc::default(),
                 clip_by_upper_object: input.clip_by_upper_object,
+                group: input.group,
                 clip_type: input.clip_type,
                 audio_plugins: Vec::new(),
                 effects,
@@ -5730,6 +6011,7 @@ mod tests {
         assert!((controlled.transform.z - 9.0).abs() < 0.001);
         assert_eq!(controlled.transform.rotation_z, 95.0);
         assert!((controlled.transform.opacity - 0.4).abs() < 0.001);
+        assert!((controlled.transform.scale_percent - 200.0).abs() < 0.001);
 
         let outside_range = frame
             .layers
@@ -5739,6 +6021,513 @@ mod tests {
         assert_eq!(outside_range.transform.x, 10.0);
         assert_eq!(outside_range.transform.rotation_z, 0.0);
         assert!((outside_range.transform.opacity - 0.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn exo_zoom_re_encodes_the_two_axes_as_scale_and_aspect() {
+        let mut wide = EvaluatedTransform {
+            scale_percent: 100.0,
+            ..Default::default()
+        };
+        scale_transform_xy(&mut wide, 1.2, 1.0);
+        assert!((wide.scale_percent - 100.0).abs() < 1e-4);
+        assert!((wide.aspect - 0.2).abs() < 1e-4);
+
+        let mut tall = EvaluatedTransform {
+            scale_percent: 100.0,
+            ..Default::default()
+        };
+        scale_transform_xy(&mut tall, 1.0, 1.2);
+        assert!((tall.scale_percent - 100.0).abs() < 1e-4);
+        assert!((tall.aspect + 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn group_control_filters_are_applied_to_each_covered_layer() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1,
+                "layer": 1,
+                "durationFrames": 30,
+                "type": "GroupControl",
+                "effects": [{
+                    "id": "aviutl_anm_script",
+                    "known": true,
+                    "params": {"scriptBody": "obj.ox = 30"}
+                }, {
+                    "id": "exo_color_shift",
+                    "known": true,
+                    "params": {"width": 10, "angle": 0, "strength": 100, "shiftType": 0}
+                }, {
+                    "id": "exo_rotation",
+                    "known": true,
+                    "params": {"rotationZ": 30}
+                }, {
+                    "id": "GroupControl",
+                    "known": true,
+                    "params": {"layerCount": 1}
+                }]
+            }, {
+                "id": 2,
+                "layer": 2,
+                "durationFrames": 30,
+                "type": "rect",
+                "effects": [{
+                    "id": "transform",
+                    "known": true,
+                    "params": {"x": 10}
+                }, {
+                    "id": "rect",
+                    "known": true,
+                    "params": {"sizeW": 20, "sizeH": 20}
+                }]
+            }, {
+                "id": 3,
+                "layer": 3,
+                "durationFrames": 30,
+                "type": "rect",
+                "effects": [{
+                    "id": "transform",
+                    "known": true,
+                    "params": {"x": 10}
+                }, {
+                    "id": "rect",
+                    "known": true,
+                    "params": {"sizeW": 20, "sizeH": 20}
+                }]
+            }]
+        }))
+        .expect("serialize group-filter fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid group-filter plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let controlled = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .expect("controlled layer");
+        assert!((controlled.transform.x - 40.0).abs() < 1e-6);
+        assert!((controlled.transform.rotation_z - 30.0).abs() < 1e-6);
+        assert!(
+            controlled
+                .effects
+                .iter()
+                .any(|effect| effect.id == "exo_color_shift" && effect.group_source.is_some())
+        );
+        let outside = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 3)
+            .expect("outside layer");
+        assert_eq!(outside.transform.x, 10.0);
+        assert!(
+            outside
+                .effects
+                .iter()
+                .all(|effect| effect.id != "exo_color_shift")
+        );
+    }
+
+    #[test]
+    fn a_group_control_can_block_group_controls_above_it() {
+        for (inherits, expected_x) in [(false, 10.0), (true, 110.0)] {
+            let input = serde_json::to_vec(&json!({
+                "fps": 30.0,
+                "clips": [{
+                    "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                    "effects": [{"id": "GroupControl", "known": true, "params": {
+                        "layerCount": 2, "x": 100, "inheritsUpper": true
+                    }}]
+                }, {
+                    "id": 2, "layer": 2, "durationFrames": 30, "type": "GroupControl",
+                    "effects": [{"id": "GroupControl", "known": true, "params": {
+                        "layerCount": 1, "x": 0, "inheritsUpper": inherits
+                    }}]
+                }, {
+                    "id": 3, "layer": 3, "durationFrames": 30, "type": "rect",
+                    "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                        {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+                }]
+            }))
+            .expect("serialize inheritance fixture");
+            let mut plan = BakePlan::parse(&input).expect("valid inheritance plan");
+            let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+            let layer = frame
+                .layers
+                .iter()
+                .find(|layer| layer.clip_id == 3)
+                .unwrap();
+            assert!(
+                (layer.transform.x - expected_x).abs() < 1e-6,
+                "inherits {inherits}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_group_controls_only_target_the_same_group() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "group": 5,
+                "effects": [{"id": "GroupControl", "known": true, "params": {
+                    "layerCount": 1, "x": 100, "inheritsUpper": true, "sameGroupOnly": true
+                }}]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "rect", "group": 5,
+                "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }, {
+                "id": 3, "layer": 2, "durationFrames": 30, "type": "rect", "group": 6,
+                "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }, {
+                "id": 4, "layer": 2, "durationFrames": 30, "type": "rect",
+                "effects": [{"id": "transform", "known": true, "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }]
+        }))
+        .expect("serialize group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let x = |id| {
+            frame
+                .layers
+                .iter()
+                .find(|layer| layer.clip_id == id)
+                .unwrap()
+                .transform
+                .x
+        };
+        assert!((x(2) - 110.0).abs() < 1e-6, "same group is controlled");
+        assert_eq!(x(3), 10.0, "another group is not controlled");
+        assert_eq!(x(4), 10.0, "ungrouped objects are not controlled");
+    }
+
+    #[test]
+    fn exo_rotation_applies_without_any_transform_effect() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "exo_rotation", "known": true, "params": {"rotationZ": 90}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize rotation-only fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid rotation-only plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!((frame.layers[0].transform.rotation_z - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inherited_effect_indices_clear_disabled_original_indices() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "obj.ox = 30"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "transform", "known": true, "enabled": false,
+                     "params": {"x": 10}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}},
+                    {"id": "monochrome", "known": true, "params": {"strength": 100}}
+                ]
+            }]
+        }))
+        .expect("serialize index fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid index plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .unwrap();
+        let indices: Vec<usize> = layer
+            .effects
+            .iter()
+            .map(|effect| effect.effect_index)
+            .collect();
+        assert_eq!(indices, [1, 2, 3]);
+        assert!(layer.effects.iter().any(|effect| effect.id == "monochrome"));
+        assert!(
+            layer
+                .effects
+                .iter()
+                .any(|effect| effect.id == "aviutl_anm_script" && effect.group_source.is_some())
+        );
+    }
+
+    #[test]
+    fn inherited_track_queries_use_the_control_relative_clock() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "startFrame": 0, "durationFrames": 90,
+                "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {
+                         "track0": 10,
+                         "scriptBody": "obj.ox = obj.getvalue('track.track0', obj.time)"
+                     },
+                     "keyframes": {"track0": [
+                         {"frame": 0, "value": 10},
+                         {"frame": 90, "value": 100}
+                     ]}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "startFrame": 30, "durationFrames": 60,
+                "type": "rect",
+                "effects": [
+                    {"id": "transform", "known": true, "params": {}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize inherited-clock fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid inherited-clock plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 45 });
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .unwrap();
+        assert!(
+            (layer.transform.x - 55.0).abs() < 1e-4,
+            "timed inherited track query should see the control-relative frame, got {}",
+            layer.transform.x
+        );
+    }
+
+    #[test]
+    fn inherited_section_queries_use_target_relative_midpoints() {
+        let input = json!({
+            "version": 3,
+            "settings": {"width": 640, "height": 360, "fps": 30, "sampleRate": 48000},
+            "scenes": [{"id": 1, "duration": 120, "fps": 30}],
+            "clips": [{
+                "id": 1, "sceneId": 1, "type": "GroupControl", "start": 0,
+                "duration": 120, "layer": 1, "midpoints": [60],
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"track0": 0,
+                                "scriptBody": "obj.ox = obj.getvalue(0, 0, 1)"},
+                     "keyframes": {"track0": [
+                         {"frame": 0, "value": 0}, {"frame": 120, "value": 120}
+                     ]}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "sceneId": 1, "type": "rect", "start": 30,
+                "duration": 90, "layer": 2, "midpoints": [30],
+                "effects": [
+                    {"id": "transform", "known": true, "params": {}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        });
+        let document =
+            crate::project::parse_project_document(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let mut plan = SceneRenderPlan::from_document(&document, 1).unwrap();
+        let frame = plan.evaluate(60);
+        let layer = frame
+            .layers
+            .iter()
+            .find(|layer| layer.clip_id == 2)
+            .unwrap();
+        assert!(
+            (layer.transform.x - 60.0).abs() < 1e-4,
+            "section origin must be target-relative, got {}",
+            layer.transform.x
+        );
+    }
+
+    #[test]
+    fn exhausted_script_allowance_is_reported_as_an_omission() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "while true do end"}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize exhausted-budget fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid exhausted-budget plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("shared frame script allowance")),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn an_unused_group_control_does_not_run_its_animation_or_omit_export() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "while true do end"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }]
+        }))
+        .expect("serialize unused group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid unused group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame.omitted_animation.is_empty(),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn a_group_animation_runtime_failure_is_reported_as_an_omission() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "assert(false, 'boom')"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "rect",
+                "effects": [{"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}]
+            }]
+        }))
+        .expect("serialize failing group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid failing group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("animation script failed")),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn timed_and_untimed_queries_keep_the_same_transform_stage() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "transform", "known": true, "params": {"scale": 100},
+                     "keyframes": {"scale": [
+                         {"frame": 0, "value": 100}, {"frame": 29, "value": 100}
+                     ]}},
+                    {"id": "exo_zoom", "known": true,
+                     "params": {"zoom": 200, "x": 100, "y": 100}},
+                    {"id": "exo_rotation", "known": true, "params": {"rotationZ": 30}},
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "assert(obj.getvalue('zoom') == 100); assert(obj.getvalue('zoom', obj.time) == 100); assert(obj.getvalue('rz') == 0); assert(obj.getvalue('rz', obj.time) == 0); obj.ox = 10"}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize transform-query fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid transform-query plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame.omitted_animation.is_empty(),
+            "{:?}",
+            frame.omitted_animation
+        );
+        let layer = &frame.layers[0];
+        assert!((layer.transform.scale_percent - 200.0).abs() < 1e-4);
+        assert!((layer.transform.rotation_z - 30.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn nonfinite_animation_transform_is_reported_as_an_omission() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 0, "durationFrames": 30, "type": "rect",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "obj.ry = 1e100"}},
+                    {"id": "rect", "known": true, "params": {"sizeW": 20, "sizeH": 20}}
+                ]
+            }]
+        }))
+        .expect("serialize non-finite fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid non-finite plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame
+                .omitted_animation
+                .iter()
+                .any(|reason| reason.contains("non-finite transform")),
+            "{:?}",
+            frame.omitted_animation
+        );
+    }
+
+    #[test]
+    fn audio_only_group_targets_do_not_evaluate_visual_animations() {
+        let input = serde_json::to_vec(&json!({
+            "fps": 30.0,
+            "width": 640,
+            "height": 360,
+            "clips": [{
+                "id": 1, "layer": 1, "durationFrames": 30, "type": "GroupControl",
+                "effects": [
+                    {"id": "aviutl_anm_script", "known": true,
+                     "params": {"scriptBody": "obj.ry = 1e100"}},
+                    {"id": "GroupControl", "known": true, "params": {"layerCount": 1}}
+                ]
+            }, {
+                "id": 2, "layer": 2, "durationFrames": 30, "type": "audio",
+                "effects": [{"id": "audio", "known": true, "params": {}}]
+            }]
+        }))
+        .expect("serialize audio-group fixture");
+        let mut plan = BakePlan::parse(&input).expect("valid audio-group plan");
+        let frame = plan.compute_frame(EvaluationKey { current_frame: 0 });
+        assert!(
+            frame.omitted_animation.is_empty(),
+            "{:?}",
+            frame.omitted_animation
+        );
     }
 
     #[test]

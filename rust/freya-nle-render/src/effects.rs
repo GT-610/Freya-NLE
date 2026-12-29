@@ -293,6 +293,15 @@ pub enum VisualEffect {
         center: [f32; 2],
         frame: f32,
     },
+    /// Classic ExEdit 波紋 in pixel units: radial displacement around a screen-relative
+    /// centre, with a travelling wave.
+    ExoRipple {
+        center: [f32; 2],
+        wavelength: f32,
+        amplitude: f32,
+        speed: f32,
+        time: f32,
+    },
     Vibration {
         strength: [f32; 2],
         time: f32,
@@ -380,6 +389,7 @@ impl VisualEffect {
                 | Self::Mosaic { .. }
                 | Self::PolarTransform { .. }
                 | Self::Ripple { .. }
+                | Self::ExoRipple { .. }
                 | Self::Vibration { .. }
                 | Self::DisplacementMap { .. }
                 | Self::Glitch { .. }
@@ -901,6 +911,20 @@ impl VisualEffect {
                 values[4..6].copy_from_slice(&center);
                 values[6] = frame;
             }
+            Self::ExoRipple {
+                center,
+                wavelength,
+                amplitude,
+                speed,
+                time,
+            } => {
+                values[0] = 52.0;
+                values[1..3].copy_from_slice(&center);
+                values[3] = wavelength;
+                values[4] = amplitude;
+                values[5] = speed;
+                values[6] = time;
+            }
             Self::Vibration { strength, time } => {
                 values[0] = 38.0;
                 values[1..3].copy_from_slice(&strength);
@@ -1251,6 +1275,18 @@ mod tests {
             &ripple.encoded()[..8],
             &[37.0, 0.25, 6.0, -2.0, 0.4, 0.6, 12.0, 0.0]
         );
+        let exo_ripple = VisualEffect::ExoRipple {
+            center: [12.0, -3.0],
+            wavelength: 82.7,
+            amplitude: 86.4,
+            speed: 281.6,
+            time: 1.5,
+        };
+        assert_eq!(
+            &exo_ripple.encoded()[..7],
+            &[52.0, 12.0, -3.0, 82.7, 86.4, 281.6, 1.5]
+        );
+        assert!(exo_ripple.requires_sequential_passes());
 
         let displacement = VisualEffect::DisplacementMap {
             intensity: 0.75,

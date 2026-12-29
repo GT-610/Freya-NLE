@@ -6,9 +6,10 @@
 //! decoder warning ends up beside the preview warning that explains it.
 //!
 //! The safe wrapper does not expose `av_log_set_callback`, so this module is
-//! the crate's single `unsafe` boundary. Every call into the C library is
-//! documented with its safety argument; the callback itself is written to run
-//! on any thread (FFmpeg calls it from codec worker threads) and never panics.
+//! one of the crate's `unsafe` boundaries; the other is the single `codec_tag`
+//! write in `encoder.rs`. Every call into the C library is documented with its
+//! safety argument; the callback itself is written to run on any thread
+//! (FFmpeg calls it from codec worker threads) and never panics.
 
 #![allow(unsafe_code)]
 

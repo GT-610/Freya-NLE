@@ -1265,6 +1265,30 @@ fn apply_visual_effects(
                     clamp(uv + displacement, vec2<f32>(0.0), vec2<f32>(1.0)),
                 );
             }
+            case 52u: {
+                // Classic ExEdit base-mode ripple. center is a screen-relative offset
+                // in pixels (positive Y up); the shader's uv origin is top-left.
+                // first.yz = centre, first.w = wavelength, second.x = amplitude,
+                // second.y = speed (px/s), second.z = elapsed seconds.
+                let center_px = vec2<f32>(
+                    target_size.x * 0.5 + first.y,
+                    target_size.y * 0.5 - first.z,
+                );
+                let pixel = uv * target_size;
+                let delta = pixel - center_px;
+                let distance = length(delta);
+                if distance > 0.0001 {
+                    let wavelength = max(first.w, 1.0);
+                    let phase = (distance - second.y * second.z) / wavelength;
+                    let shift = second.x * sin(phase * 6.2831853);
+                    let source = center_px + delta / distance * (distance - shift);
+                    color = textureSample(
+                        layer_texture,
+                        layer_sampler,
+                        clamp(source / target_size, vec2<f32>(0.0), vec2<f32>(1.0)),
+                    );
+                }
+            }
             case 40u: {
                 let time = second.y * second.x;
                 let shift = first.z * 0.01;
@@ -2073,15 +2097,18 @@ fn ordered_composition_layers<'layers, 'source>(
         right_depth
             .partial_cmp(&left_depth)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| right.timeline_layer.cmp(&left.timeline_layer))
+            // AviUtl paints the top timeline row (layer 1) first and lets a
+            // higher layer number cover it. Equal-depth layers therefore draw
+            // in ascending layer order: the higher number ends up on top.
+            .then_with(|| left.timeline_layer.cmp(&right.timeline_layer))
     });
     ordered
 }
 
 /// Qt Quick3D sorts transparent renderables from far to near with
 /// `dot(worldCenter - cameraPosition, cameraDirection)`. The compositor uses
-/// the same object-center key; equal-depth layers retain AviQtl's timeline
-/// stacking order as a deterministic tie-breaker.
+/// the same object-center key; at equal depth it keeps AviUtl's timeline
+/// stacking: layer 1 is drawn first and a higher layer number is drawn over it.
 fn qt_transparent_camera_depth(transform: LayerTransform, camera: CameraRenderPlan) -> f32 {
     let (scale_x, scale_y, scale_z) = layer_transform_scales(transform);
     let center = transform_point([0.0, 0.0, 0.0], transform, scale_x, scale_y, scale_z);
@@ -4044,14 +4071,14 @@ mod tests {
     }
 
     #[test]
-    fn equal_depth_layers_keep_aviqtl_timeline_stacking_order() {
+    fn higher_timeline_layers_composite_over_lower_ones() {
         let pixels = frame(1, 1);
         let layers = [
             composition_layer(&pixels, 1, 1, LayerTransform::default()),
             composition_layer(&pixels, 2, 12, LayerTransform::default()),
             composition_layer(&pixels, 3, 4, LayerTransform::default()),
         ];
-        assert_eq!(ordered_cache_keys(&layers, None), vec![2, 3, 1]);
+        assert_eq!(ordered_cache_keys(&layers, None), vec![1, 3, 2]);
     }
 
     #[test]

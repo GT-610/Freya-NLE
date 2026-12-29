@@ -1,8 +1,8 @@
 //! Native dialogs, value pickers, and persisted window placement.
 
-use crate::ObjectSettingsWindow;
 use crate::localization::localized;
 use crate::projection::update_vec_model;
+use crate::{AppTheme, InfoDialogWindow, ObjectSettingsWindow};
 use freya_nle_app::fragment::{FRAGMENT_EXTENSION, LEGACY_FRAGMENT_EXTENSION};
 use freya_nle_app::project_io::{LEGACY_PROJECT_EXTENSION, PROJECT_EXTENSION};
 use freya_nle_app::settings::SettingsStore;
@@ -619,12 +619,100 @@ pub(super) fn show_error_dialog(message: &str) {
         .show();
 }
 
+thread_local! {
+    /// One reusable info window. Native message boxes size themselves to the
+    /// whole message, so a long import report grew off-screen; this window has
+    /// a scrollable, read-only body and a reachable Close button.
+    static INFO_DIALOG: RefCell<Option<InfoDialogWindow>> = const { RefCell::new(None) };
+    /// A window created later starts with the default AppTheme singleton, so
+    /// the last theme choice has to be remembered for it as well.
+    static INFO_DIALOG_THEME: Cell<(i32, bool)> = const { Cell::new((2, false)) };
+}
+
+/// Carries the configured theme to the info window, whether it already exists
+/// or is created by the next report.
+pub(super) fn apply_info_dialog_theme(preference_index: i32, dark: bool) {
+    INFO_DIALOG_THEME.with(|theme| theme.set((preference_index, dark)));
+    INFO_DIALOG.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            window
+                .global::<AppTheme>()
+                .set_preference_index(preference_index);
+            apply_native_window_appearance(window.window(), dark);
+        }
+    });
+}
+
+/// Hides the retained report window without dropping it from its slot, so the
+/// same window can be reused by the next report after a cancelled quit.
+pub(super) fn hide_info_dialog() {
+    INFO_DIALOG.with(|slot| {
+        if let Some(window) = slot.borrow().as_ref() {
+            let _ = window.hide();
+        }
+    });
+}
+
 /// Shows an informational dialog, used for reports the user may want to read.
 pub(super) fn show_info_dialog(title: &str, message: &str) {
-    let _ = rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Info)
-        .set_title(title)
-        .set_description(message)
-        .set_buttons(rfd::MessageButtons::Ok)
-        .show();
+    INFO_DIALOG.with(|slot| {
+        let window = slot.take().unwrap_or_else(|| {
+            let window = InfoDialogWindow::new().expect("info dialog window must build");
+            let (preference_index, dark) = INFO_DIALOG_THEME.with(Cell::get);
+            window
+                .global::<AppTheme>()
+                .set_preference_index(preference_index);
+            apply_native_window_appearance(window.window(), dark);
+            let closing = window.as_weak();
+            window.window().on_close_requested(move || {
+                if let Some(window) = closing.upgrade() {
+                    let _ = window.hide();
+                }
+                CloseRequestResponse::HideWindow
+            });
+            let closing = window.as_weak();
+            window.on_dismissed(move || {
+                if let Some(window) = closing.upgrade() {
+                    let _ = window.hide();
+                }
+            });
+            window
+        });
+        window.set_heading(title.into());
+        window.set_message(message.into());
+        let _ = show_and_redraw(&window);
+        *slot.borrow_mut() = Some(window);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_dialog_uses_the_configured_theme_before_and_after_creation() {
+        i_slint_backend_testing::init_no_event_loop();
+        INFO_DIALOG.with(|slot| *slot.borrow_mut() = None);
+        apply_info_dialog_theme(1, false);
+        show_info_dialog("Import report", "body");
+        INFO_DIALOG.with(|slot| {
+            let window = slot.borrow();
+            let window = window.as_ref().expect("info dialog was created");
+            assert_eq!(window.global::<AppTheme>().get_preference_index(), 1);
+        });
+
+        apply_info_dialog_theme(0, true);
+        INFO_DIALOG.with(|slot| {
+            let window = slot.borrow();
+            let window = window.as_ref().expect("info dialog is still open");
+            assert_eq!(window.global::<AppTheme>().get_preference_index(), 0);
+        });
+
+        hide_info_dialog();
+        INFO_DIALOG.with(|slot| {
+            let window = slot.borrow();
+            let window = window.as_ref().expect("hiding keeps the retained window");
+            assert!(!window.window().is_visible());
+        });
+    }
 }

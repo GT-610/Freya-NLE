@@ -7,7 +7,7 @@ use freya_nle_app::{ApplicationModel, ProjectDocument};
 use freya_nle_audio::{AudioLayerPlan, AudioOutput, TimelineAudioMixer, TimelineAudioSource};
 use freya_nle_preview::{MediaPreview, PreviewPlanner, PreviewSurface};
 use slint::{Model, ModelRc, VecModel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -30,6 +30,16 @@ pub(super) struct PreviewFrameKey {
     pub(super) frame: i32,
 }
 
+/// Only a change of project discards the preview decoder. A new document
+/// revision is served by submitting its scene to the running decoder, not by
+/// throwing away the request that was about to produce a frame.
+pub(super) fn preview_needs_decoder_reset(
+    previous: Option<&PreviewSourceKey>,
+    current: &PreviewSourceKey,
+) -> bool {
+    previous.is_none_or(|previous| previous.project_instance_id != current.project_instance_id)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct PreviewSceneKey {
     pub(super) source: PreviewSourceKey,
@@ -42,6 +52,9 @@ pub(super) struct PreviewRuntime {
     pub(super) planner: Option<PreviewPlanner>,
     pub(super) source_key: Option<PreviewSourceKey>,
     pub(super) requested_frame: Option<PreviewFrameKey>,
+    /// Source key + scene the omission log set belongs to.
+    logged_omission_scope: Option<(PreviewSourceKey, i32)>,
+    logged_omissions: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -83,7 +96,19 @@ pub(super) struct TimelineWaveformRuntime {
     pub(super) receiver: Option<Receiver<TimelineWaveformResult>>,
     pub(super) worker: Option<JoinHandle<()>>,
     pub(super) worker_stop: Option<Arc<AtomicBool>>,
+    /// Counts the consecutive UI ticks the current document revision has
+    /// stayed unchanged. See `WAVEFORM_SETTLE_TICKS`.
+    settle_ticks: u8,
 }
+
+/// How many 16 ms UI ticks a document has to stay still before waveforms are
+/// rebuilt for it. A drag bumps the document revision on every pointer move;
+/// rebuilding on each of them clears the audio waveform and starts a worker
+/// that is cancelled before it can finish.
+const WAVEFORM_SETTLE_TICKS: u8 = 6;
+
+/// Upper bound on remembered omission messages for preview-log deduplication.
+const MAX_LOGGED_PREVIEW_OMISSIONS: usize = 64;
 
 impl PreviewRuntime {
     pub(super) fn new(surface: PreviewSurface) -> Self {
@@ -93,6 +118,8 @@ impl PreviewRuntime {
             planner: None,
             source_key: None,
             requested_frame: None,
+            logged_omission_scope: None,
+            logged_omissions: HashSet::new(),
         }
     }
 
@@ -132,13 +159,38 @@ impl PreviewRuntime {
         let Some(workspace) = model.current_workspace() else {
             return false;
         };
+        // Drain a completed same-project frame before a new revision can
+        // invalidate the request it belongs to. This preserves the previous
+        // frame for one tick across continuous edits; a different project must
+        // not reuse anything from the old decoder state.
+        let same_project = self
+            .source_key
+            .as_ref()
+            .is_some_and(|key| key.project_instance_id == project_instance_id);
+        let completed_before_edit = if same_project {
+            self.decoder.poll()
+        } else {
+            None
+        };
         let source_key = PreviewSourceKey {
             project_instance_id,
             document_revision: workspace.document_revision(),
             project_path: workspace.project().path.clone(),
         };
-        if self.source_key.as_ref() != Some(&source_key) {
-            self.decoder.reset();
+        let source_changed = self.source_key.as_ref() != Some(&source_key);
+        if source_changed {
+            // Editing bumps the document revision on every change. Resetting
+            // the decoder here discarded the frame requested a tick earlier,
+            // so dragging a transform never got a frame until the drag stopped.
+            // A new request already carries the current document's scene; only
+            // a different project needs the decoder's caches discarded.
+            if preview_needs_decoder_reset(self.source_key.as_ref(), &source_key) {
+                self.decoder.reset();
+            }
+            // A same-project revision still supersedes results already in flight:
+            // they describe the old document and must not be composed after the
+            // edit, even though the decode caches stay warm for the fresh request.
+            self.decoder.invalidate_pending();
             if let Some(planner) = self.planner.as_mut() {
                 planner.rebuild_with_media_directory(
                     workspace.document(),
@@ -174,6 +226,7 @@ impl PreviewRuntime {
             self.source_key = Some(source_key.clone());
             self.requested_frame = None;
         }
+        let omission_scope = (source_key.clone(), workspace.selected_scene());
         let frame_key = PreviewFrameKey {
             source: source_key,
             scene_id: workspace.selected_scene(),
@@ -190,11 +243,31 @@ impl PreviewRuntime {
                 for warning in planned.warnings {
                     log::warn!(target: "preview", "Preview planning warning: {warning}");
                 }
-                self.decoder.request(planned.scene);
+                if self.logged_omission_scope.as_ref() != Some(&omission_scope) {
+                    self.logged_omission_scope = Some(omission_scope);
+                    self.logged_omissions.clear();
+                }
+                for omission in &planned.omitted_animation {
+                    if !self.logged_omissions.contains(omission) {
+                        if self.logged_omissions.len() >= MAX_LOGGED_PREVIEW_OMISSIONS {
+                            self.logged_omissions.clear();
+                        }
+                        self.logged_omissions.insert(omission.clone());
+                        log::warn!(target: "preview", "Preview planning omission: {omission}");
+                    }
+                }
+                if source_changed {
+                    // The planned scene may compare equal after editing (a relinked
+                    // missing file, for instance). A source-key change must still
+                    // reach the decoder so a failed decode can succeed this time.
+                    self.decoder.request_fresh(planned.scene);
+                } else {
+                    self.decoder.request(planned.scene);
+                }
             }
             self.requested_frame = Some(frame_key);
         }
-        let Some(batch) = self.decoder.poll() else {
+        let Some(batch) = completed_before_edit.or_else(|| self.decoder.poll()) else {
             return false;
         };
         for error in &batch.errors {
@@ -457,6 +530,7 @@ impl TimelineWaveformRuntime {
             receiver: None,
             worker: None,
             worker_stop: None,
+            settle_ticks: 0,
         }
     }
 
@@ -480,12 +554,27 @@ impl TimelineWaveformRuntime {
         };
         if self.source_key.as_ref() != Some(&source_key) {
             self.cancel_pending();
+            let project_changed = self.source_key.as_ref().is_some_and(|old| {
+                old.source.project_instance_id != source_key.source.project_instance_id
+            });
             self.source_key = Some(source_key.clone());
             self.completed_key = None;
-            self.peaks.clear();
-            clear_timeline_waveforms(timeline);
+            self.settle_ticks = 0;
+            if project_changed {
+                // Peak arrays are keyed by clip id and mean nothing in another
+                // project. Keep them only while editing within the same project.
+                self.peaks.clear();
+                clear_timeline_waveforms(timeline);
+            }
+            // Keep the previous peaks on screen while the same document is still
+            // changing. They are replaced once a settled build finishes.
+        } else {
+            self.settle_ticks = self.settle_ticks.saturating_add(1);
         }
-        if self.pending_key.is_none() && self.completed_key.as_ref() != Some(&source_key) {
+        if self.settle_ticks >= WAVEFORM_SETTLE_TICKS
+            && self.pending_key.is_none()
+            && self.completed_key.as_ref() != Some(&source_key)
+        {
             self.start(
                 source_key,
                 workspace.document().clone(),
@@ -568,6 +657,7 @@ impl TimelineWaveformRuntime {
         self.cancel_pending();
         if self.source_key.take().is_some() || !self.peaks.is_empty() {
             self.completed_key = None;
+            self.settle_ticks = 0;
             self.peaks.clear();
             clear_timeline_waveforms(timeline);
         }
@@ -765,9 +855,39 @@ fn apply_timeline_waveforms(timeline: &TimelineWindow, peaks: &HashMap<i32, Vec<
         let Some(waveform) = peaks.get(&clip.id) else {
             continue;
         };
-        if clip.waveform.row_count() != waveform.len() {
+        let displayed_matches = clip.waveform.row_count() == waveform.len()
+            && waveform
+                .iter()
+                .enumerate()
+                .all(|(index, value)| clip.waveform.row_data(index) == Some(*value));
+        if !displayed_matches {
             clip.waveform = ModelRc::new(VecModel::from(waveform.clone()));
             clips.set_row_data(index, clip);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TimelineClipData;
+
+    #[test]
+    fn applying_waveforms_replaces_same_length_rows_with_new_values() {
+        i_slint_backend_testing::init_no_event_loop();
+        let timeline = TimelineWindow::new().expect("timeline window");
+        let new_waveform = vec![0.3_f32, 0.4, 0.5];
+        timeline.set_clips(ModelRc::new(VecModel::from(vec![TimelineClipData {
+            id: 1,
+            waveform: ModelRc::new(VecModel::from(vec![0.1_f32, 0.2, 0.3])),
+            ..Default::default()
+        }])));
+        apply_timeline_waveforms(&timeline, &HashMap::from([(1, new_waveform.clone())]));
+        let clips = timeline.get_clips();
+        let row = clips.row_data(0).expect("clip row");
+        assert_eq!(row.waveform.row_count(), new_waveform.len());
+        for (index, value) in new_waveform.into_iter().enumerate() {
+            assert_eq!(row.waveform.row_data(index), Some(value));
         }
     }
 }

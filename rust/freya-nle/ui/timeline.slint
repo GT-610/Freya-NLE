@@ -312,7 +312,8 @@ export component TimelineWindow inherits Window {
     callback native-file-hovered(float, float, bool);
     callback native-file-left();
     callback native-file-dropped(string, float, float, bool) -> TimelineMediaDropResult;
-    callback keyboard-shortcut(string, bool, bool, bool, bool) -> bool;
+    callback keyboard-shortcut(string, bool, bool, bool, bool, bool) -> bool;
+    callback keyboard-shortcut-released(bool, bool, bool, bool);
     callback timeline-scrolled(float, float, float, float, float, float, float, float, float, float, bool, bool, bool, bool) -> TimelineViewportData;
     callback begin-scrub();
     callback scrub-to(float);
@@ -839,12 +840,22 @@ export component TimelineWindow inherits Window {
                 event.modifiers.alt,
                 event.modifiers.control,
                 event.modifiers.shift,
-                event.modifiers.meta
+                event.modifiers.meta,
+                event.repeat
             ) {
                 accept
             } else {
                 reject
             }
+        }
+        key-released(event) => {
+            root.keyboard-shortcut-released(
+                event.modifiers.alt,
+                event.modifiers.control,
+                event.modifiers.shift,
+                event.modifiers.meta
+            );
+            accept
         }
 
         VerticalLayout {

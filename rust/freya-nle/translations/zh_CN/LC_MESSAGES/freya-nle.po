@@ -1739,3 +1739,21 @@ msgstr "面板"
 
 msgid "Media actions"
 msgstr "素材操作"
+
+msgid "AviUtl compatibility"
+msgstr "AviUtl 兼容性"
+
+msgid "AviUtl package folder"
+msgstr "AviUtl 包文件夹"
+
+msgid "Not configured"
+msgstr "未配置"
+
+msgid "Reads ExEdit scripts such as exedit.anm from this folder."
+msgstr "从此文件夹读取 exedit.anm 等 ExEdit 脚本。"
+
+msgid "Choose the AviUtl package folder"
+msgstr "选择 AviUtl 包文件夹"
+
+msgid "The AviUtl package folder must be an absolute path."
+msgstr "AviUtl 包文件夹必须是绝对路径。"

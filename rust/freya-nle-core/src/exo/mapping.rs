@@ -554,11 +554,11 @@ pub const FILTERS: &[FilterMapping] = &[
     },
     FilterMapping {
         effect_id: "drop_shadow",
-        aliases: &["阴影", "影", "Shadow"],
+        aliases: &["阴影", "影", "シャドー", "Shadow"],
         tracks: &[
             track(&["X", "x"], "x", 1.0),
             track(&["Y", "y"], "y", 1.0),
-            track(&["浓度", "濃度", "opacity"], "opacity", 0.01),
+            track(&["浓度", "濃度", "濃さ", "opacity"], "opacity", 1.0),
             track(&["扩散度", "拡散", "radius"], "radius", 1.0),
         ],
         colors: &[ColorMapping {
@@ -602,6 +602,80 @@ pub const FILTERS: &[FilterMapping] = &[
         ],
         colors: &[],
         integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
+        // Classic ExEdit 波紋, base mode (波紋数/間隔/増幅減衰 are zero). Units are
+        // pixels and pixels per second; the renderer converts to normalised UV.
+        effect_id: "exo_ripple",
+        aliases: &["波紋", "波纹", "Ripple"],
+        tracks: &[
+            track(&["中心X", "中心Ｘ"], "centerX", 1.0),
+            track(&["中心Y", "中心Ｙ"], "centerY", 1.0),
+            track(&["幅"], "wavelength", 1.0),
+            track(&["高さ"], "amplitude", 1.0),
+            track(&["速度"], "speed", 1.0),
+        ],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
+        effect_id: "exo_zoom",
+        aliases: &["拡大率", "缩放率", "Zoom"],
+        tracks: &[
+            track(&["拡大率", "缩放率", "zoom"], "zoom", 1.0),
+            track(&["X", "x"], "x", 1.0),
+            track(&["Y", "y"], "y", 1.0),
+        ],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
+        effect_id: "exo_rotation",
+        aliases: &["回転", "旋转", "Rotation"],
+        tracks: &[
+            track(&["X", "x"], "rotationX", 1.0),
+            track(&["Y", "y"], "rotationY", 1.0),
+            track(&["Z", "z"], "rotationZ", 1.0),
+        ],
+        colors: &[],
+        integers: &[],
+        flags: &[],
+    },
+    FilterMapping {
+        effect_id: "aviutl_invert",
+        aliases: &["反转", "翻转", "反転", "Invert"],
+        tracks: &[],
+        colors: &[],
+        integers: &[],
+        flags: &[
+            (&["左右翻转", "左右反転"], "flipX"),
+            (&["上下翻转", "上下反転"], "flipY"),
+            (&["亮度反转", "亮度翻转", "輝度反転"], "luma"),
+            (&["色相反转", "色相反転"], "chroma"),
+            (&["透明度反转", "透明度反転"], "alpha"),
+        ],
+    },
+    FilterMapping {
+        // Classic ExEdit's 色ずれ is not the redX/greenX/blueX effect above: its
+        // two shifted channels, direction, strength and six type variants are
+        // evaluated by the preview from these source values.
+        effect_id: "exo_color_shift",
+        aliases: &["色ずれ", "色偏移", "色差", "Color shift"],
+        tracks: &[
+            track(&["ずれ幅", "偏移宽度", "width"], "width", 1.0),
+            track(&["角度", "角度", "angle"], "angle", 1.0),
+            track(&["強さ", "强度", "strength"], "strength", 1.0),
+        ],
+        colors: &[],
+        integers: &[IntegerMapping {
+            keys: &["type"],
+            param: "shiftType",
+            scale: 1.0,
+            offset: 0.0,
+        }],
         flags: &[],
     },
     FilterMapping {

@@ -1739,3 +1739,21 @@ msgstr "パネル"
 
 msgid "Media actions"
 msgstr "素材の操作"
+
+msgid "AviUtl compatibility"
+msgstr "AviUtl 互換性"
+
+msgid "AviUtl package folder"
+msgstr "AviUtl パッケージフォルダ"
+
+msgid "Not configured"
+msgstr "未設定"
+
+msgid "Reads ExEdit scripts such as exedit.anm from this folder."
+msgstr "このフォルダから exedit.anm などの ExEdit スクリプトを読み込みます。"
+
+msgid "Choose the AviUtl package folder"
+msgstr "AviUtl パッケージのフォルダを指定"
+
+msgid "The AviUtl package folder must be an absolute path."
+msgstr "AviUtl パッケージのフォルダは絶対パスで指定してください。"
