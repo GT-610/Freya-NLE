@@ -13,6 +13,15 @@ use wgpu;
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 360;
 
+struct PendingReadback {
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    unpadded_bytes_per_row: u32,
+    required_capacity: u64,
+    receiver: mpsc::Receiver<Result<(), String>>,
+}
+
 pub struct PreviewSurface {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -20,6 +29,7 @@ pub struct PreviewSurface {
     texture: wgpu::Texture,
     readback_buffer: Option<wgpu::Buffer>,
     readback_capacity: u64,
+    pending_readback: Option<PendingReadback>,
     nested_surfaces: HashMap<u64, SceneSurface>,
     /// Nested textures already rendered during the current compose call. A
     /// captured scene can be referenced more than once after capture sharing;
@@ -40,6 +50,7 @@ impl PreviewSurface {
             texture,
             readback_buffer: None,
             readback_capacity: 0,
+            pending_readback: None,
             nested_surfaces: HashMap::new(),
             nested_rendered: HashMap::new(),
             render_scale: 1.0,
@@ -158,7 +169,12 @@ impl PreviewSurface {
         target_replaced
     }
 
-    pub fn read_rgba(&mut self) -> Result<Vec<u8>, String> {
+    /// Starts a GPU-to-CPU copy and returns immediately. Call
+    /// [`Self::poll_read_rgba`] until it yields a frame.
+    pub fn begin_read_rgba(&mut self) -> Result<(), String> {
+        if self.pending_readback.is_some() {
+            return Err("GPU readback is already in progress".to_owned());
+        }
         let width = self.texture.width();
         let height = self.texture.height();
         let unpadded_bytes_per_row = width.saturating_mul(4);
@@ -212,20 +228,73 @@ impl PreviewSurface {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result.map_err(|error| error.to_string()));
         });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| error.to_string())?;
-        receiver
-            .recv()
-            .map_err(|_| "GPU readback callback was dropped".to_owned())??;
+        self.pending_readback = Some(PendingReadback {
+            width,
+            height,
+            padded_bytes_per_row,
+            unpadded_bytes_per_row,
+            required_capacity,
+            receiver,
+        });
+        Ok(())
+    }
+
+    /// Polls a readback started by [`Self::begin_read_rgba`] without blocking.
+    pub fn poll_read_rgba(&mut self) -> Result<Option<Vec<u8>>, String> {
+        let Some(pending) = self.pending_readback.as_ref() else {
+            return Ok(None);
+        };
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let status = pending.receiver.try_recv();
+        match status {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.pending_readback = None;
+                return Err(error);
+            }
+            Err(mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_readback = None;
+                return Err("GPU readback callback was dropped".to_owned());
+            }
+        }
+        let pending = self
+            .pending_readback
+            .take()
+            .ok_or_else(|| "GPU readback state disappeared".to_owned())?;
+        let buffer = self
+            .readback_buffer
+            .as_ref()
+            .ok_or_else(|| "GPU readback buffer was not created".to_owned())?;
+        let slice = buffer.slice(..pending.required_capacity);
         let mapped = slice.get_mapped_range();
-        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-        for row in mapped.chunks_exact(padded_bytes_per_row as usize) {
-            rgba.extend_from_slice(&row[..unpadded_bytes_per_row as usize]);
+        let mut rgba = Vec::with_capacity(pending.width as usize * pending.height as usize * 4);
+        for row in mapped.chunks_exact(pending.padded_bytes_per_row as usize) {
+            rgba.extend_from_slice(&row[..pending.unpadded_bytes_per_row as usize]);
         }
         drop(mapped);
         buffer.unmap();
-        Ok(rgba)
+        Ok(Some(rgba))
+    }
+
+    pub fn discard_pending_readback(&mut self) {
+        if self.pending_readback.take().is_some()
+            && let Some(buffer) = &self.readback_buffer
+        {
+            buffer.unmap();
+        }
+    }
+
+    pub fn read_rgba(&mut self) -> Result<Vec<u8>, String> {
+        self.begin_read_rgba()?;
+        loop {
+            if let Some(rgba) = self.poll_read_rgba()? {
+                return Ok(rgba);
+            }
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|error| error.to_string())?;
+        }
     }
 
     fn prepare_layers<'a>(

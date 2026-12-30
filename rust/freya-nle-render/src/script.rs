@@ -668,22 +668,14 @@ fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels>
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ScriptImageStamp {
+struct ScriptFileStamp {
     len: u64,
     modified_nanos: u128,
 }
 
-thread_local! {
-    /// Decoded script images are reused across frames. The old path decoded
-    /// the same PNG again for every animation frame and every pixel retry.
-    static SCRIPT_IMAGE_CACHE: RefCell<HashMap<PathBuf, (ScriptImageStamp, Arc<ScriptPixels>)>> =
-        RefCell::new(HashMap::new());
-}
-
-fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
-    const MAX_SCRIPT_IMAGE_CACHE: usize = 16;
+fn script_file_stamp(path: &Path) -> Option<ScriptFileStamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    let stamp = ScriptImageStamp {
+    Some(ScriptFileStamp {
         len: metadata.len(),
         modified_nanos: metadata
             .modified()
@@ -691,7 +683,23 @@ fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_nanos(),
-    };
+    })
+}
+
+thread_local! {
+    /// Decoded script images are reused across frames. The old path decoded
+    /// the same PNG again for every animation frame and every pixel retry.
+    static SCRIPT_IMAGE_CACHE: RefCell<HashMap<PathBuf, (ScriptFileStamp, Arc<ScriptPixels>)>> =
+        RefCell::new(HashMap::new());
+    static SCRIPT_AUDIO_DECODERS: RefCell<HashMap<PathBuf, (ScriptFileStamp, freya_nle_media::AudioDecoder)>> =
+        RefCell::new(HashMap::new());
+    static SCRIPT_MOVIE_DECODERS: RefCell<HashMap<PathBuf, (ScriptFileStamp, freya_nle_media::VideoDecoder)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
+    const MAX_SCRIPT_IMAGE_CACHE: usize = 16;
+    let stamp = script_file_stamp(path)?;
     let key = path.to_path_buf();
     if let Some(pixels) = SCRIPT_IMAGE_CACHE.with(|cache| {
         cache
@@ -726,23 +734,60 @@ fn decode_script_image_uncached(path: &Path) -> Option<freya_nle_core::exo::Scri
 }
 
 fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio> {
-    let mut decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
-    let rate = decoder.sample_rate();
-    let (start, count) = ScriptAudio::sample_window(frame, fps, rate)?;
-    let mut block = decoder.decode_window(start, count).ok()?;
-    if decoder.source_channels() == 1 {
-        // The playback resampler spreads a mono centre over two channels
-        // at -3 dB. The classic file callback reads that channel directly.
-        for value in &mut block.samples {
-            *value *= std::f32::consts::SQRT_2;
+    let stamp = script_file_stamp(path)?;
+    SCRIPT_AUDIO_DECODERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache
+            .get(path)
+            .is_some_and(|(cached_stamp, _)| *cached_stamp != stamp)
+        {
+            cache.remove(path);
         }
-    }
-    ScriptAudio::from_stereo(rate, &block.samples)
+        if !cache.contains_key(path) {
+            if cache.len() >= 8 {
+                cache.clear();
+            }
+            let decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
+            cache.insert(path.to_path_buf(), (stamp, decoder));
+        }
+        let decoder = &mut cache.get_mut(path)?.1;
+        let rate = decoder.sample_rate();
+        let (start, count) = ScriptAudio::sample_window(frame, fps, rate)?;
+        let mut block = decoder.decode_window(start, count).ok()?;
+        if decoder.source_channels() == 1 {
+            // The playback resampler spreads a mono centre over two channels
+            // at -3 dB. The classic file callback reads that channel directly.
+            for value in &mut block.samples {
+                *value *= std::f32::consts::SQRT_2;
+            }
+        }
+        ScriptAudio::from_stereo(rate, &block.samples)
+    })
 }
 
 fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovie> {
-    let mut decoder = freya_nle_media::VideoDecoder::open_local(path).ok()?;
-    let (width, height) = decoder.dimensions();
+    let stamp = script_file_stamp(path)?;
+    let (width, height, duration, frame) = SCRIPT_MOVIE_DECODERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache
+            .get(path)
+            .is_some_and(|(cached_stamp, _)| *cached_stamp != stamp)
+        {
+            cache.remove(path);
+        }
+        if !cache.contains_key(path) {
+            if cache.len() >= 4 {
+                cache.clear();
+            }
+            let decoder = freya_nle_media::VideoDecoder::open_local(path).ok()?;
+            cache.insert(path.to_path_buf(), (stamp, decoder));
+        }
+        let decoder = &mut cache.get_mut(path)?.1;
+        let (width, height) = decoder.dimensions();
+        let duration = decoder.duration_seconds()?;
+        let frame = decoder.decode_nearest(time).ok()?;
+        Some((width, height, duration, frame))
+    })?;
     let bytes = usize::try_from(width)
         .ok()?
         .checked_mul(usize::try_from(height).ok()?)?;
@@ -755,8 +800,6 @@ fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovi
     {
         return None;
     }
-    let duration = decoder.duration_seconds()?;
-    let frame = decoder.decode_nearest(time).ok()?;
     if (frame.width, frame.height) != (width, height) || frame.rgba.len() != bytes {
         return None;
     }
