@@ -413,22 +413,40 @@ impl AupProject {
         filter: &AupFilter,
         materialized_budget: &mut usize,
     ) -> Result<ExoFilter, AupError> {
+        let Some(effect_type) = self.effect_types.get(filter.type_index) else {
+            return Ok(ExoFilter::new(Vec::new()));
+        };
+        let definition = definition_for(filter.type_index, effect_type);
         if !filter.ext.is_empty() {
-            let worst_case = filter.ext.len().saturating_mul(2);
+            let bytes_per_input = if definition.is_some_and(|definition| {
+                matches!(
+                    definition.name,
+                    "テキスト"
+                        | "図形"
+                        | "縁取り"
+                        | "アニメーション効果"
+                        | "カスタムオブジェクト"
+                        | "カメラ効果"
+                        | "シーンチェンジ"
+                )
+            }) {
+                // Decoded UTF-8 strings can grow to three bytes per input byte;
+                // hex-encoded payloads need two characters per byte.
+                3
+            } else {
+                2
+            };
+            let worst_case = filter.ext.len().saturating_mul(bytes_per_input);
             if worst_case > *materialized_budget {
                 return Err(AupError::TooLarge);
             }
             *materialized_budget -= worst_case;
         }
         let mut entries: Vec<(String, String)> = Vec::new();
-        let Some(effect_type) = self.effect_types.get(filter.type_index) else {
-            return Ok(ExoFilter::new(entries));
-        };
         entries.push(("_name".to_owned(), effect_type.name.clone()));
         if !filter.enabled {
             entries.push(("_disable".to_owned(), "1".to_owned()));
         }
-        let definition = definition_for(filter.type_index, effect_type);
         if definition.is_none() {
             // Keep the raw slots so a placeholder still carries the values it could not
             // name. The indexed keys deliberately cannot collide with a real parameter.
@@ -1732,5 +1750,30 @@ mod tests {
             project.to_exo_file_with_budget(1, &mut budget),
             Err(AupError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn decoded_text_extensions_charge_their_utf8_expansion() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        let figure = builder.effect_type(3, 2, 264, "図形");
+        builder.object(object_record(&[(figure, 0)], &vec![0xa6; 264]));
+        let project = parse(&builder.file()).expect("figure payload parses");
+        let mut budget = 528;
+        assert!(matches!(
+            project.to_exo_file_with_budget(0, &mut budget),
+            Err(AupError::TooLarge)
+        ));
+
+        let mut hex_builder = Builder::new();
+        hex_builder.scene(0, 640, 480, 30);
+        let unknown = hex_builder.effect_type(0, 0, 264, "不明");
+        hex_builder.object(object_record(&[(unknown, 0)], &vec![1u8; 264]));
+        let hex_project = parse(&hex_builder.file()).expect("hex payload parses");
+        let mut budget = 528;
+        hex_project
+            .to_exo_file_with_budget(0, &mut budget)
+            .expect("hex payload still uses the two-byte charge");
+        assert_eq!(budget, 0);
     }
 }

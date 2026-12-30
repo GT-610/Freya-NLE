@@ -26,6 +26,21 @@ pub const MAX_MARK_NOTE_CHARS: usize = 512;
 pub const MAX_SCENE_LABEL_CHARS: usize = 64;
 /// Longest name a layer setting may carry, counted the same way.
 pub const MAX_LAYER_NAME_CHARS: usize = 64;
+/// Plugin loader fields owned by the host's scanned catalog. Projects,
+/// fragments, history snapshots and hydration must all treat these as
+/// untrusted input and restore them only from a discovery result.
+pub const HOST_OWNED_AUDIO_PLUGIN_KEYS: [&str; 10] = [
+    "hostBackend",
+    "path",
+    "format",
+    "nativeId",
+    "label",
+    "uniqueId",
+    "index",
+    "carlaNativeLibrary",
+    "carlaHostLibrary",
+    "carlaResourceDir",
+];
 /// Largest per-layer coordinate offset, in pixels. AviUtl2's layer settings are
 /// free numeric fields; the bound only keeps a malformed document from
 /// producing coordinates a float cannot render.
@@ -618,18 +633,7 @@ fn normalize_audio_plugins(value: Option<&Value>) -> Value {
             // catalog during hydration. Leaving serialized values here would
             // let an untrusted project point the audio host at an arbitrary
             // local library when the project is opened or played.
-            for key in [
-                "hostBackend",
-                "path",
-                "format",
-                "nativeId",
-                "label",
-                "uniqueId",
-                "index",
-                "carlaNativeLibrary",
-                "carlaHostLibrary",
-                "carlaResourceDir",
-            ] {
+            for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
                 plugin.remove(key);
             }
             Some(Value::Object(plugin))

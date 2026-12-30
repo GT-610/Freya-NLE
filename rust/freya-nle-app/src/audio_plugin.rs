@@ -4,8 +4,8 @@ use freya_nle_audio::{
 };
 use freya_nle_carla::{CarlaLibraryPaths, CarlaPluginInfo, inspect_plugin as inspect_carla_plugin};
 use freya_nle_core::api::{
-    AudioPluginDocument, AudioPluginInfo, ProjectDocument, audio_plugin_categories,
-    normalize_audio_plugin_category, parse_audio_plugin_discovery_output,
+    AudioPluginDocument, AudioPluginInfo, HOST_OWNED_AUDIO_PLUGIN_KEYS, ProjectDocument,
+    audio_plugin_categories, normalize_audio_plugin_category, parse_audio_plugin_discovery_output,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -422,18 +422,7 @@ fn merge_audio_plugin_document(
     // Host-owned loader identity always comes from the freshly scanned catalog.
     // The project controls only the plugin id, saved parameters, keyframes and
     // enabled state; any path/backend/native id it carries is untrusted.
-    for key in [
-        "hostBackend",
-        "path",
-        "format",
-        "nativeId",
-        "label",
-        "uniqueId",
-        "index",
-        "carlaNativeLibrary",
-        "carlaHostLibrary",
-        "carlaResourceDir",
-    ] {
+    for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
         match discovered.extra.get(key) {
             Some(value) if plugin.extra.get(key) != Some(value) => {
                 plugin.extra.insert(key.to_owned(), value.clone());

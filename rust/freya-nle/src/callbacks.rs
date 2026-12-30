@@ -236,6 +236,12 @@ pub(super) fn install_timeline_file_drop(
             extension == FRAGMENT_EXTENSION || extension == LEGACY_FRAGMENT_EXTENSION
         });
         let brings_a_report = is_fragment || extension.as_deref() == Some("exo");
+        if result.is_some() && is_fragment {
+            // A fragment's host-owned loader fields were stripped while parsing;
+            // restore them from the scanned catalog before the imported clip can
+            // reach playback or export.
+            lifecycle.hydrate_audio_plugins();
+        }
         match &load_error {
             Some(message) => show_error_dialog(message),
             // The file read fine and the workspace refused it — too few layers for a fragment,

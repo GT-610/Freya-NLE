@@ -1005,6 +1005,7 @@ impl LifecycleUi {
             workspace.append_fragment(&fragment, freya_nle_app::MAX_TIMELINE_LAYERS)
         };
         if imported.is_some() {
+            self.hydrate_audio_plugins();
             self.report_fragment();
             self.sync();
             if let Some(timeline) = self.timeline.upgrade() {
