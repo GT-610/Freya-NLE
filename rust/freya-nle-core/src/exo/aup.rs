@@ -21,6 +21,8 @@
 //! that table does not describe keeps its display name and imports as a placeholder.
 
 use std::collections::HashSet;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use super::aup_effects::{EFFECT_DEFINITIONS, EffectDefinition};
 use super::encoding::TextEncoding;
@@ -52,11 +54,6 @@ const OBJECT_CHAIN_GROUP: usize = 0x50;
 pub const MAX_PROJECT_BYTES: usize = 512 << 20;
 /// The largest number of objects one project may carry.
 pub const MAX_PROJECT_OBJECTS: usize = 100_000;
-/// Upper bound on extension bytes copied out of one project, including
-/// inherited payloads. A per-effect copy budget stops a shared extension range
-/// from being duplicated twelve times per object and then hex-expanded.
-const MAX_COPIED_EXTENSION_BYTES: usize = 16 << 20;
-
 /// Why a project file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AupError {
@@ -153,6 +150,27 @@ pub struct AupTrackbar {
     pub parameter: i32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AupExtension {
+    blob: Arc<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl AupExtension {
+    fn from_shared(blob: Arc<[u8]>, start: usize, end: usize) -> Self {
+        Self { blob, start, end }
+    }
+}
+
+impl Deref for AupExtension {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.blob[self.start..self.end]
+    }
+}
+
 /// One filter effect of an object.
 #[derive(Debug, Clone, Default)]
 pub struct AupFilter {
@@ -160,7 +178,7 @@ pub struct AupFilter {
     pub enabled: bool,
     pub trackbars: Vec<AupTrackbar>,
     pub checkboxes: Vec<i32>,
-    pub ext: Vec<u8>,
+    pub ext: AupExtension,
 }
 
 /// One timeline object.
@@ -922,14 +940,8 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
     // A midpoint continuation stores no extended data, and ExEdit takes both the effect's
     // enabled state and its payload from the first object of the chain.
     let mut chain_head: Option<Vec<AupFilter>> = None;
-    let mut copied_extension_bytes = 0usize;
     for _ in 0..object_count {
-        let (mut object, chain_group) = read_object(
-            &mut cursor,
-            &raw,
-            last_chain_group,
-            &mut copied_extension_bytes,
-        )?;
+        let (mut object, chain_group) = read_object(&mut cursor, &raw, last_chain_group)?;
         if object.chain {
             if let Some(head) = &chain_head {
                 for (filter, head_filter) in object.filters.iter_mut().zip(head) {
@@ -943,12 +955,9 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
                     // figure, media path). A drawing effect's blend mode is not copied:
                     // the reference export leaves a continuation's drawing at its default.
                     if payload_effect && filter.ext.is_empty() {
-                        copied_extension_bytes =
-                            copied_extension_bytes.saturating_add(head_filter.ext.len());
-                        if copied_extension_bytes > MAX_COPIED_EXTENSION_BYTES {
-                            return Err(AupError::TooLarge);
-                        }
-                        filter.ext.clone_from(&head_filter.ext);
+                        // Reference-counted storage makes inheritance a pointer
+                        // clone instead of a second full copy of the payload.
+                        filter.ext = head_filter.ext.clone();
                     }
                 }
             }
@@ -1037,14 +1046,13 @@ fn read_object(
     cursor: &mut Cursor<'_>,
     raw: &RawTimeline,
     last_chain_group: u32,
-    copied_extension_bytes: &mut usize,
 ) -> Result<(AupObject, u32), AupError> {
     let record = cursor.take(OBJECT_SIZE)?;
     let field_u32 = |offset: usize| {
         u32::from_le_bytes(record[offset..offset + 4].try_into().expect("four bytes"))
     };
     let ext_size = field_u32(0xf4) as usize;
-    let ext = cursor.take(ext_size)?;
+    let ext: Arc<[u8]> = Arc::from(cursor.take(ext_size)?);
     let chain_group = field_u32(OBJECT_CHAIN_GROUP);
     let mut object = AupObject {
         start: field_u32(8),
@@ -1129,12 +1137,11 @@ fn read_object(
                 .checked_add(*effect_ext_size as usize)
                 .filter(|end| *end <= ext.len())
                 .ok_or(AupError::Corrupt)?;
-            let byte_count = end_ext - start_ext;
-            *copied_extension_bytes = copied_extension_bytes.saturating_add(byte_count);
-            if *copied_extension_bytes > MAX_COPIED_EXTENSION_BYTES {
-                return Err(AupError::TooLarge);
-            }
-            filter.ext = ext[start_ext..end_ext].to_vec();
+            // Every effect in this object shares one allocation of the
+            // extension blob and keeps only its byte range. A repeated range
+            // cannot multiply memory twelvefold, while legitimate projects
+            // with more than 16 MiB of text/script payloads still parse.
+            filter.ext = AupExtension::from_shared(Arc::clone(&ext), start_ext, end_ext);
             ext_offset = ext_offset.max(end_ext);
         }
         object.filters.push(filter);
@@ -1603,5 +1610,30 @@ mod tests {
         let project = parse(&builder.file()).expect("parse");
         assert!(!project.objects[0].chain);
         assert!(project.objects[1].chain);
+    }
+
+    #[test]
+    fn large_extension_payloads_share_storage_without_a_16_mib_project_cap() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        let unknown = builder.effect_type(0, 0, 1 << 20, "不明");
+        // Two effects referencing the same range share one allocation, while a
+        // project with more than 16 MiB of distinct payloads still parses.
+        builder.object(object_record(
+            &[(unknown, 0), (unknown, 0)],
+            &vec![1u8; 1 << 20],
+        ));
+        for _ in 0..16 {
+            builder.object(object_record(&[(unknown, 0)], &vec![0u8; 1 << 20]));
+        }
+        let project = parse(&builder.file()).expect("large project with valid payloads parses");
+        assert_eq!(project.objects.len(), 17);
+        let first = &project.objects[0];
+        assert!(Arc::ptr_eq(
+            &first.filters[0].ext.blob,
+            &first.filters[1].ext.blob
+        ));
+        assert_eq!(first.filters[0].ext.len(), 1 << 20);
+        assert_eq!(project.objects[16].filters[0].ext.len(), 1 << 20);
     }
 }
