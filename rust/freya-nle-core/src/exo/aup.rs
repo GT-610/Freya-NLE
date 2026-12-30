@@ -60,6 +60,12 @@ pub const MAX_PROJECT_OBJECTS: usize = 100_000;
 /// `ExoFilter`; charge the worst case (two hex characters per byte) before
 /// allocating them. Distinct payloads up to half this budget still convert.
 const MAX_MATERIALIZED_EXTENSION_BYTES: usize = 128 << 20;
+/// Upper bound on extension strings materialized while converting a whole
+/// project. The legacy parser accepted up to `MAX_PROJECT_BYTES` of inherited
+/// payload bytes, so allow the worst-case hex expansion of that same payload:
+/// two characters per byte. Scenes share this budget instead of each receiving
+/// an independent allowance.
+pub const MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES: usize = MAX_PROJECT_BYTES.saturating_mul(2);
 /// Why a project file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AupError {
@@ -311,6 +317,17 @@ impl AupProject {
 
     /// Converts one scene into the object-file model the importer consumes.
     pub fn to_exo_file(&self, scene_index: u32) -> Result<ExoFile, AupError> {
+        let mut materialized_budget = MAX_MATERIALIZED_EXTENSION_BYTES;
+        self.to_exo_file_with_budget(scene_index, &mut materialized_budget)
+    }
+
+    /// Converts one scene while sharing the caller's materialized-extension
+    /// budget with any other scenes in the same project import.
+    pub fn to_exo_file_with_budget(
+        &self,
+        scene_index: u32,
+        materialized_budget: &mut usize,
+    ) -> Result<ExoFile, AupError> {
         let scene = self.scenes.iter().find(|scene| scene.index == scene_index);
         let width = scene
             .map(|scene| scene.width)
@@ -345,10 +362,9 @@ impl AupProject {
         } else {
             self.scene_objects(scene_index).collect()
         };
-        let mut materialized_budget = MAX_MATERIALIZED_EXTENSION_BYTES;
         let objects = objects
             .iter()
-            .map(|object| self.to_exo_object(object, &mut materialized_budget))
+            .map(|object| self.to_exo_object(object, materialized_budget))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ExoFile {
             encoding: self.encoding,
@@ -1688,5 +1704,33 @@ mod tests {
                 .all(|object| { object.filters[0].ext.len() == 1 << 20 })
         );
         assert!(matches!(project.to_exo_file(0), Err(AupError::TooLarge)));
+    }
+
+    #[test]
+    fn scene_conversions_share_one_materialization_budget() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        builder.scene(1, 640, 480, 30);
+        let unknown = builder.effect_type(0, 0, 1 << 20, "不明");
+        for scene in [0u32, 1] {
+            let mut head = object_record(&[(unknown, 0)], &vec![1u8; 1 << 20]);
+            head[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+            head[0x5c4..0x5c8].copy_from_slice(&scene.to_le_bytes());
+            builder.object(head);
+            let mut continuation = object_record(&[(unknown, 0)], &[]);
+            continuation[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+            continuation[0x5c4..0x5c8].copy_from_slice(&scene.to_le_bytes());
+            builder.object(continuation);
+        }
+        let project = parse(&builder.file()).expect("shared payloads parse");
+        // Each scene needs 4 MiB of hex materialization if measured alone.
+        let mut budget = 5 << 20;
+        project
+            .to_exo_file_with_budget(0, &mut budget)
+            .expect("first scene fits");
+        assert!(matches!(
+            project.to_exo_file_with_budget(1, &mut budget),
+            Err(AupError::TooLarge)
+        ));
     }
 }

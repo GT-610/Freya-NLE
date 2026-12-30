@@ -786,6 +786,9 @@ impl WorkspaceModel {
             for transaction in self.undo.iter().chain(self.redo.iter()) {
                 plugins.extend(transaction.audio_plugin_documents());
             }
+            for clip in &self.clip_clipboard {
+                plugins.extend(&clip.audio_plugins);
+            }
             (
                 catalog.pending_hydration_count_for(plugins.iter().copied()),
                 catalog.additions_for(plugins.iter().copied()),
@@ -822,6 +825,9 @@ impl WorkspaceModel {
                     transaction.rewrite_audio_plugins(&mut |plugins| {
                         catalog.hydrate_plugin_documents_with(plugins, &additions);
                     });
+                }
+                for clip in &mut self.clip_clipboard {
+                    catalog.hydrate_plugin_documents_with(&mut clip.audio_plugins, &additions);
                 }
                 if result.hydrated > 0 {
                     self.project.refresh();

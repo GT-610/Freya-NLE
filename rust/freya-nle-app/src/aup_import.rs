@@ -12,7 +12,9 @@ use crate::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{
     ClipDocument, LayerSettingDocument, ProjectDocument, ProjectSettings, SceneDocument,
 };
-use freya_nle_core::exo::{AupProject, ExoFile, MAX_PROJECT_BYTES, parse_project};
+use freya_nle_core::exo::{
+    AupProject, ExoFile, MAX_PROJECT_BYTES, MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES, parse_project,
+};
 use std::path::Path;
 
 /// The largest project file this module reads.
@@ -63,10 +65,14 @@ pub fn plan_project(
     };
     let mut notes = Vec::new();
     let mut next_clip_id = 1;
+    let mut materialized_budget = MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES;
     let sources = scene_sources(project);
     for (scene, source) in scenes.iter().zip(&sources) {
         let exo: ExoFile = project
-            .to_exo_file(source.map_or(0, |scene| scene.index))
+            .to_exo_file_with_budget(
+                source.map_or(0, |scene| scene.index),
+                &mut materialized_budget,
+            )
             .map_err(|error| format!("could not convert AviUtl project: {error}"))?;
         let outcome = plan_import_with_scripts(
             &exo,

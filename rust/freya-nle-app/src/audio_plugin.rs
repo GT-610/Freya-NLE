@@ -1389,4 +1389,51 @@ mod tests {
             json!("/plugins/fixture.clap")
         );
     }
+
+    #[test]
+    fn copied_plugin_clip_is_hydrated_before_it_is_pasted() {
+        use crate::{ProjectSession, WorkspaceModel};
+        use freya_nle_core::api::TimelineCommand;
+
+        let catalog = AudioPluginCatalog {
+            plugins: vec![modern_plugin_entry(ModernAudioPluginInfo {
+                id: "CLAP:fixture:0".to_owned(),
+                name: "Fixture Gain".to_owned(),
+                format: ModernAudioPluginFormat::Clap,
+                category: "Effect".to_owned(),
+                path: PathBuf::from("/plugins/fixture.clap"),
+                native_id: "fixture".to_owned(),
+                vendor: "AviQtl".to_owned(),
+                version: 1,
+                has_editor: false,
+            })],
+            categories: vec!["Effect".to_owned()],
+            scanned: true,
+        };
+        let project = ProjectSession::from_json(
+            br#"{
+                "version":3,
+                "settings":{"width":1920,"height":1080,"fps":60,"sampleRate":48000},
+                "scenes":[{"id":1,"name":"Root","duration":300}],
+                "clips":[{
+                    "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
+                    "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
+                }]
+            }"#,
+        )
+        .expect("audio project");
+        let mut workspace = WorkspaceModel::new(project);
+        assert!(workspace.copy_clip(9));
+
+        let hydration = workspace.hydrate_audio_plugins(&catalog);
+        assert_eq!(hydration.hydrated, 1);
+        assert!(workspace.execute(TimelineCommand::RemoveClip { clip_id: 9 }));
+        assert!(workspace.paste_clips_at(0, 0, 128).is_some());
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
+        );
+    }
 }

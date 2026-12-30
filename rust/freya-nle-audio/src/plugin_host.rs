@@ -526,7 +526,8 @@ fn activate_plugin(
 }
 
 struct PluginSlot {
-    identity: PluginIdentity,
+    project_id: String,
+    identity: Option<PluginIdentity>,
     processor: Result<Box<dyn AudioPluginProcessor>, String>,
     parameters: BTreeMap<usize, f64>,
 }
@@ -535,16 +536,28 @@ impl PluginSlot {
     fn load(identity: PluginIdentity, sample_rate: u32, max_block_size: usize) -> Self {
         let processor = activate_plugin(&identity, sample_rate, max_block_size);
         Self {
-            identity,
+            project_id: identity.project_id.clone(),
+            identity: Some(identity),
             processor,
+            parameters: BTreeMap::new(),
+        }
+    }
+
+    fn unavailable(project_id: String, error: String) -> Self {
+        Self {
+            project_id,
+            identity: None,
+            processor: Err(error),
             parameters: BTreeMap::new(),
         }
     }
 }
 
+type PluginSlotKey = Result<PluginIdentity, (String, String)>;
+
 /// Per-clip stateful plugin chain. It is reset on seeks, topology changes, or sample-rate changes.
 pub(crate) struct AudioPluginChain {
-    identities: Vec<PluginIdentity>,
+    identities: Vec<PluginSlotKey>,
     slots: Vec<PluginSlot>,
     sample_rate: u32,
     max_block_size: usize,
@@ -589,9 +602,10 @@ impl AudioPluginChain {
         processor: Box<dyn AudioPluginProcessor>,
     ) -> Self {
         Self {
-            identities: vec![identity.clone()],
+            identities: vec![Ok(identity.clone())],
             slots: vec![PluginSlot {
-                identity,
+                project_id: identity.project_id.clone(),
+                identity: Some(identity),
                 processor: Ok(processor),
                 parameters: BTreeMap::new(),
             }],
@@ -611,18 +625,7 @@ impl AudioPluginChain {
         errors: &mut Vec<String>,
     ) {
         let max_block_size = context.max_block_size.max(1);
-        let identities = plugins
-            .iter()
-            .map(PluginIdentity::from_plan)
-            .collect::<Result<Vec<_>, _>>();
-        let identities = match identities {
-            Ok(identities) => identities,
-            Err(error) => {
-                errors.push(error);
-                self.clear();
-                return;
-            }
-        };
+        let identities = plugins.iter().map(plugin_slot_key).collect::<Vec<_>>();
         let block_frames = samples.len() / 2;
         let discontinuous = self
             .next_sample
@@ -643,13 +646,21 @@ impl AudioPluginChain {
             let processor = match &mut slot.processor {
                 Ok(processor) => processor,
                 Err(error) => {
-                    errors.push(format!(
-                        "audio plugin {} ({}): {error}",
-                        slot.identity.project_id,
-                        slot.identity.path.display()
-                    ));
+                    match &slot.identity {
+                        Some(identity) => errors.push(format!(
+                            "audio plugin {} ({}): {error}",
+                            slot.project_id,
+                            identity.path.display()
+                        )),
+                        None => {
+                            errors.push(format!("audio plugin {}: {error}", slot.project_id));
+                        }
+                    }
                     continue;
                 }
+            };
+            let Some(identity) = slot.identity.as_ref() else {
+                continue;
             };
             apply_parameters(plugin, processor.as_mut(), &mut slot.parameters, errors);
             process_blocks(
@@ -659,35 +670,30 @@ impl AudioPluginChain {
                     max_block_size,
                     ..context
                 },
-                &slot.identity,
+                identity,
                 errors,
             );
         }
     }
 
-    fn rebuild(
-        &mut self,
-        identities: Vec<PluginIdentity>,
-        sample_rate: u32,
-        max_block_size: usize,
-    ) {
+    fn rebuild(&mut self, identities: Vec<PluginSlotKey>, sample_rate: u32, max_block_size: usize) {
         self.slots = identities
             .iter()
             .cloned()
-            .map(|identity| PluginSlot::load(identity, sample_rate, max_block_size))
+            .map(|key| match key {
+                Ok(identity) => PluginSlot::load(identity, sample_rate, max_block_size),
+                Err((project_id, error)) => PluginSlot::unavailable(project_id, error),
+            })
             .collect();
         self.identities = identities;
         self.sample_rate = sample_rate;
         self.max_block_size = max_block_size;
         self.next_sample = None;
     }
+}
 
-    fn clear(&mut self) {
-        self.identities.clear();
-        self.slots.clear();
-        self.sample_rate = 0;
-        self.next_sample = None;
-    }
+fn plugin_slot_key(plugin: &EvaluatedAudioPlugin) -> PluginSlotKey {
+    PluginIdentity::from_plan(plugin).map_err(|error| (plugin.id.clone(), error))
 }
 
 fn apply_parameters(
@@ -1043,6 +1049,87 @@ mod tests {
             extra: ExtraFields::new(),
         };
         assert!(PluginIdentity::from_plan(&invalid).is_err());
+    }
+
+    #[test]
+    fn missing_plugin_identity_does_not_bypass_installed_siblings() {
+        let present = plugin(json!(0.5));
+        let mut missing = plugin(json!(1.0));
+        missing.id = "CLAP:org.example.missing:0".to_owned();
+        missing.extra.remove("path");
+        let present_key = plugin_slot_key(&present);
+        let missing_key = plugin_slot_key(&missing).expect_err("missing path key");
+        let identity = match present_key.clone() {
+            Ok(identity) => identity,
+            Err(_) => unreachable!("valid present key"),
+        };
+        let mut chain = AudioPluginChain {
+            identities: vec![Err(missing_key.clone()), present_key],
+            slots: vec![
+                PluginSlot::unavailable(missing_key.0.clone(), missing_key.1.clone()),
+                PluginSlot {
+                    project_id: identity.project_id.clone(),
+                    identity: Some(identity),
+                    processor: Ok(Box::new(GainProcessor {
+                        gain: 0.5,
+                        calls: Vec::new(),
+                    })),
+                    parameters: BTreeMap::new(),
+                },
+            ],
+            sample_rate: 48_000,
+            max_block_size: DEFAULT_PLUGIN_BLOCK_SIZE,
+            next_sample: None,
+        };
+        let context = AudioPluginProcessContext {
+            start_sample: 0,
+            sample_rate: 48_000,
+            max_block_size: DEFAULT_PLUGIN_BLOCK_SIZE,
+        };
+        let mut errors = Vec::new();
+        let mut samples = vec![0.5, -0.5, 0.5, -0.5];
+        chain.process(
+            &[missing.clone(), present.clone()],
+            context,
+            &mut samples,
+            &mut errors,
+        );
+        assert!(
+            samples
+                .iter()
+                .all(|sample| (sample.abs() - 0.25).abs() < 1.0e-6),
+            "the installed sibling processed the block: {samples:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("org.example.missing") && error.contains("path")),
+            "the unavailable plugin is still reported: {errors:?}"
+        );
+
+        let mut disabled = missing;
+        disabled.enabled = false;
+        let mut errors = Vec::new();
+        let mut samples = vec![0.5, -0.5];
+        chain.process(
+            &[disabled, present],
+            AudioPluginProcessContext {
+                start_sample: 2,
+                ..context
+            },
+            &mut samples,
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "disabled plugin requires no metadata: {errors:?}"
+        );
+        assert!(
+            samples
+                .iter()
+                .all(|sample| (sample.abs() - 0.25).abs() < 1.0e-6),
+            "the installed sibling still processes: {samples:?}"
+        );
     }
 
     #[test]
