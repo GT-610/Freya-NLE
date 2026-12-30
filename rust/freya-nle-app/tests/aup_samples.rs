@@ -59,7 +59,9 @@ fn shipped_project_files_parse_and_convert() {
         assert!(!project.scenes.is_empty(), "{}", path.display());
         for scene in project.scenes() {
             scenes += 1;
-            let exo: ExoFile = project.to_exo_file(scene.index);
+            let exo: ExoFile = project
+                .to_exo_file(scene.index)
+                .expect("convert sample project");
             let catalog = EffectCatalog::load().0;
             let scene_document = scene_for(&exo);
             let scripts = ScriptCatalog::scan(Path::new(&root));

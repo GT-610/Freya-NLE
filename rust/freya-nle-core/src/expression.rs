@@ -121,6 +121,10 @@ pub(crate) fn expand_text_scripts(
             output.push_str(&rest[..start]);
             let after = &rest[start + 2..];
             let Some(end) = after.find("?>") else {
+                if output.len().saturating_add(rest[start..].len()) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                    budget_exceeded = true;
+                    break;
+                }
                 output.push_str(&rest[start..]);
                 truncated = true;
                 break;
@@ -157,6 +161,9 @@ pub(crate) fn expand_text_scripts(
             return (content.to_owned(), None);
         }
         if !truncated {
+            if output.len().saturating_add(rest.len()) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                return (content.to_owned(), None);
+            }
             output.push_str(rest);
         }
         // Only report a transform the script actually changed: a block that
@@ -290,6 +297,7 @@ impl TextScriptVm {
     /// its own earlier statements.
     fn begin(&mut self, clock: &TextScriptClock) {
         self.remaining = INSTRUCTION_BUDGET;
+        self.vm.set_instr_budget(Some(self.remaining));
         let _ = self.vm.set_global("time", clock.time);
         let _ = self.vm.set_global("totaltime", clock.total_time);
         let _ = self.vm.set_global("frame", i64::from(clock.frame));
@@ -353,6 +361,7 @@ impl TextScriptVm {
              obj.mes = mes",
             "=text-script-collector",
         );
+        self.remaining = self.vm.instr_budget_remaining().unwrap_or(0).max(0);
     }
 
     /// Runs one `<?...?>` block and returns what it printed.
@@ -726,6 +735,32 @@ mod tests {
     /// The text of one expansion, which is what most tests care about.
     fn text(content: &str, clock: &TextScriptClock) -> String {
         expand_text_scripts(content, clock).0
+    }
+
+    #[test]
+    fn text_script_output_limit_checks_literal_suffixes_before_appending() {
+        let clock = clock(0.0, 1.0);
+        let suffix = "a".repeat(MAX_TEXT_SCRIPT_OUTPUT_BYTES);
+        let content = format!("<?=1?>{suffix}");
+        let (expanded, transform) = expand_text_scripts(&content, &clock);
+        assert_eq!(expanded, content);
+        assert!(transform.is_none());
+
+        let unterminated = format!("<?=1?>{suffix}<?unterminated");
+        let (expanded, _) = expand_text_scripts(&unterminated, &clock);
+        assert_eq!(expanded, unterminated);
+    }
+
+    #[test]
+    fn a_budget_exhausting_text_object_does_not_break_the_next_objects_mes() {
+        let clock = clock(1.0, 2.0);
+        let heavy = "<? while true do end ?>";
+        let (expanded, _) = expand_text_scripts(heavy, &clock);
+        assert_eq!(expanded, heavy);
+        assert_eq!(
+            text("before <? obj.mes('ok') ?> after", &clock),
+            "before ok after"
+        );
     }
 
     #[test]

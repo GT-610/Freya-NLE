@@ -699,6 +699,7 @@ thread_local! {
 
 fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
     const MAX_SCRIPT_IMAGE_CACHE: usize = 16;
+    const MAX_SCRIPT_IMAGE_CACHE_BYTES: usize = 64 << 20;
     let stamp = script_file_stamp(path)?;
     let key = path.to_path_buf();
     if let Some(pixels) = SCRIPT_IMAGE_CACHE.with(|cache| {
@@ -713,13 +714,29 @@ fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
     let pixels = Arc::new(decode_script_image_uncached(path)?);
     SCRIPT_IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= MAX_SCRIPT_IMAGE_CACHE
-            && !cache.contains_key(&key)
-            && let Some(oldest) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest);
+        cache.remove(&key);
+        let image_bytes = pixels.rgba.len();
+        let mut retained_bytes = cache
+            .values()
+            .map(|(_, pixels)| pixels.rgba.len())
+            .sum::<usize>();
+        if image_bytes > MAX_SCRIPT_IMAGE_CACHE_BYTES {
+            return;
         }
-        cache.insert(key, (stamp, Arc::clone(&pixels)));
+        while !cache.is_empty()
+            && (cache.len() >= MAX_SCRIPT_IMAGE_CACHE
+                || retained_bytes.saturating_add(image_bytes) > MAX_SCRIPT_IMAGE_CACHE_BYTES)
+        {
+            let Some(oldest) = cache.keys().next().cloned() else {
+                break;
+            };
+            if let Some((_, removed)) = cache.remove(&oldest) {
+                retained_bytes = retained_bytes.saturating_sub(removed.rgba.len());
+            }
+        }
+        if retained_bytes.saturating_add(image_bytes) <= MAX_SCRIPT_IMAGE_CACHE_BYTES {
+            cache.insert(key, (stamp, Arc::clone(&pixels)));
+        }
     });
     Some(pixels)
 }
@@ -767,7 +784,7 @@ fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio>
 
 fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovie> {
     let stamp = script_file_stamp(path)?;
-    let (width, height, duration, frame) = SCRIPT_MOVIE_DECODERS.with(|cache| {
+    let (width, height, bytes, duration, frame) = SCRIPT_MOVIE_DECODERS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache
             .get(path)
@@ -784,22 +801,22 @@ fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovi
         }
         let decoder = &mut cache.get_mut(path)?.1;
         let (width, height) = decoder.dimensions();
+        let bytes = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?;
+        let bytes = bytes.checked_mul(4)?;
+        if width == 0
+            || height == 0
+            || i64::from(width) > freya_nle_core::exo::MAX_SCRIPT_DIMENSION
+            || i64::from(height) > freya_nle_core::exo::MAX_SCRIPT_DIMENSION
+            || bytes > ScriptMovie::MAX_BYTES
+        {
+            return None;
+        }
         let duration = decoder.duration_seconds()?;
         let frame = decoder.decode_nearest(time).ok()?;
-        Some((width, height, duration, frame))
+        Some((width, height, bytes, duration, frame))
     })?;
-    let bytes = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?;
-    let bytes = bytes.checked_mul(4)?;
-    if width == 0
-        || height == 0
-        || i64::from(width) > freya_nle_core::exo::MAX_SCRIPT_DIMENSION
-        || i64::from(height) > freya_nle_core::exo::MAX_SCRIPT_DIMENSION
-        || bytes > ScriptMovie::MAX_BYTES
-    {
-        return None;
-    }
     if (frame.width, frame.height) != (width, height) || frame.rgba.len() != bytes {
         return None;
     }

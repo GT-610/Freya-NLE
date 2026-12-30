@@ -1200,7 +1200,7 @@ fn decode_shared(
         layers: Vec::with_capacity(scene.layers.len()),
     };
     for source in scene.layers {
-        let mut cache_key = source.render_cache_key();
+        let cache_key = source.render_cache_key();
         let label = source.label();
         let PreviewSource {
             clip_id,
@@ -1323,17 +1323,6 @@ fn decode_shared(
                 }
                 if empty {
                     continue;
-                }
-                if animation.is_some() || matches!(content, PreviewContent::Script { .. }) {
-                    // A module or image can change without changing the plan or
-                    // presentation time. Stamp the decode revision instead of
-                    // hashing the whole RGBA payload on every frame.
-                    let mut stamp = DefaultHasher::new();
-                    cache_key.hash(&mut stamp);
-                    frame.width.hash(&mut stamp);
-                    frame.height.hash(&mut stamp);
-                    frame.revision.hash(&mut stamp);
-                    cache_key = stamp.finish();
                 }
                 DecodedContent::Frame(frame)
             }
@@ -3158,19 +3147,31 @@ mod tests {
             external.layers[0].render_cache_key(),
             replaced.layers[0].render_cache_key()
         );
-        let mut decode_key = |scene| {
-            decode_scene(
+        let mut decode_frame = |scene| {
+            let decoded = decode_scene(
                 scene,
                 &mut videos,
                 &mut images,
                 &mut native_canvases,
                 &text,
                 &mut errors,
-            )
-            .layers[0]
-                .cache_key
+            );
+            let layer = &decoded.layers[0];
+            let DecodedContent::Frame(frame) = &layer.content else {
+                unreachable!("script layer decodes to a frame")
+            };
+            (layer.cache_key, frame.revision)
         };
-        assert_ne!(decode_key(external), decode_key(replaced));
+        let (external_key, external_revision) = decode_frame(external);
+        let (replaced_key, replaced_revision) = decode_frame(replaced);
+        assert_eq!(
+            external_key, replaced_key,
+            "the GPU layer key stays stable across script pixel changes"
+        );
+        assert_ne!(
+            external_revision, replaced_revision,
+            "the frame revision still forces a texture upload"
+        );
         let mut filtered = scene.clone();
         let PreviewContent::Script { plan } = &mut filtered.layers[0].content else {
             unreachable!()

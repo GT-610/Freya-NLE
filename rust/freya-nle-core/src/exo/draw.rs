@@ -3881,7 +3881,8 @@ fn unsafe_script_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
         return true;
     }
-    if path.starts_with("\\\\") || path.starts_with("//") {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
         return true;
     }
     if let Some((prefix, rest)) = path.split_once(':') {
@@ -7323,6 +7324,20 @@ mod tests {
             evaluate("io.open(nil)"),
             Err(ScriptDrawError::Runtime(_))
         ));
+    }
+
+    #[test]
+    fn script_paths_reject_mixed_separator_unc_prefixes() {
+        for path in [
+            "\\\\server\\share\\image.png",
+            "//server/share/image.png",
+            "\\/server/share/image.png",
+            "/\\server/share/image.png",
+        ] {
+            assert!(unsafe_script_path(path), "{path}");
+        }
+        assert!(!unsafe_script_path("texture/dot.png"));
+        assert!(!unsafe_script_path("C:\\pack\\texture\\dot.png"));
     }
 
     #[test]

@@ -250,13 +250,18 @@ impl AudioPluginCatalog {
     }
 
     pub fn pending_hydration_count(&self, document: &ProjectDocument) -> usize {
+        self.pending_hydration_count_for(document.clips.iter().flat_map(|clip| &clip.audio_plugins))
+    }
+
+    pub fn pending_hydration_count_for<'a>(
+        &self,
+        plugins: impl IntoIterator<Item = &'a AudioPluginDocument>,
+    ) -> usize {
         if !self.scanned {
             return 0;
         }
-        document
-            .clips
-            .iter()
-            .flat_map(|clip| &clip.audio_plugins)
+        plugins
+            .into_iter()
             .filter(|plugin| audio_plugin_needs_hydration(plugin))
             .filter(|plugin| {
                 self.plugins.iter().any(|candidate| {
@@ -267,40 +272,55 @@ impl AudioPluginCatalog {
             .count()
     }
 
-    pub fn hydrate_document(&self, document: &mut ProjectDocument) -> AudioPluginHydration {
+    /// Builds one hydration addition per needed plugin ID. If any live or
+    /// history instance lacks `parameterInfo`, the full inspected metadata is
+    /// requested and then used consistently for every instance of that ID.
+    pub fn additions_for<'a>(
+        &self,
+        plugins: impl IntoIterator<Item = &'a AudioPluginDocument>,
+    ) -> BTreeMap<String, Result<AudioPluginAddition, String>> {
         if !self.scanned {
-            return AudioPluginHydration::default();
+            return BTreeMap::new();
         }
-        let ids = document
-            .clips
+        let plugins = plugins.into_iter().collect::<Vec<_>>();
+        let ids = plugins
             .iter()
-            .flat_map(|clip| &clip.audio_plugins)
             .filter(|plugin| audio_plugin_needs_hydration(plugin))
             .map(|plugin| plugin.id.clone())
             .collect::<BTreeSet<_>>();
-        let all_plugins = document
-            .clips
-            .iter()
-            .flat_map(|clip| &clip.audio_plugins)
-            .collect::<Vec<_>>();
-        let additions = ids
-            .into_iter()
+        ids.into_iter()
             .map(|id| {
-                let has_parameter_info = all_plugins.iter().any(|plugin| {
+                let needs_full = plugins.iter().any(|plugin| {
                     plugin.id == id
-                        && plugin
+                        && !plugin
                             .extra
                             .get("parameterInfo")
                             .is_some_and(Value::is_array)
                 });
-                let result = if has_parameter_info {
-                    self.identity_addition(&id)
-                } else {
+                let result = if needs_full {
                     self.addition(&id)
+                } else {
+                    self.identity_addition(&id)
                 };
                 (id, result)
             })
-            .collect::<BTreeMap<_, _>>();
+            .collect()
+    }
+
+    pub fn hydrate_document(&self, document: &mut ProjectDocument) -> AudioPluginHydration {
+        if !self.scanned {
+            return AudioPluginHydration::default();
+        }
+        let additions =
+            self.additions_for(document.clips.iter().flat_map(|clip| &clip.audio_plugins));
+        self.hydrate_document_with(document, &additions)
+    }
+
+    pub fn hydrate_document_with(
+        &self,
+        document: &mut ProjectDocument,
+        additions: &BTreeMap<String, Result<AudioPluginAddition, String>>,
+    ) -> AudioPluginHydration {
         let mut result = AudioPluginHydration::default();
         for plugin in document
             .clips
@@ -327,21 +347,19 @@ impl AudioPluginCatalog {
         result
     }
 
-    /// Applies the same host-owned identity merge to plugin snapshots retained
-    /// inside undo/redo transactions after the live document was hydrated.
-    pub fn hydrate_plugin_documents(&self, plugins: &mut [AudioPluginDocument]) -> bool {
+    /// Applies the shared additions to plugin snapshots retained inside
+    /// undo/redo transactions after the live document was hydrated.
+    pub fn hydrate_plugin_documents_with(
+        &self,
+        plugins: &mut [AudioPluginDocument],
+        additions: &BTreeMap<String, Result<AudioPluginAddition, String>>,
+    ) -> bool {
         let mut changed = false;
         for plugin in plugins {
-            let has_parameter_info = plugin
-                .extra
-                .get("parameterInfo")
-                .is_some_and(Value::is_array);
-            let addition = if has_parameter_info {
-                self.identity_addition(&plugin.id)
-            } else {
-                self.addition(&plugin.id)
-            };
-            if let Ok(addition) = addition {
+            if !audio_plugin_needs_hydration(plugin) {
+                continue;
+            }
+            if let Some(Ok(addition)) = additions.get(&plugin.id) {
                 changed |= merge_audio_plugin_document(plugin, &addition.plugin);
             }
         }
@@ -1318,6 +1336,54 @@ mod tests {
         );
         assert!(workspace.undo());
         assert!(workspace.document().clips[0].audio_plugins[0].enabled);
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
+        );
+    }
+
+    #[test]
+    fn deleted_plugin_clip_is_hydrated_in_undo_history_when_live_document_is_empty() {
+        use crate::{ProjectSession, WorkspaceModel};
+        use freya_nle_core::api::TimelineCommand;
+
+        let catalog = AudioPluginCatalog {
+            plugins: vec![modern_plugin_entry(ModernAudioPluginInfo {
+                id: "CLAP:fixture:0".to_owned(),
+                name: "Fixture Gain".to_owned(),
+                format: ModernAudioPluginFormat::Clap,
+                category: "Effect".to_owned(),
+                path: PathBuf::from("/plugins/fixture.clap"),
+                native_id: "fixture".to_owned(),
+                vendor: "AviQtl".to_owned(),
+                version: 1,
+                has_editor: false,
+            })],
+            categories: vec!["Effect".to_owned()],
+            scanned: true,
+        };
+        let project = ProjectSession::from_json(
+            br#"{
+                "version":3,
+                "settings":{"width":1920,"height":1080,"fps":60,"sampleRate":48000},
+                "scenes":[{"id":1,"name":"Root","duration":300}],
+                "clips":[{
+                    "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
+                    "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
+                }]
+            }"#,
+        )
+        .expect("audio project");
+        let mut workspace = WorkspaceModel::new(project);
+        assert!(workspace.execute(TimelineCommand::RemoveClip { clip_id: 9 }));
+        assert!(workspace.document().clips.is_empty());
+
+        let hydration = workspace.hydrate_audio_plugins(&catalog);
+        assert_eq!(hydration.hydrated, 0);
+        assert_eq!(hydration.deferred, 0);
+        assert!(workspace.undo());
         assert_eq!(
             workspace.document().clips[0].audio_plugins[0].extra["path"],
             json!("/plugins/fixture.clap")

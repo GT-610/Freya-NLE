@@ -883,6 +883,11 @@ impl TimelineTransaction {
     ) {
         self.inner.rewrite_audio_plugins(rewrite);
     }
+
+    /// Audio-plugin snapshots retained in this transaction's undo/redo patches.
+    pub fn audio_plugin_documents(&self) -> Vec<&AudioPluginDocument> {
+        self.inner.audio_plugin_documents()
+    }
 }
 
 /// Rust-owned authoritative project and timeline state.

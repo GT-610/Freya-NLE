@@ -277,11 +277,8 @@ impl TimelineAudioMixer {
         // edits. Drop decoders (and their cached PCM chunks/file handles) for
         // files no longer referenced by this frame instead of retaining every
         // path ever mixed until the worker is reset.
-        self.decoders.retain(|path, _| {
-            sources
-                .iter()
-                .any(|source| source.path == *path && !source.plan.mute)
-        });
+        self.decoders
+            .retain(|path, _| sources.iter().any(|source| source.path == *path));
         Ok(TimelineAudioBlock {
             timeline_frame,
             start_sample,

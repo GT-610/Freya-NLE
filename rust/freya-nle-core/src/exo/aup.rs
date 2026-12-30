@@ -54,6 +54,12 @@ const OBJECT_CHAIN_GROUP: usize = 0x50;
 pub const MAX_PROJECT_BYTES: usize = 512 << 20;
 /// The largest number of objects one project may carry.
 pub const MAX_PROJECT_OBJECTS: usize = 100_000;
+/// Upper bound on extension strings materialized while converting one scene
+/// into the object-file model. Shared ext payloads parse without copying, but
+/// unknown-effect hex strings and inherited payloads are owned Strings in
+/// `ExoFilter`; charge the worst case (two hex characters per byte) before
+/// allocating them. Distinct payloads up to half this budget still convert.
+const MAX_MATERIALIZED_EXTENSION_BYTES: usize = 128 << 20;
 /// Why a project file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AupError {
@@ -304,7 +310,7 @@ impl AupProject {
     }
 
     /// Converts one scene into the object-file model the importer consumes.
-    pub fn to_exo_file(&self, scene_index: u32) -> ExoFile {
+    pub fn to_exo_file(&self, scene_index: u32) -> Result<ExoFile, AupError> {
         let scene = self.scenes.iter().find(|scene| scene.index == scene_index);
         let width = scene
             .map(|scene| scene.width)
@@ -339,18 +345,24 @@ impl AupProject {
         } else {
             self.scene_objects(scene_index).collect()
         };
-        ExoFile {
+        let mut materialized_budget = MAX_MATERIALIZED_EXTENSION_BYTES;
+        let objects = objects
+            .iter()
+            .map(|object| self.to_exo_object(object, &mut materialized_budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ExoFile {
             encoding: self.encoding,
             header,
-            objects: objects
-                .iter()
-                .map(|object| self.to_exo_object(object))
-                .collect(),
-        }
+            objects,
+        })
     }
 
     /// Converts one object record into the object-file model.
-    fn to_exo_object(&self, object: &AupObject) -> ExoObject {
+    fn to_exo_object(
+        &self,
+        object: &AupObject,
+        materialized_budget: &mut usize,
+    ) -> Result<ExoObject, AupError> {
         // ExEdit writes `overlay=1` for every media or media-filter object, whether or
         // not it is clipped. Clipping travels in its own `clipping` field, so the two
         // must not be folded together.
@@ -358,7 +370,12 @@ impl AupProject {
         let camera = (object.media() && !object.audio()
             || object.media_filter() && object.control())
         .then_some(object.camera());
-        ExoObject {
+        let filters = object
+            .filters
+            .iter()
+            .map(|filter| self.to_exo_filter(filter, materialized_budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ExoObject {
             start: object.start as i32 + 1,
             end: object.end as i32 + 1,
             layer: object.layer as i32 + 1,
@@ -368,21 +385,28 @@ impl AupProject {
             camera,
             audio: object.audio(),
             chain: object.chain,
-            filters: object
-                .filters
-                .iter()
-                .map(|filter| self.to_exo_filter(filter))
-                .collect(),
+            filters,
             extra: Vec::new(),
-        }
+        })
     }
 
     /// Converts one effect. The object-file names come from the effect definition table,
     /// because the project stores only slot numbers.
-    fn to_exo_filter(&self, filter: &AupFilter) -> ExoFilter {
+    fn to_exo_filter(
+        &self,
+        filter: &AupFilter,
+        materialized_budget: &mut usize,
+    ) -> Result<ExoFilter, AupError> {
+        if !filter.ext.is_empty() {
+            let worst_case = filter.ext.len().saturating_mul(2);
+            if worst_case > *materialized_budget {
+                return Err(AupError::TooLarge);
+            }
+            *materialized_budget -= worst_case;
+        }
         let mut entries: Vec<(String, String)> = Vec::new();
         let Some(effect_type) = self.effect_types.get(filter.type_index) else {
-            return ExoFilter::new(entries);
+            return Ok(ExoFilter::new(entries));
         };
         entries.push(("_name".to_owned(), effect_type.name.clone()));
         if !filter.enabled {
@@ -433,7 +457,7 @@ impl AupProject {
                 }
             }
         }
-        ExoFilter::new(entries)
+        Ok(ExoFilter::new(entries))
     }
 
     /// Formats one trackbar the way an object file stores it:
@@ -1418,7 +1442,7 @@ mod tests {
         assert_eq!(project.objects[0].start, 9);
         assert_eq!(project.objects[0].filters.len(), 2);
 
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert_eq!(exo.header.width, 1280);
         assert_eq!(exo.header.length, 120);
         assert_eq!(exo.objects.len(), 1);
@@ -1440,12 +1464,18 @@ mod tests {
         record[0x5c4..0x5c8].copy_from_slice(&1u32.to_le_bytes());
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(1);
+        let exo = project.to_exo_file(1).expect("convert scene");
         assert_eq!(exo.header.width, 400);
         assert_eq!(exo.header.height, 600);
         assert_eq!(exo.header.length, 60);
         assert_eq!(exo.objects.len(), 1);
-        assert!(project.to_exo_file(0).objects.is_empty());
+        assert!(
+            project
+                .to_exo_file(0)
+                .expect("convert scene")
+                .objects
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1459,7 +1489,7 @@ mod tests {
         let project = parse(&builder.file()).expect("parse");
         assert!(project.objects[0].clipping());
         assert!(project.objects[0].media_filter());
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert!(exo.objects[0].clipping);
         // ExEdit writes overlay=1 for a media-filter object whether or not it clips.
         assert!(exo.objects[0].overlay);
@@ -1487,7 +1517,7 @@ mod tests {
         let record = object_record(&[(text, 0), (script, 2096)], &ext);
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         let text = &exo.objects[0].filters[0];
         assert_eq!(text.value("soft"), Some("1"));
         assert_eq!(text.value("spacing_x"), Some("252"));
@@ -1510,7 +1540,7 @@ mod tests {
         let record = object_record(&[(effect, 0)], &[]);
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert_eq!(exo.objects[0].filters[0].display_name(), "プラグイン効果");
     }
 
@@ -1543,7 +1573,7 @@ mod tests {
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
         assert!(project.scenes.is_empty());
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert_eq!(exo.objects.len(), 1);
         assert_eq!(exo.header.width, 1280);
     }
@@ -1560,7 +1590,7 @@ mod tests {
         record[0x400..0x404].copy_from_slice(&0i32.to_le_bytes());
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         let filter = &exo.objects[0].filters[0];
         assert_eq!(filter.value("ループ再生"), Some("1"));
         assert_eq!(filter.value("参照ファイル"), None);
@@ -1635,5 +1665,28 @@ mod tests {
         ));
         assert_eq!(first.filters[0].ext.len(), 1 << 20);
         assert_eq!(project.objects[16].filters[0].ext.len(), 1 << 20);
+    }
+
+    #[test]
+    fn inherited_unknown_payloads_are_bounded_during_conversion() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        let unknown = builder.effect_type(0, 0, 1 << 20, "不明");
+        let mut head = object_record(&[(unknown, 0)], &vec![1u8; 1 << 20]);
+        head[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+        builder.object(head);
+        for _ in 0..64 {
+            let mut continuation = object_record(&[(unknown, 0)], &[]);
+            continuation[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+            builder.object(continuation);
+        }
+        let project = parse(&builder.file()).expect("shared payloads parse");
+        assert!(
+            project
+                .objects
+                .iter()
+                .all(|object| { object.filters[0].ext.len() == 1 << 20 })
+        );
+        assert!(matches!(project.to_exo_file(0), Err(AupError::TooLarge)));
     }
 }

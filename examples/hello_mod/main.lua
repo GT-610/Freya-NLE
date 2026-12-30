@@ -23,8 +23,9 @@ end
 -- Use this for real-time monitoring or animation logic.
 -- WARNING: Keep this lightweight — it runs 60 times per second.
 function AviQtlUpdateHook()
-    -- The Update hook receives no arguments. Use transport.getFrame() when a
-    -- frame number is needed, and keep this hook lightweight.
+    -- The Update hook receives no arguments. Use
+    -- aviqtl.transport.get_frame() when a frame number is needed; it requires
+    -- the transport.control permission. Keep this hook lightweight.
 end
 
 -- AviQtlOnProjectSave: Called when the user saves the project.

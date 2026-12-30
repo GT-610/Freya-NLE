@@ -1009,7 +1009,7 @@ fn configuration_error_message(error: ExportConfigurationError) -> &'static str 
         ExportConfigurationError::InvalidOutputSize => "Configuration error: invalid output size",
         ExportConfigurationError::InvalidFps => "Configuration error: invalid FPS",
         ExportConfigurationError::InvalidRange => {
-            "Configuration error: export end frame must be after start frame"
+            "Configuration error: export range must be ordered and within the timeline"
         }
         ExportConfigurationError::ProjectFpsMismatch => {
             "Configuration error: export FPS does not match project FPS"

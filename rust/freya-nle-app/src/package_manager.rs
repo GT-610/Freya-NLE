@@ -706,6 +706,38 @@ impl PackageManagerModel {
                     .filter(|package| package_matches(package, &query)),
             );
         }
+        if section == PackageSection::Installed {
+            let present = packages
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<BTreeSet<_>>();
+            packages.extend(
+                self.installed
+                    .iter()
+                    .filter_map(|(id, value)| {
+                        let installed = value.as_object()?;
+                        let version = text(installed.get("version"));
+                        let package_type = text(installed.get("type"));
+                        if version.is_empty() || package_type.is_empty() || present.contains(id) {
+                            return None;
+                        }
+                        Some(PackageListItem {
+                            id: id.clone(),
+                            package_type,
+                            display_name: id.clone(),
+                            description: String::new(),
+                            author: String::new(),
+                            version: version.clone(),
+                            installed_version: version,
+                            latest_version: String::new(),
+                            source_repository: text(installed.get("installed_from_repo")),
+                            local_file_plugin: false,
+                            has_update: false,
+                        })
+                    })
+                    .filter(|package| package_matches(package, &query)),
+            );
+        }
         packages
     }
 
@@ -1964,6 +1996,18 @@ fn aviqtl_effect(
             .expect("cache serializes"),
         )
         .expect("cache writes");
+        fs::write(
+            root.join("installed.json"),
+            serde_json::to_vec(&json!({
+                "effect.disabled": {
+                    "version": "1.0.0",
+                    "type": "effect",
+                    "installed_from_repo": "https://disabled.invalid"
+                }
+            }))
+            .expect("installed state serializes"),
+        )
+        .expect("installed state writes");
         let repositories = vec![json!({
             "url": "https://disabled.invalid", "enabled": false, "priority": 1
         })];
@@ -1974,6 +2018,12 @@ fn aviqtl_effect(
             "0.9.0".to_owned(),
         );
         assert!(model.packages(PackageSection::Effect, "").is_empty());
+        let installed = model.packages(PackageSection::Installed, "");
+        assert!(installed.iter().any(|package| {
+            package.id == "effect.disabled"
+                && package.installed_version == "1.0.0"
+                && package.can_remove()
+        }));
         let client = FakeHttpClient {
             responses: BTreeMap::new(),
         };

@@ -6,7 +6,7 @@
 //! and a frame, which the renderer resolves by stacking order rather than by intent.
 
 use freya_nle_core::api::{ClipDocument, ProjectDocument};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Moves `clips` forward as one block until none of them overlaps a clip already in the scene.
 ///
@@ -26,20 +26,32 @@ pub fn shift_past_existing(
     // Each pass moves the block past at least one existing clip, so the number of clips in
     // the scene bounds the passes; the fixed 64 it used to be was reachable, and a layer
     // with more than 64 objects left the import overlapping.
-    let mut occupied: HashMap<i32, Vec<(i32, i32, i32)>> = HashMap::new();
+    let block_ids = clips.iter().map(|clip| clip.id).collect::<HashSet<_>>();
+    let mut occupied: HashMap<i32, Vec<(i32, i32)>> = HashMap::new();
     for existing in document
         .clips
         .iter()
         .filter(|existing| existing.scene_id == scene_id)
+        .filter(|existing| !block_ids.contains(&existing.id))
     {
         occupied.entry(existing.layer).or_default().push((
-            existing.id,
             existing.start,
             existing.start.saturating_add(existing.duration),
         ));
     }
     for intervals in occupied.values_mut() {
-        intervals.sort_unstable_by_key(|(_, start, _)| *start);
+        intervals.sort_unstable_by_key(|(start, _)| *start);
+        let mut merged: Vec<(i32, i32)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        *intervals = merged;
     }
     let passes = document
         .clips
@@ -54,11 +66,10 @@ pub fn shift_past_existing(
             let Some(intervals) = occupied.get(&clip.layer) else {
                 continue;
             };
-            let first = intervals.partition_point(|(_, _, end)| *end <= clip.start);
-            for &(id, start, end) in &intervals[first..] {
-                if id == clip.id {
-                    continue;
-                }
+            // Merged intervals are disjoint, so both starts and ends are
+            // monotonic and the lower-bound search is valid.
+            let first = intervals.partition_point(|(_, end)| *end <= clip.start);
+            for &(start, end) in &intervals[first..] {
                 if start >= clip_end {
                     break;
                 }
@@ -205,5 +216,13 @@ mod tests {
         let mut moving = block.clone();
         let document = project(block);
         assert_eq!(shift_past_existing(&document, 1, &mut moving), 0);
+    }
+
+    #[test]
+    fn overlapping_existing_intervals_are_merged_for_collision_queries() {
+        let document = project(vec![clip(1, 0, 100, 0), clip(2, 10, 10, 0)]);
+        let mut block = vec![clip(3, 50, 5, 0)];
+        assert_eq!(shift_past_existing(&document, 1, &mut block), 50);
+        assert_eq!(block[0].start, 100);
     }
 }

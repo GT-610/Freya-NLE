@@ -775,7 +775,22 @@ impl WorkspaceModel {
     }
 
     pub fn hydrate_audio_plugins(&mut self, catalog: &AudioPluginCatalog) -> AudioPluginHydration {
-        let pending = catalog.pending_hydration_count(&self.project.document);
+        let (pending, additions) = {
+            let mut plugins = self
+                .project
+                .document
+                .clips
+                .iter()
+                .flat_map(|clip| &clip.audio_plugins)
+                .collect::<Vec<_>>();
+            for transaction in self.undo.iter().chain(self.redo.iter()) {
+                plugins.extend(transaction.audio_plugin_documents());
+            }
+            (
+                catalog.pending_hydration_count_for(plugins.iter().copied()),
+                catalog.additions_for(plugins.iter().copied()),
+            )
+        };
         if pending > 0 && self.continuous_edit.is_some() {
             self.set_status(status_message!(
                 "Deferred restoring {pending} audio plugin(s) until the project is reopened",
@@ -789,15 +804,15 @@ impl WorkspaceModel {
             };
         }
         let mut document = self.project.document.clone();
-        let result = catalog.hydrate_document(&mut document);
-        if result.hydrated == 0 {
-            return result;
-        }
-        let applied = self
-            .project
-            .state
-            .plan(TimelineCommand::ReplaceDocument { document })
-            .and_then(|transaction| self.project.state.apply(&transaction));
+        let result = catalog.hydrate_document_with(&mut document, &additions);
+        let applied = if result.hydrated == 0 {
+            Ok(())
+        } else {
+            self.project
+                .state
+                .plan(TimelineCommand::ReplaceDocument { document })
+                .and_then(|transaction| self.project.state.apply(&transaction))
+        };
         match applied {
             Ok(()) => {
                 // Hydration may finish after the user has already edited the
@@ -805,18 +820,20 @@ impl WorkspaceModel {
                 // undo/redo keeps replaying with the restored loader identity.
                 for transaction in self.undo.iter_mut().chain(self.redo.iter_mut()) {
                     transaction.rewrite_audio_plugins(&mut |plugins| {
-                        catalog.hydrate_plugin_documents(plugins);
+                        catalog.hydrate_plugin_documents_with(plugins, &additions);
                     });
                 }
-                self.project.refresh();
-                self.reconcile_after_edit();
-                self.document_revision = self.document_revision.wrapping_add(1);
-                self.set_status(status_message!(
-                    "Restored {} project audio plugin(s)",
-                    "已恢复 {} 个项目音频插件",
-                    "プロジェクトのオーディオプラグインを {} 件復元しました",
-                    result.hydrated
-                ));
+                if result.hydrated > 0 {
+                    self.project.refresh();
+                    self.reconcile_after_edit();
+                    self.document_revision = self.document_revision.wrapping_add(1);
+                    self.set_status(status_message!(
+                        "Restored {} project audio plugin(s)",
+                        "已恢复 {} 个项目音频插件",
+                        "プロジェクトのオーディオプラグインを {} 件復元しました",
+                        result.hydrated
+                    ));
+                }
                 result
             }
             Err(error) => AudioPluginHydration {

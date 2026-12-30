@@ -1984,11 +1984,12 @@ pub(super) fn install_callbacks(
             .filter(|row| row.granted)
             .map(|row| row.name.to_string())
             .collect::<Vec<_>>();
-        match save_plugin_permission_grants(
+        let saved = save_plugin_permission_grants(
             &mut permission_accept_settings.borrow_mut(),
             window.get_plugin_id().as_str(),
             &granted,
-        ) {
+        );
+        match saved {
             Ok(()) => {
                 permission_accept_mod_host
                     .borrow_mut()

@@ -65,7 +65,9 @@ pub fn plan_project(
     let mut next_clip_id = 1;
     let sources = scene_sources(project);
     for (scene, source) in scenes.iter().zip(&sources) {
-        let exo: ExoFile = project.to_exo_file(source.map_or(0, |scene| scene.index));
+        let exo: ExoFile = project
+            .to_exo_file(source.map_or(0, |scene| scene.index))
+            .map_err(|error| format!("could not convert AviUtl project: {error}"))?;
         let outcome = plan_import_with_scripts(
             &exo,
             scene,

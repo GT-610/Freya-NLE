@@ -586,12 +586,7 @@ fn receive_packet_succeeded(result: Result<(), ffmpeg::Error>) -> Result<bool, E
     match result {
         Ok(()) => Ok(true),
         Err(ffmpeg::Error::Eof) => Ok(false),
-        Err(ffmpeg::Error::Other { errno })
-            if std::io::Error::from_raw_os_error(errno).kind()
-                == std::io::ErrorKind::WouldBlock =>
-        {
-            Ok(false)
-        }
+        Err(ffmpeg::Error::Other { errno }) if errno == libc::EAGAIN => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
@@ -643,6 +638,24 @@ mod tests {
         )
         .expect_err("short buffer is rejected");
         assert!(matches!(error, EncodeError::InvalidFrame));
+    }
+
+    #[test]
+    fn receive_packet_treats_ffmpeg_eagain_as_normal_drain_completion() {
+        assert!(receive_packet_succeeded(Ok(())).expect("packet"));
+        assert!(!receive_packet_succeeded(Err(ffmpeg::Error::Eof)).expect("eof"));
+        assert!(
+            !receive_packet_succeeded(Err(ffmpeg::Error::Other {
+                errno: libc::EAGAIN
+            }))
+            .expect("eagain")
+        );
+        assert!(
+            receive_packet_succeeded(Err(ffmpeg::Error::Other {
+                errno: libc::EINVAL
+            }))
+            .is_err()
+        );
     }
 
     #[test]

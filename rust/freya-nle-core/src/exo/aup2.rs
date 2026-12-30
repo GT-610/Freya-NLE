@@ -390,9 +390,11 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
                 complaint: "an object has no valid frame range",
             });
         }
-        let has_valid_layer = object.entries.iter().any(|(key, value)| {
-            key == "layer" && value.trim().parse::<i32>().is_ok_and(|layer| layer >= 0)
-        });
+        let has_valid_layer = object
+            .entries
+            .iter()
+            .find(|(key, _)| key == "layer")
+            .is_some_and(|(_, value)| value.trim().parse::<i32>().is_ok_and(|layer| layer >= 0));
         if !has_valid_layer {
             return Err(Aup2Error::Syntax {
                 line: 0,
@@ -660,6 +662,8 @@ display.tempo.beat=3\r\ndisplay.tempo.offset=12.000000\r\n\
         assert!(parse(missing_layer.as_bytes()).is_err());
         let invalid_layer = "[project]\n[0]\nlayer=abc\nframe=0,1\n";
         assert!(parse(invalid_layer.as_bytes()).is_err());
+        let conflicting_layers = "[project]\n[0]\nlayer=-1\nlayer=0\nframe=0,1\n";
+        assert!(parse(conflicting_layers.as_bytes()).is_err());
     }
 
     #[test]
