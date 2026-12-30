@@ -1155,7 +1155,10 @@ fn resolve_scene_expressions(
     // One allowance for the whole frame, shared by every reference expression.
     // Without it a long reference chain recurses without a native stack bound
     // and a project with many expressions can consume unbounded CPU per frame.
-    let remaining = std::cell::Cell::new(100_000);
+    // Keep a single frame's expression work bounded while allowing large
+    // projects with many animated parameters to evaluate all of them. A
+    // single expression is still capped by the Lua evaluator's own budget.
+    let remaining = std::cell::Cell::new(1_000_000);
     let scene = ExpressionScene {
         remaining: Some(&remaining),
         clips,

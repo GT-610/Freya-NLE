@@ -32,7 +32,7 @@ const MAX_COMPILED_EXPRESSIONS: usize = 1_000;
 const INSTRUCTION_BUDGET: i64 = 100_000;
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
 const LOADER_INPUT_BUDGET: usize = 64 * 1024;
-const MAX_TEXT_SCRIPT_BLOCKS: usize = 1024;
+const MAX_TEXT_SCRIPT_BLOCKS: usize = 4096;
 const MAX_TEXT_SCRIPT_OUTPUT_BYTES: usize = 1 << 20;
 
 thread_local! {

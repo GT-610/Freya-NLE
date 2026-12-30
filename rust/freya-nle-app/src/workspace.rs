@@ -776,9 +776,7 @@ impl WorkspaceModel {
 
     pub fn hydrate_audio_plugins(&mut self, catalog: &AudioPluginCatalog) -> AudioPluginHydration {
         let pending = catalog.pending_hydration_count(&self.project.document);
-        if pending > 0
-            && (!self.undo.is_empty() || !self.redo.is_empty() || self.continuous_edit.is_some())
-        {
+        if pending > 0 && self.continuous_edit.is_some() {
             self.set_status(status_message!(
                 "Deferred restoring {pending} audio plugin(s) until the project is reopened",
                 "已推迟到重新打开项目时恢复 {pending} 个音频插件",
@@ -802,6 +800,14 @@ impl WorkspaceModel {
             .and_then(|transaction| self.project.state.apply(&transaction));
         match applied {
             Ok(()) => {
+                // Hydration may finish after the user has already edited the
+                // project. Rewrite plugin metadata in history snapshots too so
+                // undo/redo keeps replaying with the restored loader identity.
+                for transaction in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+                    transaction.rewrite_audio_plugins(&mut |plugins| {
+                        catalog.hydrate_plugin_documents(plugins);
+                    });
+                }
                 self.project.refresh();
                 self.reconcile_after_edit();
                 self.document_revision = self.document_revision.wrapping_add(1);

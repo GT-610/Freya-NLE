@@ -655,7 +655,7 @@ fn push_command(command: ScriptHostCommand) {
 /// site so every append path shares them.
 const MAX_DISPATCH_COMMANDS: usize = 4096;
 const MAX_DISPATCH_DIAGNOSTICS: usize = 1024;
-const MAX_PLUGIN_SETTINGS: usize = 1024;
+const MAX_PLUGIN_SETTINGS: usize = MAX_DISPATCH_COMMANDS;
 
 fn push_diagnostic(message: String) {
     ACTIVE_CONTEXT.with(|active| {

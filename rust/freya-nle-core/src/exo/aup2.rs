@@ -31,8 +31,10 @@ pub const MAX_AUP2_SECTIONS: usize = 200_000;
 pub const MAX_AUP2_LINE_BYTES: usize = 1 << 20;
 /// Upper bound on key/value entries carried by one section.
 pub const MAX_AUP2_ENTRIES_PER_SECTION: usize = 4096;
-/// Upper bound on entries across the whole project.
-pub const MAX_AUP2_TOTAL_ENTRIES: usize = 200_000;
+/// Upper bound on entries across the whole project. A long project with many
+/// thousands of objects/effects can carry hundreds of thousands of keys, while
+/// a million entries still bound the parser's worst-case allocation.
+pub const MAX_AUP2_TOTAL_ENTRIES: usize = 1_000_000;
 /// The largest number of effects attached to one object.
 pub const MAX_AUP2_EFFECTS: usize = 4096;
 

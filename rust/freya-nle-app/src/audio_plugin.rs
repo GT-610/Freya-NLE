@@ -188,6 +188,67 @@ impl AudioPluginCatalog {
         }
     }
 
+    /// Loader identity for an already-scanned plugin without opening it. A
+    /// saved project normally already carries `parameterInfo`; hydration only
+    /// needs the host-owned path/backend fields and should not dlopen a plugin
+    /// just to restore a project that is not editing its parameters.
+    fn identity_addition(&self, id: &str) -> Result<AudioPluginAddition, String> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .ok_or_else(|| format!("audio plugin is unavailable: {id}"))?;
+        let extra = if let Some(modern) = &plugin.modern {
+            BTreeMap::from([
+                ("hostBackend".to_owned(), json!("truce-rack")),
+                ("format".to_owned(), json!(modern.format.display_name())),
+                ("path".to_owned(), json!(modern.path.to_string_lossy())),
+                ("nativeId".to_owned(), json!(modern.native_id)),
+                ("name".to_owned(), json!(modern.name)),
+                ("vendor".to_owned(), json!(modern.vendor)),
+                ("category".to_owned(), json!(modern.category)),
+                ("version".to_owned(), json!(modern.version)),
+                ("hasEditor".to_owned(), json!(modern.has_editor)),
+            ])
+        } else if let Some(carla) = &plugin.carla {
+            BTreeMap::from([
+                ("hostBackend".to_owned(), json!("carla")),
+                ("format".to_owned(), json!(carla.format)),
+                ("path".to_owned(), json!(carla.path.to_string_lossy())),
+                ("label".to_owned(), json!(carla.label)),
+                ("uniqueId".to_owned(), json!(carla.unique_id)),
+                ("index".to_owned(), json!(carla.index)),
+                ("name".to_owned(), json!(carla.name)),
+                ("vendor".to_owned(), json!(carla.maker)),
+                ("category".to_owned(), json!(carla.category)),
+                (
+                    "carlaNativeLibrary".to_owned(),
+                    json!(carla.libraries.native_plugin.to_string_lossy()),
+                ),
+                (
+                    "carlaHostLibrary".to_owned(),
+                    json!(carla.libraries.host_plugin.to_string_lossy()),
+                ),
+                (
+                    "carlaResourceDir".to_owned(),
+                    json!(carla.libraries.resource_dir.to_string_lossy()),
+                ),
+            ])
+        } else {
+            return Err(format!("audio plugin cannot be hosted: {id}"));
+        };
+        Ok(AudioPluginAddition {
+            plugin: AudioPluginDocument {
+                id: plugin.id.clone(),
+                enabled: true,
+                params: Map::new(),
+                keyframes: None,
+                extra,
+            },
+            display_name: plugin.name.clone(),
+        })
+    }
+
     pub fn pending_hydration_count(&self, document: &ProjectDocument) -> usize {
         if !self.scanned {
             return 0;
@@ -217,10 +278,26 @@ impl AudioPluginCatalog {
             .filter(|plugin| audio_plugin_needs_hydration(plugin))
             .map(|plugin| plugin.id.clone())
             .collect::<BTreeSet<_>>();
+        let all_plugins = document
+            .clips
+            .iter()
+            .flat_map(|clip| &clip.audio_plugins)
+            .collect::<Vec<_>>();
         let additions = ids
             .into_iter()
             .map(|id| {
-                let result = self.addition(&id);
+                let has_parameter_info = all_plugins.iter().any(|plugin| {
+                    plugin.id == id
+                        && plugin
+                            .extra
+                            .get("parameterInfo")
+                            .is_some_and(Value::is_array)
+                });
+                let result = if has_parameter_info {
+                    self.identity_addition(&id)
+                } else {
+                    self.addition(&id)
+                };
                 (id, result)
             })
             .collect::<BTreeMap<_, _>>();
@@ -248,6 +325,27 @@ impl AudioPluginCatalog {
             }
         }
         result
+    }
+
+    /// Applies the same host-owned identity merge to plugin snapshots retained
+    /// inside undo/redo transactions after the live document was hydrated.
+    pub fn hydrate_plugin_documents(&self, plugins: &mut [AudioPluginDocument]) -> bool {
+        let mut changed = false;
+        for plugin in plugins {
+            let has_parameter_info = plugin
+                .extra
+                .get("parameterInfo")
+                .is_some_and(Value::is_array);
+            let addition = if has_parameter_info {
+                self.identity_addition(&plugin.id)
+            } else {
+                self.addition(&plugin.id)
+            };
+            if let Ok(addition) = addition {
+                changed |= merge_audio_plugin_document(plugin, &addition.plugin);
+            }
+        }
+        changed
     }
 }
 
@@ -1170,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_hydration_defers_without_invalidating_existing_undo_history() {
+    fn hydration_after_an_edit_keeps_undo_history_and_loader_identity() {
         use crate::{ProjectSession, WorkspaceModel};
         use freya_nle_core::api::TimelineCommand;
 
@@ -1197,7 +1295,8 @@ mod tests {
                 "clips":[{
                     "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
                     "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
-                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25}}]
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
                 }]
             }"#,
         )
@@ -1210,15 +1309,18 @@ mod tests {
         }));
 
         let hydration = workspace.hydrate_audio_plugins(&catalog);
-        assert_eq!(hydration.hydrated, 0);
-        assert_eq!(hydration.deferred, 1);
+        assert_eq!(hydration.hydrated, 1);
+        assert_eq!(hydration.deferred, 0);
         assert!(hydration.errors.is_empty());
-        assert!(
-            !workspace.document().clips[0].audio_plugins[0]
-                .extra
-                .contains_key("path")
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
         );
         assert!(workspace.undo());
         assert!(workspace.document().clips[0].audio_plugins[0].enabled);
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
+        );
     }
 }

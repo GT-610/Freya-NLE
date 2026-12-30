@@ -874,6 +874,15 @@ impl TimelineTransaction {
         )?;
         Ok(Self { inner })
     }
+
+    /// Rewrites host-owned audio-plugin runtime metadata in every clip snapshot
+    /// carried by this transaction, preserving undo/redo replay.
+    pub fn rewrite_audio_plugins(
+        &mut self,
+        rewrite: &mut dyn FnMut(&mut Vec<crate::project::AudioPluginDocument>),
+    ) {
+        self.inner.rewrite_audio_plugins(rewrite);
+    }
 }
 
 /// Rust-owned authoritative project and timeline state.
