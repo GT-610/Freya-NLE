@@ -196,6 +196,7 @@ pub struct WorkspaceModel {
     undo_group_start: Option<usize>,
     continuous_edit: Option<ContinuousEdit>,
     updating_continuous_edit: bool,
+    audio_plugin_hydration_deferred: bool,
     document_revision: u64,
     status: String,
     /// The same sentence as `status`, in every language the interface speaks, when
@@ -226,6 +227,7 @@ impl WorkspaceModel {
             undo_group_start: None,
             continuous_edit: None,
             updating_continuous_edit: false,
+            audio_plugin_hydration_deferred: false,
             document_revision: 0,
             status: ready.english().to_owned(),
             status_message: Some(ready),
@@ -795,10 +797,11 @@ impl WorkspaceModel {
             )
         };
         if pending > 0 && self.continuous_edit.is_some() {
+            self.audio_plugin_hydration_deferred = true;
             self.set_status(status_message!(
-                "Deferred restoring {pending} audio plugin(s) until the project is reopened",
-                "已推迟到重新打开项目时恢复 {pending} 个音频插件",
-                "オーディオプラグイン {pending} 件の復元はプロジェクトを開き直すまで延期しました"
+                "Restoring {pending} audio plugin(s) is waiting for the current edit to finish",
+                "正在等待当前编辑结束以恢复 {pending} 个音频插件",
+                "現在の編集が終了するとオーディオプラグイン {pending} 件を復元します"
             ));
             return AudioPluginHydration {
                 hydrated: 0,
@@ -806,6 +809,7 @@ impl WorkspaceModel {
                 errors: Vec::new(),
             };
         }
+        self.audio_plugin_hydration_deferred = false;
         let mut document = self.project.document.clone();
         let result = catalog.hydrate_document_with(&mut document, &additions);
         let applied = if result.hydrated == 0 {
@@ -848,6 +852,38 @@ impl WorkspaceModel {
                 errors: vec![error.to_string()],
             },
         }
+    }
+
+    /// Whether deferred plugin restoration is now unblocked because the open
+    /// edit ended (committed or cancelled). The catalog lives in the UI layer,
+    /// so the shell polls this after edit-ending operations and calls
+    /// [`Self::hydrate_audio_plugins`] with the scanned catalog.
+    pub fn audio_plugin_hydration_ready(&self) -> bool {
+        self.audio_plugin_hydration_deferred && self.continuous_edit.is_none()
+    }
+
+    pub fn audio_plugin_restoration_deferred(&self) -> bool {
+        self.audio_plugin_hydration_deferred
+    }
+
+    /// Enabled audio plugins that still lack loader metadata. While discovery
+    /// is running these are expected to restore; exporting now would encode
+    /// without their effects.
+    pub fn has_unrestored_audio_plugins(&self, scene_id: Option<i32>) -> bool {
+        self.project
+            .document
+            .clips
+            .iter()
+            .filter(|clip| scene_id.is_none_or(|scene| clip.scene_id == scene))
+            .flat_map(|clip| &clip.audio_plugins)
+            .any(|plugin| {
+                plugin.enabled
+                    && plugin
+                        .extra
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+            })
     }
 
     pub fn reorder_audio_plugins(&mut self, source: usize, target: usize) -> bool {

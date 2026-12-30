@@ -540,6 +540,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         export_codecs.clone(),
         export_planner.clone(),
         export_batch.clone(),
+        audio_plugin_discovery.clone(),
     );
 
     {
@@ -753,7 +754,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if hydration.deferred > 0 {
                     status.push_str(&format!(
-                        " · deferred {} project plugin(s) to preserve undo",
+                        " · waiting for the current edit to finish to restore {} project plugin(s)",
                         hydration.deferred
                     ));
                 }
@@ -789,6 +790,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             _ => {}
+        }
+        let deferred_hydration = {
+            let catalog = animation_audio_catalog.borrow();
+            animation_model
+                .borrow_mut()
+                .retry_deferred_audio_plugin_hydration(&catalog)
+        };
+        if let Some(hydration) = deferred_hydration {
+            if hydration.hydrated > 0 {
+                log::info!(
+                    target: "plugin",
+                    "Restored {} deferred audio plugin(s)",
+                    hydration.hydrated
+                );
+                if let Some(window) = animation_settings.upgrade() {
+                    let effect_catalog = animation_effect_catalog.borrow();
+                    sync_object_settings(&window, &animation_model.borrow(), &effect_catalog);
+                }
+            }
+            for error in hydration.errors {
+                log::warn!(target: "plugin", "Audio plugin restore warning: {error}");
+            }
         }
         {
             let defaults = project_defaults(&animation_mod_settings.borrow());

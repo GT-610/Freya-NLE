@@ -1272,7 +1272,7 @@ impl LifecycleUi {
         if result.deferred > 0 {
             log::info!(
                 target: "plugin",
-                "Audio plugin restore deferred for {} plugin(s) to preserve undo history",
+                "Audio plugin restore waiting for the current edit to finish for {} plugin(s)",
                 result.deferred
             );
         }

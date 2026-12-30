@@ -1425,4 +1425,78 @@ mod tests {
             json!("/plugins/fixture.clap")
         );
     }
+
+    #[test]
+    fn deferred_plugin_restore_retries_after_the_open_edit_ends() {
+        use crate::{ApplicationModel, ProjectSession};
+
+        let catalog = AudioPluginCatalog {
+            plugins: vec![modern_plugin_entry(ModernAudioPluginInfo {
+                id: "CLAP:fixture:0".to_owned(),
+                name: "Fixture Gain".to_owned(),
+                format: ModernAudioPluginFormat::Clap,
+                category: "Effect".to_owned(),
+                path: PathBuf::from("/plugins/fixture.clap"),
+                native_id: "fixture".to_owned(),
+                vendor: "AviQtl".to_owned(),
+                version: 1,
+                has_editor: false,
+            })],
+            categories: vec!["Effect".to_owned()],
+            scanned: true,
+        };
+        let project = ProjectSession::from_json(
+            br#"{
+                "version":3,
+                "settings":{"width":1920,"height":1080,"fps":60,"sampleRate":48000},
+                "scenes":[{"id":1,"name":"Root","duration":300}],
+                "clips":[{
+                    "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
+                    "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
+                }]
+            }"#,
+        )
+        .expect("audio project");
+        let mut app = ApplicationModel::default();
+        app.add_project_session(project);
+        assert!(
+            app.current_workspace_mut()
+                .expect("workspace")
+                .edit_continuously("plugin", |_| true)
+        );
+
+        let hydration = app.hydrate_audio_plugins(&catalog);
+        assert_eq!(hydration.deferred, 1);
+        assert!(
+            app.current_workspace()
+                .expect("workspace")
+                .has_unrestored_audio_plugins(None)
+        );
+        assert!(
+            app.retry_deferred_audio_plugin_hydration(&catalog)
+                .is_none()
+        );
+
+        assert!(
+            !app.current_workspace_mut()
+                .expect("workspace")
+                .cancel_continuous_edit()
+        );
+        let hydration = app
+            .retry_deferred_audio_plugin_hydration(&catalog)
+            .expect("deferred restoration retries once the edit is gone");
+        assert_eq!(hydration.hydrated, 1);
+        assert_eq!(
+            app.current_workspace().expect("workspace").document().clips[0].audio_plugins[0].extra
+                ["path"],
+            json!("/plugins/fixture.clap")
+        );
+        assert!(
+            !app.current_workspace()
+                .expect("workspace")
+                .has_unrestored_audio_plugins(None)
+        );
+    }
 }

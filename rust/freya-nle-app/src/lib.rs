@@ -754,6 +754,24 @@ impl ApplicationModel {
         combined
     }
 
+    /// Retries restoration that was deferred while a parameter edit was open.
+    /// The UI shell calls this from its periodic UI pass, which covers every
+    /// edit-ending path (commands, selection changes, project switches and
+    /// window close) without hooking each callback separately.
+    pub fn retry_deferred_audio_plugin_hydration(
+        &mut self,
+        catalog: &audio_plugin::AudioPluginCatalog,
+    ) -> Option<audio_plugin::AudioPluginHydration> {
+        if !self
+            .projects
+            .iter()
+            .any(|project| project.workspace.audio_plugin_hydration_ready())
+        {
+            return None;
+        }
+        Some(self.hydrate_audio_plugins(catalog))
+    }
+
     fn begin_confirmation(
         &mut self,
         project_index: usize,
