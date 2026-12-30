@@ -21,11 +21,12 @@ use freya_nle_core::exo::{
     ScriptQuad, ScriptResource, ScriptTextMeasure, ScriptTransform,
 };
 use freya_nle_media::VideoFrame;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::f32::consts::PI;
 use std::fmt::{Display, Formatter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, Point, Rect,
@@ -629,9 +630,18 @@ fn resource_pixmap(
         // A path-only plan can still reference an absent optional asset. A
         // present but undecodable image must not silently become transparent.
         ScriptResource::Image { path } if !Path::new(path.as_ref()).is_file() => Ok(None),
-        ScriptResource::Image { path } => freya_nle_media::decode_image(Path::new(path.as_ref()))
-            .map_err(|_| ScriptRasterError::ImageDecode(path.to_string()))
-            .and_then(|frame| text_pixmap(&frame, available).map(Some)),
+        ScriptResource::Image { path } => cached_script_image(Path::new(path.as_ref()))
+            .ok_or_else(|| ScriptRasterError::ImageDecode(path.to_string()))
+            .and_then(|pixels| {
+                let size = tiny_skia::IntSize::from_wh(pixels.width as u32, pixels.height as u32)
+                    .ok_or(ScriptRasterError::InvalidDimensions)?;
+                if pixels.rgba.len() > available {
+                    return Err(ScriptRasterError::BufferBudget);
+                }
+                Pixmap::from_vec(premultiplied_rgba(&pixels.rgba), size)
+                    .map(Some)
+                    .ok_or(ScriptRasterError::InvalidDimensions)
+            }),
         _ => {
             let draw = ScriptDraw {
                 after_effect: 0,
@@ -654,6 +664,59 @@ fn resource_pixmap(
 }
 
 fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels> {
+    cached_script_image(path).map(|pixels| (*pixels).clone())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScriptImageStamp {
+    len: u64,
+    modified_nanos: u128,
+}
+
+thread_local! {
+    /// Decoded script images are reused across frames. The old path decoded
+    /// the same PNG again for every animation frame and every pixel retry.
+    static SCRIPT_IMAGE_CACHE: RefCell<HashMap<PathBuf, (ScriptImageStamp, Arc<ScriptPixels>)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
+    const MAX_SCRIPT_IMAGE_CACHE: usize = 16;
+    let metadata = std::fs::metadata(path).ok()?;
+    let stamp = ScriptImageStamp {
+        len: metadata.len(),
+        modified_nanos: metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    };
+    let key = path.to_path_buf();
+    if let Some(pixels) = SCRIPT_IMAGE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+            .map(|(_, pixels)| Arc::clone(pixels))
+    }) {
+        return Some(pixels);
+    }
+    let pixels = Arc::new(decode_script_image_uncached(path)?);
+    SCRIPT_IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_SCRIPT_IMAGE_CACHE
+            && !cache.contains_key(&key)
+            && let Some(oldest) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(key, (stamp, Arc::clone(&pixels)));
+    });
+    Some(pixels)
+}
+
+fn decode_script_image_uncached(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels> {
     let frame = freya_nle_media::decode_image(path).ok()?;
     Some(freya_nle_core::exo::ScriptPixels {
         width: i64::from(frame.width),
