@@ -360,7 +360,7 @@ fn system_settings_choices_and_plugin_paths_match_the_qt_schema() {
         plugin_paths_value(" /plugins/one \n\n/plugins/two "),
         json!(["/plugins/one", "/plugins/two"])
     );
-    assert_eq!(SYSTEM_PLUGIN_FORMATS.len(), 11);
+    assert_eq!(SYSTEM_PLUGIN_FORMATS.len(), 9);
     assert_eq!(SYSTEM_SHORTCUT_ROWS.len(), 38);
 }
 

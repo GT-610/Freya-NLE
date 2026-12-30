@@ -5,9 +5,7 @@
 # with all versions of Cargo and also rewrite `path` dependencies
 # to registry (e.g., crates.io) dependencies.
 #
-# If you are reading this file be aware that the original Cargo.toml
-# will likely look very different (and much more reasonable).
-# See Cargo.toml.orig for the original contents.
+# The upstream workspace manifest was normalized for this vendored patch.
 
 [package]
 edition = "2024"

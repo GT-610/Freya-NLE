@@ -52,6 +52,10 @@ const OBJECT_CHAIN_GROUP: usize = 0x50;
 pub const MAX_PROJECT_BYTES: usize = 512 << 20;
 /// The largest number of objects one project may carry.
 pub const MAX_PROJECT_OBJECTS: usize = 100_000;
+/// Upper bound on extension bytes copied out of one project, including
+/// inherited payloads. A per-effect copy budget stops a shared extension range
+/// from being duplicated twelve times per object and then hex-expanded.
+const MAX_COPIED_EXTENSION_BYTES: usize = 16 << 20;
 
 /// Why a project file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -892,6 +896,9 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
         let width = u32::from_le_bytes(record[0x48..0x4c].try_into().expect("four bytes"));
         let height = u32::from_le_bytes(record[0x4c..0x50].try_into().expect("four bytes"));
         let length = u32::from_le_bytes(record[0x50..0x54].try_into().expect("four bytes"));
+        if width > i32::MAX as u32 || height > i32::MAX as u32 || length > i32::MAX as u32 {
+            return Err(AupError::TooLarge);
+        }
         raw.scenes
             .push((index, record[8..72].to_vec(), width, height, length));
     }
@@ -915,9 +922,14 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
     // A midpoint continuation stores no extended data, and ExEdit takes both the effect's
     // enabled state and its payload from the first object of the chain.
     let mut chain_head: Option<Vec<AupFilter>> = None;
-    let mut inherited_payload = 0usize;
+    let mut copied_extension_bytes = 0usize;
     for _ in 0..object_count {
-        let (mut object, chain_group) = read_object(&mut cursor, &raw, last_chain_group)?;
+        let (mut object, chain_group) = read_object(
+            &mut cursor,
+            &raw,
+            last_chain_group,
+            &mut copied_extension_bytes,
+        )?;
         if object.chain {
             if let Some(head) = &chain_head {
                 for (filter, head_filter) in object.filters.iter_mut().zip(head) {
@@ -931,8 +943,9 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
                     // figure, media path). A drawing effect's blend mode is not copied:
                     // the reference export leaves a continuation's drawing at its default.
                     if payload_effect && filter.ext.is_empty() {
-                        inherited_payload = inherited_payload.saturating_add(head_filter.ext.len());
-                        if inherited_payload > MAX_PROJECT_BYTES {
+                        copied_extension_bytes =
+                            copied_extension_bytes.saturating_add(head_filter.ext.len());
+                        if copied_extension_bytes > MAX_COPIED_EXTENSION_BYTES {
                             return Err(AupError::TooLarge);
                         }
                         filter.ext.clone_from(&head_filter.ext);
@@ -1024,6 +1037,7 @@ fn read_object(
     cursor: &mut Cursor<'_>,
     raw: &RawTimeline,
     last_chain_group: u32,
+    copied_extension_bytes: &mut usize,
 ) -> Result<(AupObject, u32), AupError> {
     let record = cursor.take(OBJECT_SIZE)?;
     let field_u32 = |offset: usize| {
@@ -1115,6 +1129,11 @@ fn read_object(
                 .checked_add(*effect_ext_size as usize)
                 .filter(|end| *end <= ext.len())
                 .ok_or(AupError::Corrupt)?;
+            let byte_count = end_ext - start_ext;
+            *copied_extension_bytes = copied_extension_bytes.saturating_add(byte_count);
+            if *copied_extension_bytes > MAX_COPIED_EXTENSION_BYTES {
+                return Err(AupError::TooLarge);
+            }
             filter.ext = ext[start_ext..end_ext].to_vec();
             ext_offset = ext_offset.max(end_ext);
         }
@@ -1122,6 +1141,14 @@ fn read_object(
     }
     if ext_offset > ext_size {
         return Err(AupError::Corrupt);
+    }
+    let converted_limit = i32::MAX as u32 - 1;
+    if object.start > converted_limit
+        || object.end > converted_limit
+        || object.layer > converted_limit
+        || (object.group != 0 && object.group > i32::MAX as u32)
+    {
+        return Err(AupError::TooLarge);
     }
     Ok((object, chain_group))
 }

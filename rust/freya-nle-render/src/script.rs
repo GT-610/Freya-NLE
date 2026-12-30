@@ -156,6 +156,7 @@ impl<'a> ScriptFrameBuffer<'a> {
             .ok_or(ScriptRasterError::BufferBudget)?;
         let overlay = self.overlay.get_or_insert_with(|| {
             Arc::new(VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: canvas.width(),
                 height: canvas.height(),
                 rgba: vec![0; bytes],
@@ -974,6 +975,7 @@ fn rasterize_with_frame(
         frame,
     )?;
     Ok(VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: screen.0,
         height: screen.1,
         rgba: straight_alpha_rgba(rendered.canvas.data()),

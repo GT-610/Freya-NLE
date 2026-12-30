@@ -163,13 +163,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the process-global logger; run this test in isolation"]
     fn ffmpeg_diagnostics_reach_the_log_facade() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let logger: &'static Capture = Box::leak(Box::new(Capture(captured.clone())));
         if log::set_logger(logger).is_err() {
-            // Another test owns the process-wide logger; the bridge is still
-            // installed, so there is nothing left to prove here.
-            return;
+            panic!(
+                "another test already owns the process-wide logger; run ffmpeg_diagnostics_reach_the_log_facade in isolation"
+            );
         }
         log::set_max_level(log::LevelFilter::Trace);
         install();

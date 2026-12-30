@@ -187,11 +187,7 @@ fn video_defaults() -> VideoExportDefaults {
 }
 
 fn plan_video(request: &VideoExportRequest) -> Result<VideoExportPlan, ExportConfigurationError> {
-    let end_frame = if request.end_frame >= 0 {
-        request.end_frame
-    } else {
-        request.timeline_duration
-    };
+    let end_frame = requested_end_frame(request.end_frame, request.timeline_duration)?;
     if request.output_path.as_os_str().is_empty() {
         return Err(ExportConfigurationError::MissingOutputPath);
     }
@@ -231,11 +227,7 @@ fn decimal_digits(value: i32) -> i32 {
 fn plan_image_sequence(
     request: &ImageSequenceExportRequest,
 ) -> Result<ImageSequenceExportPlan, ExportConfigurationError> {
-    let end_frame = if request.end_frame >= 0 {
-        request.end_frame
-    } else {
-        request.timeline_duration
-    };
+    let end_frame = requested_end_frame(request.end_frame, request.timeline_duration)?;
     if request.output_directory.as_os_str().is_empty() {
         return Err(ExportConfigurationError::MissingOutputPath);
     }
@@ -251,6 +243,24 @@ fn plan_image_sequence(
         pad_digits,
         format: request.format,
     })
+}
+
+fn requested_end_frame(
+    explicit: i32,
+    timeline_duration: i32,
+) -> Result<i32, ExportConfigurationError> {
+    if timeline_duration <= 0 {
+        return Err(ExportConfigurationError::InvalidRange);
+    }
+    let end_frame = if explicit >= 0 {
+        explicit
+    } else {
+        timeline_duration
+    };
+    if end_frame > timeline_duration {
+        return Err(ExportConfigurationError::InvalidRange);
+    }
+    Ok(end_frame)
 }
 
 fn cumulative_samples(
@@ -436,6 +446,13 @@ mod tests {
         );
         assert_eq!(
             plan_video(&VideoExportRequest {
+                end_frame: 111,
+                ..request.clone()
+            }),
+            Err(ExportConfigurationError::InvalidRange)
+        );
+        assert_eq!(
+            plan_video(&VideoExportRequest {
                 project_fps: 24.0,
                 ..request
             }),
@@ -481,6 +498,13 @@ mod tests {
             .unwrap()
             .pad_digits,
             2
+        );
+        assert_eq!(
+            plan_image_sequence(&ImageSequenceExportRequest {
+                end_frame: 12_346,
+                ..request.clone()
+            }),
+            Err(ExportConfigurationError::InvalidRange)
         );
         assert_eq!(
             plan_image_sequence(&ImageSequenceExportRequest {

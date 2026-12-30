@@ -1152,8 +1152,12 @@ fn resolve_scene_expressions(
     if clips.is_empty() || active.is_empty() {
         return;
     }
+    // One allowance for the whole frame, shared by every reference expression.
+    // Without it a long reference chain recurses without a native stack bound
+    // and a project with many expressions can consume unbounded CPU per frame.
+    let remaining = std::cell::Cell::new(100_000);
     let scene = ExpressionScene {
-        remaining: None,
+        remaining: Some(&remaining),
         clips,
         active: Some(active),
         current_frame,
@@ -1232,10 +1236,10 @@ impl ExpressionScene<'_> {
     ) -> Option<f64> {
         self.charge(64)?;
         // Bound the native call stack independently of the instruction count.
-        if let Some(remaining) = self.remaining
-            && resolution.visiting.len() >= 64
-        {
-            remaining.set(0);
+        if resolution.visiting.len() >= 64 {
+            if let Some(remaining) = self.remaining {
+                remaining.set(0);
+            }
             return None;
         }
         let key = (clip_index, effect_index, name.to_owned());
@@ -5145,7 +5149,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_audio_plan_evaluates_plugin_parameters_and_preserves_host_metadata() {
+    fn typed_audio_plan_evaluates_plugin_parameters_and_drops_project_loader_metadata() {
         let input = json!({
             "version": 3,
             "settings": {"width": 1920, "height": 1080, "fps": 60, "sampleRate": 48000},
@@ -5190,9 +5194,9 @@ mod tests {
         assert!(plugin.enabled);
         assert_eq!(plugin.params["0"], json!(0.5));
         assert_eq!(plugin.params["1"], json!(true));
-        assert_eq!(plugin.extra["hostBackend"], json!("truce-rack"));
-        assert_eq!(plugin.extra["nativeId"], json!("org.example.gain"));
-        assert_eq!(plugin.extra["path"], json!("/plugins/gain.clap"));
+        assert!(!plugin.extra.contains_key("hostBackend"));
+        assert!(!plugin.extra.contains_key("nativeId"));
+        assert!(!plugin.extra.contains_key("path"));
     }
 
     #[test]

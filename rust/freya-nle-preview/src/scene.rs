@@ -167,6 +167,7 @@ impl PreviewPlanner {
         let mut warnings = Vec::new();
         let mut omitted_animation = Vec::new();
         let root_key = scene_instance_key(0, scene_id, scene_id);
+        let mut root_audio = Vec::new();
         let mut scene = self.build_scene(
             document,
             scene_id,
@@ -175,8 +176,37 @@ impl PreviewPlanner {
             &mut stack,
             &mut warnings,
             &mut omitted_animation,
+            Some(&mut root_audio),
         )?;
-        let audio = self.build_audio_segments(document, scene_id, frame, root_key, &mut warnings);
+        // The root evaluation already produced its audio layers. Only a nested
+        // scene can advance on a different clock inside this output frame, so
+        // the second interval walk is needed only when the tree actually nests.
+        let has_nested = scene
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.content, PreviewContent::Scene { .. }));
+        let audio = if has_nested {
+            self.build_audio_segments(document, scene_id, frame, root_key, &mut warnings)
+        } else {
+            root_audio
+                .into_iter()
+                .map(|mut plan| {
+                    plan.nested_timing = Some(NestedAudioTiming {
+                        instance_key: root_key,
+                        frame: f64::from(frame),
+                        fps: document
+                            .scenes
+                            .iter()
+                            .find(|scene| scene.id == scene_id)
+                            .map_or(1.0, |scene| scene.fps),
+                        rate: 1.0,
+                        start_fraction: 0.0,
+                        end_fraction: 1.0,
+                    });
+                    plan
+                })
+                .collect()
+        };
         // One root mix for the whole tree. A module can call getaudio without
         // that name appearing anywhere in the object's own script body.
         if scene.has_scripts() {
@@ -376,6 +406,7 @@ impl PreviewPlanner {
         stack: &mut Vec<i32>,
         warnings: &mut Vec<String>,
         omitted_animation: &mut Vec<String>,
+        root_audio: Option<&mut Vec<AudioLayerPlan>>,
     ) -> Option<PreviewScene> {
         let (width, height, fps, hidden_layers) = document
             .scenes
@@ -392,6 +423,9 @@ impl PreviewPlanner {
         let mut frame_plan = self
             .scene_plan(document, scene_id)?
             .evaluate_visible(frame, hidden_layers);
+        if let Some(audio) = root_audio {
+            *audio = std::mem::take(&mut frame_plan.audio);
+        }
         omitted_animation.append(&mut frame_plan.omitted_animation);
         let camera = frame_plan.camera;
         let mut planned_layers = frame_plan.layers;
@@ -519,6 +553,7 @@ impl PreviewPlanner {
                     stack,
                     warnings,
                     omitted_animation,
+                    None,
                 );
                 stack.pop();
                 let Some(nested_scene) = nested_scene else {

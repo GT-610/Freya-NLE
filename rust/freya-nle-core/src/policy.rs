@@ -178,7 +178,7 @@ pub(crate) fn valid_package_id(value: &str) -> bool {
             .all(|character| character.is_alphanumeric() || matches!(character, '.' | '-' | '_'))
 }
 
-fn windows_file_component_is_safe(value: &str) -> bool {
+pub(crate) fn windows_file_component_is_safe(value: &str) -> bool {
     if value.ends_with(['.', ' '])
         || value
             .chars()

@@ -78,6 +78,17 @@ impl ModHost {
         self.plugins.len()
     }
 
+    /// Re-reads permission grants from settings so revoking a permission takes
+    /// effect on the next hook/command without waiting for a reload or restart.
+    pub fn refresh_permissions(&mut self, settings: &SettingsStore) -> bool {
+        let permissions = permissions_from(settings);
+        if self.permissions == permissions {
+            return false;
+        }
+        self.permissions = permissions;
+        true
+    }
+
     pub fn take_diagnostics(&mut self) -> Vec<String> {
         std::mem::take(&mut self.diagnostics)
     }
@@ -274,6 +285,9 @@ impl ModHost {
         default_duration: i32,
     ) -> ModTickOutcome {
         let mut outcome = ModTickOutcome::default();
+        // Permissions can be changed from the permission dialog at any time.
+        // Keep the in-memory grant set authoritative before any hook runs.
+        self.refresh_permissions(settings);
         // Hot reload polling mirrors the Qt 500ms debounce at a coarse level:
         // any watched file change triggers unload + load + Load hooks.
         if settings.bool_value("luaHotReload", false)
@@ -912,10 +926,18 @@ fn apply_command(
             let Some(workspace) = model.current_workspace_mut() else {
                 return Err("no project is open".to_owned());
             };
-            if path.trim().is_empty() {
-                return Err("project save path is empty".to_owned());
+            // Plugins may save the project that is already open, but they may
+            // not turn project.save into an arbitrary file-write primitive.
+            // Save As belongs to the user-driven file dialog.
+            let current = workspace.project().path.as_deref();
+            if !path.trim().is_empty() && current.is_none_or(|current| Path::new(&path) != current)
+            {
+                return Err(
+                    "plugins may only save the current project; Save As requires the user dialog"
+                        .to_owned(),
+                );
             }
-            workspace.project_mut().save_as(Path::new(&path))?;
+            workspace.project_mut().save()?;
             effects.model_changed = true;
         }
         ScriptHostCommand::ProjectLoad(path) => {
@@ -1227,6 +1249,59 @@ mod tests {
         assert_eq!(outcome.applied_commands, 2);
         assert_eq!(model.current_workspace().expect("workspace").playhead(), 1);
         let _ = fs::remove_file(settings_path);
+    }
+
+    #[test]
+    fn refreshing_permissions_applies_a_revoked_grant_without_reload() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let mut settings = test_settings(temp.path().join("settings.json"));
+        let mut permissions = PluginPermissionState::default();
+        permissions.grant_all("script.test");
+        crate::package_manager::save_plugin_permission_grants(
+            &mut settings,
+            "script.test",
+            &["log.output".to_owned()],
+        )
+        .expect("grant log only");
+        let mut host = ModHost::load(&settings);
+        host.permissions = permissions;
+        assert!(host.permissions.has(
+            "script.test",
+            freya_nle_core::api::PluginPermission::LogOutput
+        ));
+        crate::package_manager::save_plugin_permission_grants(&mut settings, "script.test", &[])
+            .expect("revoke");
+        assert!(host.refresh_permissions(&settings));
+        assert!(!host.permissions.has(
+            "script.test",
+            freya_nle_core::api::PluginPermission::LogOutput
+        ));
+        assert!(!host.refresh_permissions(&settings));
+    }
+
+    #[test]
+    fn plugin_project_save_cannot_overwrite_an_arbitrary_file() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let mut settings = test_settings(temp.path().join("settings.json"));
+        let mut model = ApplicationModel::default();
+        model.create_project(ProjectDefaults::default());
+        let victim = temp.path().join("victim.json");
+        fs::write(&victim, b"keep me").expect("victim writes");
+        let error = match apply_command(
+            &mut model,
+            &mut settings,
+            &EffectCatalog::load().0,
+            &ProjectDefaults::default(),
+            128,
+            100,
+            "script.test",
+            ScriptHostCommand::ProjectSave(victim.to_string_lossy().into_owned()),
+        ) {
+            Ok(_) => panic!("plugin must not save outside the current project"),
+            Err(error) => error,
+        };
+        assert!(error.contains("current project"));
+        assert_eq!(fs::read(&victim).expect("victim remains"), b"keep me");
     }
 
     #[test]

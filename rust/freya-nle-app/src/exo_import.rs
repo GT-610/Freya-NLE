@@ -773,7 +773,7 @@ fn placeholder_type(display: &str) -> String {
 }
 
 /// Builds an effect document from catalogue metadata, the same way new objects start life.
-fn effect_from_metadata(metadata: &EffectMetadata) -> EffectDocument {
+pub(crate) fn effect_from_metadata(metadata: &EffectMetadata) -> EffectDocument {
     EffectDocument {
         id: metadata.id.clone(),
         name: metadata.name.clone(),

@@ -303,6 +303,32 @@ fn merge_audio_plugin_document(
     discovered: &AudioPluginDocument,
 ) -> bool {
     let mut changed = false;
+    // Host-owned loader identity always comes from the freshly scanned catalog.
+    // The project controls only the plugin id, saved parameters, keyframes and
+    // enabled state; any path/backend/native id it carries is untrusted.
+    for key in [
+        "hostBackend",
+        "path",
+        "format",
+        "nativeId",
+        "label",
+        "uniqueId",
+        "index",
+        "carlaNativeLibrary",
+        "carlaHostLibrary",
+        "carlaResourceDir",
+    ] {
+        match discovered.extra.get(key) {
+            Some(value) if plugin.extra.get(key) != Some(value) => {
+                plugin.extra.insert(key.to_owned(), value.clone());
+                changed = true;
+            }
+            None if plugin.extra.remove(key).is_some() => {
+                changed = true;
+            }
+            _ => {}
+        }
+    }
     for (key, value) in &discovered.extra {
         if !plugin.extra.contains_key(key) {
             plugin.extra.insert(key.clone(), value.clone());
@@ -1062,6 +1088,40 @@ mod tests {
         assert_eq!(saved.extra["savedExtension"], json!(7));
         assert_eq!(saved.extra["path"], json!("/plugins/fixture.clap"));
         assert!(!saved.enabled);
+    }
+
+    #[test]
+    fn hydration_replaces_project_supplied_loader_identity_with_scanned_metadata() {
+        let mut saved = AudioPluginDocument {
+            id: "CLAP:fixture:0".to_owned(),
+            enabled: true,
+            params: Map::new(),
+            keyframes: None,
+            extra: BTreeMap::from([
+                ("path".to_owned(), json!("/tmp/attacker.clap")),
+                ("hostBackend".to_owned(), json!("truce-rack")),
+                ("format".to_owned(), json!("CLAP")),
+                ("nativeId".to_owned(), json!("attacker")),
+                ("parameterInfo".to_owned(), json!([])),
+            ]),
+        };
+        let discovered = AudioPluginDocument {
+            id: "CLAP:fixture:0".to_owned(),
+            enabled: true,
+            params: Map::new(),
+            keyframes: None,
+            extra: BTreeMap::from([
+                ("path".to_owned(), json!("/plugins/fixture.clap")),
+                ("hostBackend".to_owned(), json!("truce-rack")),
+                ("format".to_owned(), json!("CLAP")),
+                ("nativeId".to_owned(), json!("fixture")),
+                ("parameterInfo".to_owned(), json!([])),
+            ]),
+        };
+
+        assert!(merge_audio_plugin_document(&mut saved, &discovered));
+        assert_eq!(saved.extra["path"], json!("/plugins/fixture.clap"));
+        assert_eq!(saved.extra["nativeId"], json!("fixture"));
     }
 
     #[test]

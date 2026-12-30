@@ -20,6 +20,8 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const SEEK_THRESHOLD_SECONDS: f64 = 2.0;
 const MAX_CACHED_FRAMES: usize = 12;
@@ -28,12 +30,45 @@ const AUDIO_CHUNK_SECONDS: u32 = 4;
 const MAX_CACHED_AUDIO_CHUNKS: usize = 10;
 
 /// A tightly packed RGBA frame ready for upload to a wgpu texture.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
     pub timestamp_seconds: f64,
+    /// Unique identity of this decoded/generated frame, independent of its
+    /// presentation timestamp. Caches use it to notice new pixels arriving at
+    /// the same path/size/timestamp (for example after replacing an external
+    /// image in place).
+    pub revision: u64,
+}
+
+static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates the next frame-content identity for generated frames.
+pub fn next_frame_revision() -> u64 {
+    NEXT_FRAME_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+impl VideoFrame {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>, timestamp_seconds: f64) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            timestamp_seconds,
+            revision: NEXT_FRAME_REVISION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+impl PartialEq for VideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.rgba == other.rgba
+            && self.timestamp_seconds == other.timestamp_seconds
+    }
 }
 
 /// Media errors presented by the application boundary.
@@ -107,12 +142,7 @@ pub fn decode_image(path: &Path) -> Result<VideoFrame, MediaError> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
     validate_dimensions(width, height, rgba.as_raw().len())?;
-    Ok(VideoFrame {
-        width,
-        height,
-        rgba: rgba.into_raw(),
-        timestamp_seconds: 0.0,
-    })
+    Ok(VideoFrame::new(width, height, rgba.into_raw(), 0.0))
 }
 
 /// Interleaved stereo float32 samples at the decoder's configured output rate.
@@ -511,8 +541,8 @@ pub struct VideoDecoder {
     scaler: ScalingContext,
     decoded_seconds: f64,
     reached_eof: bool,
-    last_frame: Option<VideoFrame>,
-    cache: VecDeque<(i64, VideoFrame)>,
+    last_frame: Option<Arc<VideoFrame>>,
+    cache: VecDeque<(i64, Arc<VideoFrame>)>,
     cache_bytes: usize,
     duration_seconds: Option<f64>,
 }
@@ -630,7 +660,7 @@ impl VideoDecoder {
         if (target - self.decoded_seconds).abs() <= f64::EPSILON
             && let Some(frame) = &self.last_frame
         {
-            return Ok(frame.clone());
+            return Ok((**frame).clone());
         }
         if target + f64::EPSILON < self.decoded_seconds
             || target - self.decoded_seconds > SEEK_THRESHOLD_SECONDS
@@ -654,12 +684,12 @@ impl VideoDecoder {
             self.decoder.send_packet(&packet)?;
             if let Some(frame) = self.receive_until(target)? {
                 self.remember_frame(cache_key, &frame);
-                return Ok(frame);
+                return Ok((*frame).clone());
             }
         }
         if let Some(frame) = self.receive_until(target)? {
             self.remember_frame(cache_key, &frame);
-            return Ok(frame);
+            return Ok((*frame).clone());
         }
         Err(MediaError::EndOfStream)
     }
@@ -697,17 +727,17 @@ impl VideoDecoder {
             .iter()
             .position(|(candidate, _)| *candidate == key)?;
         let entry = self.cache.remove(index)?;
-        let frame = entry.1.clone();
+        let frame = (*entry.1).clone();
         self.cache.push_back(entry);
         Some(frame)
     }
 
-    fn remember_frame(&mut self, key: i64, frame: &VideoFrame) {
+    fn remember_frame(&mut self, key: i64, frame: &Arc<VideoFrame>) {
         if self.cache.iter().any(|(candidate, _)| *candidate == key) {
             return;
         }
         self.cache_bytes = self.cache_bytes.saturating_add(frame.rgba.len());
-        self.cache.push_back((key, frame.clone()));
+        self.cache.push_back((key, Arc::clone(frame)));
         while self.cache.len() > 1
             && (self.cache.len() > MAX_CACHED_FRAMES || self.cache_bytes > MAX_CACHE_BYTES)
         {
@@ -717,7 +747,7 @@ impl VideoDecoder {
         }
     }
 
-    fn receive_until(&mut self, target: f64) -> Result<Option<VideoFrame>, MediaError> {
+    fn receive_until(&mut self, target: f64) -> Result<Option<Arc<VideoFrame>>, MediaError> {
         let mut decoded = Video::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
             let seconds = decoded
@@ -728,8 +758,8 @@ impl VideoDecoder {
                 .max(0.0);
             self.decoded_seconds = seconds;
             if seconds + f64::EPSILON >= target {
-                let frame = self.convert(&decoded, seconds)?;
-                self.last_frame = Some(frame.clone());
+                let frame = Arc::new(self.convert(&decoded, seconds)?);
+                self.last_frame = Some(Arc::clone(&frame));
                 return Ok(Some(frame));
             }
         }
@@ -750,12 +780,7 @@ impl VideoDecoder {
                 .copy_from_slice(&rgba.data(0)[source..source + row_bytes]);
         }
         validate_dimensions(width, height, pixels.len())?;
-        Ok(VideoFrame {
-            width,
-            height,
-            rgba: pixels,
-            timestamp_seconds: seconds,
-        })
+        Ok(VideoFrame::new(width, height, pixels, seconds))
     }
 }
 

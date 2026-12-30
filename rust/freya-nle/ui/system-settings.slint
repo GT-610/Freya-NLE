@@ -655,6 +655,7 @@ export component SystemSettingsWindow inherits Window {
             plugin-page := VerticalLayout {
                 spacing: 14px;
                 Text { text: @tr("You can configure enablement and search paths for each format"); color: AppTheme.muted-foreground; wrap: word-wrap; }
+                Text { text: @tr("Plugin search path changes take effect after restart"); color: AppTheme.muted-foreground; wrap: word-wrap; }
                 GroupBox {
                     title: @tr("Lua Plugins");
                     VerticalLayout {

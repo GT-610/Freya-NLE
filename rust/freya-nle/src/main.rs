@@ -429,6 +429,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings: settings.clone(),
         effect_catalog: effect_catalog.clone(),
         audio_plugin_catalog: audio_plugin_catalog.clone(),
+        mod_host: mod_host.clone(),
         quit_confirmed: Cell::new(false),
     });
     lifecycle_ui.sync_live_settings();
@@ -714,11 +715,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_progress(1.0);
                         if !outcome.errors.is_empty() {
                             window.set_error_message(SharedString::from(outcome.errors.join("\n")));
-                        }
-                        if let Some(version) = outcome.self_update_version {
-                            window.set_update_message(SharedString::from(format!(
-                                "Freya NLE {version} is available. Restart to apply the update."
-                            )));
                         }
                         sync_package_manager(&window, &animation_package_model.borrow());
                     }

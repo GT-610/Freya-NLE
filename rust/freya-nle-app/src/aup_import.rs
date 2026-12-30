@@ -238,12 +238,10 @@ fn scene_documents(
 mod tests {
     use super::*;
 
-    /// Reads the first `.aup` below the configured AviUtl package, or nothing when no package
-    /// is configured.
+    /// Reads the first `.aup` below the configured AviUtl package.
     fn sample_project() -> Vec<u8> {
-        let Some(root) = std::env::var_os("AVIUTL_SAMPLES") else {
-            return Vec::new();
-        };
+        let root = std::env::var_os("AVIUTL_SAMPLES")
+            .expect("set AVIUTL_SAMPLES to the AviUtl package root");
         let root = std::path::Path::new(&root);
         let mut stack = vec![root.to_path_buf()];
         while let Some(directory) = stack.pop() {
@@ -258,11 +256,11 @@ mod tests {
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("aup"))
                 {
-                    return std::fs::read(path).unwrap_or_default();
+                    return std::fs::read(path).expect("read sample project");
                 }
             }
         }
-        Vec::new()
+        panic!("no .aup file found below {}", root.display());
     }
 
     #[test]
@@ -353,9 +351,6 @@ mod tests {
     #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES"]
     fn a_project_opens_with_every_scene_and_clip() {
         let bytes = sample_project();
-        if bytes.is_empty() {
-            return;
-        }
         let project = parse_project(&bytes).expect("parse");
         let (catalog, _) = EffectCatalog::load();
         let planned = plan_project(

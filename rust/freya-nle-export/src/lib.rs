@@ -363,6 +363,7 @@ impl ExportManager {
         match self.preview.read_rgba() {
             Ok(rgba) => {
                 let frame = VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: batch.scene.width.max(1),
                     height: batch.scene.height.max(1),
                     rgba,
@@ -1019,6 +1020,7 @@ mod tests {
         ExportFrame {
             timeline_frame,
             frame: VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: 2,
                 height: 2,
                 rgba: [timeline_frame as u8, 40, 80, 255].repeat(4),
@@ -1587,10 +1589,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ffmpeg software codecs (libx264, aac)"]
     fn video_worker_reports_clip_audio_it_could_not_decode() {
         if !media_video_encoders().contains(&"libx264") || !media_audio_encoders().contains(&"aac")
         {
-            return;
+            panic!(
+                "libx264 and aac encoders are required; run with --ignored on a host that has them"
+            );
         }
         let temp = tempfile::tempdir().expect("temporary directory");
         let path = temp.path().join("silent-clip.mp4");
@@ -1652,6 +1657,7 @@ mod tests {
             .send(WorkerCommand::Frame(ExportFrame {
                 timeline_frame: 0,
                 frame: VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: 64,
                     height: 64,
                     rgba: [40, 80, 120, 255].repeat(64 * 64),
@@ -1720,10 +1726,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ffmpeg software codecs (libx264, aac)"]
     fn video_worker_preserves_previous_output_on_cancellation_and_publishes_success() {
         if !media_video_encoders().contains(&"libx264") || !media_audio_encoders().contains(&"aac")
         {
-            return;
+            panic!(
+                "libx264 and aac encoders are required; run with --ignored on a host that has them"
+            );
         }
         let temp = tempfile::tempdir().expect("temporary directory");
         let path = temp.path().join("cancelled-video.mp4");
@@ -1761,6 +1770,7 @@ mod tests {
             .send(WorkerCommand::Frame(ExportFrame {
                 timeline_frame: 0,
                 frame: VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: 64,
                     height: 64,
                     rgba: [40, 80, 120, 255].repeat(64 * 64),
@@ -1785,6 +1795,7 @@ mod tests {
             .send(WorkerCommand::Frame(ExportFrame {
                 timeline_frame: 1,
                 frame: VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: 64,
                     height: 64,
                     rgba: [40, 80, 120, 255].repeat(64 * 64),
@@ -1806,6 +1817,7 @@ mod tests {
                 .send(WorkerCommand::Frame(ExportFrame {
                     timeline_frame,
                     frame: VideoFrame {
+                        revision: freya_nle_media::next_frame_revision(),
                         width: 64,
                         height: 64,
                         rgba: [40, 80, 120, 255].repeat(64 * 64),

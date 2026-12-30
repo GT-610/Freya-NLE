@@ -273,6 +273,15 @@ impl TimelineAudioMixer {
                 ) == *key
             })
         });
+        // A long-lived preview worker keeps this mixer across projects and
+        // edits. Drop decoders (and their cached PCM chunks/file handles) for
+        // files no longer referenced by this frame instead of retaining every
+        // path ever mixed until the worker is reset.
+        self.decoders.retain(|path, _| {
+            sources
+                .iter()
+                .any(|source| source.path == *path && !source.plan.mute)
+        });
         Ok(TimelineAudioBlock {
             timeline_frame,
             start_sample,

@@ -1757,3 +1757,6 @@ msgstr "AviUtl パッケージのフォルダを指定"
 
 msgid "The AviUtl package folder must be an absolute path."
 msgstr "AviUtl パッケージのフォルダは絶対パスで指定してください。"
+
+msgid "Plugin search path changes take effect after restart"
+msgstr "プラグイン検索パスの変更は再起動後に反映されます"

@@ -34,8 +34,8 @@ pub(super) const SYSTEM_EXPORT_AUDIO_CODECS: [&str; 4] = ["aac", "opus", "flac",
 
 pub(super) const SYSTEM_AUDIO_BLOCK_SIZES: [i32; 6] = [256, 512, 1024, 2048, 4096, 8192];
 
-pub(super) const SYSTEM_PLUGIN_FORMATS: [&str; 11] = [
-    "LADSPA", "DSSI", "LV2", "VST2", "VST3", "CLAP", "SF2", "SFZ", "JSFX", "Effects", "Objects",
+pub(super) const SYSTEM_PLUGIN_FORMATS: [&str; 9] = [
+    "LADSPA", "DSSI", "LV2", "VST2", "VST3", "CLAP", "SF2", "SFZ", "JSFX",
 ];
 
 pub(super) const SYSTEM_SHORTCUT_ROWS: [(&str, &str); 38] = [

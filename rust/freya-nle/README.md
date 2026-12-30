@@ -53,7 +53,7 @@ preview MSAA. Project settings stay outside the undo stack as in Qt,
 while scene creation retains Qt's separate add and settings-update undo steps.
 
 The system-settings window exposes Qt's nine categories and persists the same scalar, plugin-path,
-and 34-shortcut keys. Plugin and shortcut rows are stable host-owned models; applying a draft also
+and 38-shortcut keys. Plugin and shortcut rows are stable host-owned models; applying a draft also
 refreshes timeline zoom bounds and the live shortcut resolver without rebuilding the window.
 `previewRenderScale` renders into a smaller physical wgpu target while keeping the scene's logical
 coordinates and camera, and `previewMsaaSamples` selects a real 1x/2x/4x/8x multisample compositor
@@ -75,10 +75,10 @@ written by older versions, but they do not pretend to control a copied `BakeCont
 and effect metadata when the document revision changes and evaluates the requested frame directly.
 There is currently no separate per-frame bake cache for those two controls to tune.
 
-Catalog inventory tests read `catalog/effects` and `catalog/objects` and require all 44 built-in
-effects and all 17 built-in objects to reach an explicit production preview route. Transform, clipping, and blend-layer
-handling are asserted separately because they belong to geometry/crop/compositor planning rather
-than the visual-effect pass.
+Catalog inventory tests read `catalog/effects` and `catalog/objects` and require all 49 built-in
+effects and all 17 built-in objects to reach an explicit production preview route. Transform,
+clipping, blend-layer, `exo_rotation`, and `exo_zoom` handling are asserted separately because
+they belong to geometry/crop/compositor planning rather than the visual-effect pass.
 
 Missing-media handling follows that boundary as well. `freya-nle-app` resolves project-relative media,
 validates type-safe replacements, and commits relinks through the normal timeline command stack so

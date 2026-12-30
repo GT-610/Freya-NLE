@@ -456,6 +456,7 @@ pub(super) fn install_callbacks(
     let model = lifecycle_ui.model.clone();
     let settings = lifecycle_ui.settings.clone();
     let effect_catalog = lifecycle_ui.effect_catalog.clone();
+    let mod_host = lifecycle_ui.mod_host.clone();
     let WindowRefs {
         launcher,
         recovery,
@@ -1972,6 +1973,7 @@ pub(super) fn install_callbacks(
     });
     let permission_accept_window = plugin_permissions.as_weak();
     let permission_accept_settings = settings.clone();
+    let permission_accept_mod_host = mod_host.clone();
     plugin_permissions.on_accept(move || {
         let Some(window) = permission_accept_window.upgrade() else {
             return;
@@ -1988,6 +1990,9 @@ pub(super) fn install_callbacks(
             &granted,
         ) {
             Ok(()) => {
+                permission_accept_mod_host
+                    .borrow_mut()
+                    .refresh_permissions(&permission_accept_settings.borrow());
                 let _ = window.hide();
             }
             Err(error) => show_error_dialog(&error),

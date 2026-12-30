@@ -4323,6 +4323,19 @@ impl WorkspaceModel {
         clips: Vec<ClipDocument>,
         summary: String,
     ) -> Option<(i32, i32)> {
+        if let Some(locked) = clips
+            .iter()
+            .map(|clip| clip.layer)
+            .find(|layer| scene.locked_layers.contains(layer))
+        {
+            self.set_status(status_message!(
+                "Layer {} is locked",
+                "图层 {} 已锁定",
+                "レイヤー {} はロックされています",
+                locked + 1
+            ));
+            return None;
+        }
         let next_frame = clips
             .iter()
             .map(|clip| clip.start.saturating_add(clip.duration))
@@ -5959,17 +5972,6 @@ fn audio_plugin_preset_commands(
     Ok(commands)
 }
 
-fn effect_from_metadata(metadata: &EffectMetadata) -> EffectDocument {
-    EffectDocument {
-        id: metadata.id.clone(),
-        name: metadata.name.clone(),
-        enabled: true,
-        params: metadata.params.clone(),
-        keyframes: None,
-        extra: BTreeMap::new(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn object_clip_from_metadata(
     clip_id: i32,
@@ -5984,9 +5986,9 @@ fn object_clip_from_metadata(
 ) -> ClipDocument {
     let mut effects = transform
         .into_iter()
-        .map(effect_from_metadata)
+        .map(crate::exo_import::effect_from_metadata)
         .collect::<Vec<_>>();
-    let mut object_effect = effect_from_metadata(object);
+    let mut object_effect = crate::exo_import::effect_from_metadata(object);
     if let Some(target_scene_id) = target_scene_id {
         object_effect
             .params

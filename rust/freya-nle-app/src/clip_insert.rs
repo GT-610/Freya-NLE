@@ -6,6 +6,7 @@
 //! and a frame, which the renderer resolves by stacking order rather than by intent.
 
 use freya_nle_core::api::{ClipDocument, ProjectDocument};
+use std::collections::HashMap;
 
 /// Moves `clips` forward as one block until none of them overlaps a clip already in the scene.
 ///
@@ -25,6 +26,21 @@ pub fn shift_past_existing(
     // Each pass moves the block past at least one existing clip, so the number of clips in
     // the scene bounds the passes; the fixed 64 it used to be was reachable, and a layer
     // with more than 64 objects left the import overlapping.
+    let mut occupied: HashMap<i32, Vec<(i32, i32, i32)>> = HashMap::new();
+    for existing in document
+        .clips
+        .iter()
+        .filter(|existing| existing.scene_id == scene_id)
+    {
+        occupied.entry(existing.layer).or_default().push((
+            existing.id,
+            existing.start,
+            existing.start.saturating_add(existing.duration),
+        ));
+    }
+    for intervals in occupied.values_mut() {
+        intervals.sort_unstable_by_key(|(_, start, _)| *start);
+    }
     let passes = document
         .clips
         .iter()
@@ -35,15 +51,18 @@ pub fn shift_past_existing(
         let mut shift = 0;
         for clip in clips.iter() {
             let clip_end = clip.start.saturating_add(clip.duration);
-            for existing in document.clips.iter().filter(|existing| {
-                existing.scene_id == scene_id
-                    && existing.layer == clip.layer
-                    && existing.id != clip.id
-            }) {
-                let existing_end = existing.start.saturating_add(existing.duration);
-                if clip.start < existing_end && existing.start < clip_end {
-                    shift = shift.max(existing_end.saturating_sub(clip.start));
+            let Some(intervals) = occupied.get(&clip.layer) else {
+                continue;
+            };
+            let first = intervals.partition_point(|(_, _, end)| *end <= clip.start);
+            for &(id, start, end) in &intervals[first..] {
+                if id == clip.id {
+                    continue;
                 }
+                if start >= clip_end {
+                    break;
+                }
+                shift = shift.max(end.saturating_sub(clip.start));
             }
         }
         if shift == 0 {

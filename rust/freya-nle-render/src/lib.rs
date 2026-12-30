@@ -2005,6 +2005,7 @@ impl CompositionSource<'_> {
                 width: size.0,
                 height: size.1,
                 timestamp_bits: stamp,
+                revision: 0,
             },
         }
     }
@@ -3701,6 +3702,7 @@ struct FrameStamp {
     width: u32,
     height: u32,
     timestamp_bits: u64,
+    revision: u64,
 }
 
 impl FrameStamp {
@@ -3715,6 +3717,7 @@ impl From<&VideoFrame> for FrameStamp {
             width: frame.width,
             height: frame.height,
             timestamp_bits: frame.timestamp_seconds.to_bits(),
+            revision: frame.revision,
         }
     }
 }
@@ -3989,6 +3992,7 @@ mod tests {
 
     fn frame(width: u32, height: u32) -> VideoFrame {
         VideoFrame {
+            revision: freya_nle_media::next_frame_revision(),
             width,
             height,
             rgba: vec![0; width as usize * height as usize * 4],
@@ -4526,13 +4530,20 @@ mod tests {
     }
 
     #[test]
-    fn frame_stamp_changes_only_for_a_new_decoded_frame_or_size() {
+    fn frame_stamp_tracks_content_revision_not_only_size_and_timestamp() {
         let first = frame(100, 50);
-        let mut same_frame = frame(100, 50);
-        same_frame.rgba.fill(255);
+        let same_frame = first.clone();
+        let mut replaced_frame = frame(100, 50);
+        replaced_frame.rgba.fill(255);
+        let next_with_same_shape = frame(100, 50);
         let mut next_frame = frame(100, 50);
         next_frame.timestamp_seconds = 1.0 / 60.0;
         assert_eq!(FrameStamp::from(&first), FrameStamp::from(&same_frame));
+        assert_ne!(FrameStamp::from(&first), FrameStamp::from(&replaced_frame));
+        assert_ne!(
+            FrameStamp::from(&first),
+            FrameStamp::from(&next_with_same_shape)
+        );
         assert_ne!(FrameStamp::from(&first), FrameStamp::from(&next_frame));
         assert_ne!(FrameStamp::from(&first), FrameStamp::from(&frame(200, 50)));
     }

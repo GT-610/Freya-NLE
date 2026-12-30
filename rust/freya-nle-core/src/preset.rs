@@ -68,6 +68,7 @@ pub fn preset_name_is_safe(value: &str) -> bool {
         && !value.contains('/')
         && !value.contains('\\')
         && !value.contains('\0')
+        && crate::policy::windows_file_component_is_safe(value)
 }
 
 fn build_document(
@@ -146,6 +147,12 @@ mod tests {
         assert!(!preset_name_is_safe("../escape"));
         assert!(!preset_name_is_safe("nested/name"));
         assert!(!preset_name_is_safe("nested\\name"));
+        assert!(!preset_name_is_safe("C:escape"));
+        assert!(!preset_name_is_safe("stream:ads"));
+        assert!(!preset_name_is_safe("trailing."));
+        assert!(!preset_name_is_safe("trailing "));
+        assert!(!preset_name_is_safe("NUL"));
+        assert!(!preset_name_is_safe("COM1"));
     }
 
     #[test]

@@ -67,6 +67,49 @@ pub struct PreviewScene {
     pub layers: Vec<PreviewSource>,
 }
 
+/// Fingerprint of external media metadata referenced by a scene. The planned
+/// scene stays equal when a file is replaced in place, so the preview request
+/// deduplicator also compares this stamp.
+fn preview_media_stamp(scene: &PreviewScene) -> u64 {
+    fn visit(
+        scene: &PreviewScene,
+        seen: &mut HashSet<*const PreviewScene>,
+        hasher: &mut DefaultHasher,
+    ) {
+        if !seen.insert(scene as *const PreviewScene) {
+            return;
+        }
+        scene.instance_key.hash(hasher);
+        for source in &scene.layers {
+            match &source.content {
+                PreviewContent::Media { path, .. } => {
+                    path.hash(hasher);
+                    match std::fs::metadata(path) {
+                        Ok(metadata) => {
+                            metadata.len().hash(hasher);
+                            metadata
+                                .modified()
+                                .ok()
+                                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|duration| duration.as_nanos())
+                                .hash(hasher);
+                        }
+                        Err(_) => 0u8.hash(hasher),
+                    }
+                }
+                PreviewContent::Scene { scene } => visit(scene, seen, hasher),
+                _ => {}
+            }
+            if let Some(mask) = &source.mask {
+                visit(mask, seen, hasher);
+            }
+        }
+    }
+    let mut hasher = DefaultHasher::new();
+    visit(scene, &mut HashSet::new(), &mut hasher);
+    hasher.finish()
+}
+
 type SceneEqPairs = HashMap<(usize, usize), bool>;
 
 impl PartialEq for PreviewScene {
@@ -766,6 +809,7 @@ pub struct MediaPreview {
     completed: Arc<Mutex<Option<DecodeResult>>>,
     worker: Option<JoinHandle<()>>,
     requested: Option<PreviewScene>,
+    requested_media_stamp: Option<u64>,
     generation: u64,
     minimum_valid_generation: u64,
     displayed_generation: u64,
@@ -799,6 +843,7 @@ impl MediaPreview {
             completed,
             worker: Some(worker),
             requested: None,
+            requested_media_stamp: None,
             generation: 0,
             minimum_valid_generation: 0,
             displayed_generation: 0,
@@ -806,7 +851,8 @@ impl MediaPreview {
     }
 
     pub fn request(&mut self, scene: PreviewScene) {
-        if self.requested.as_ref() == Some(&scene) {
+        let stamp = preview_media_stamp(&scene);
+        if self.requested.as_ref() == Some(&scene) && self.requested_media_stamp == Some(stamp) {
             return;
         }
         self.request_fresh(scene);
@@ -838,6 +884,7 @@ impl MediaPreview {
         scene: PreviewScene,
         export_audio: Option<std::sync::mpsc::Receiver<Arc<ScriptAudio>>>,
     ) {
+        self.requested_media_stamp = Some(preview_media_stamp(&scene));
         self.requested = Some(scene.clone());
         self.generation = self.generation.wrapping_add(1);
         self.request_queue.submit(DecodeRequest {
@@ -872,6 +919,7 @@ impl MediaPreview {
 
     pub fn reset(&mut self) {
         self.requested = None;
+        self.requested_media_stamp = None;
         self.generation = self.generation.wrapping_add(1);
         self.minimum_valid_generation = self.generation;
         self.displayed_generation = self.generation;
@@ -1278,12 +1326,13 @@ fn decode_shared(
                 }
                 if animation.is_some() || matches!(content, PreviewContent::Script { .. }) {
                     // A module or image can change without changing the plan or
-                    // presentation time. Stamp fresh decodes, not every repaint.
+                    // presentation time. Stamp the decode revision instead of
+                    // hashing the whole RGBA payload on every frame.
                     let mut stamp = DefaultHasher::new();
                     cache_key.hash(&mut stamp);
                     frame.width.hash(&mut stamp);
                     frame.height.hash(&mut stamp);
-                    frame.rgba.hash(&mut stamp);
+                    frame.revision.hash(&mut stamp);
                     cache_key = stamp.finish();
                 }
                 DecodedContent::Frame(frame)
@@ -1401,6 +1450,7 @@ fn decode_source(
                 return Err("native canvas dimensions are too large".to_owned());
             }
             let frame = Arc::new(VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: *width,
                 height: *height,
                 rgba: vec![0; pixel_count],
@@ -1798,6 +1848,7 @@ mod tests {
         };
         let mut frame = ScriptFrameBuffer::new(&mut capture).with_audio(&mut audio);
         let input = VideoFrame {
+            revision: freya_nle_media::next_frame_revision(),
             width: 8,
             height: 6,
             rgba: [255, 0, 0, 255].repeat(48),
@@ -3336,6 +3387,7 @@ mod tests {
     fn image_cache_evicts_lru_entries_and_never_keeps_oversized_frames() {
         let frame = |bytes: u32| {
             Arc::new(VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: bytes / 4,
                 height: 1,
                 rgba: vec![0; bytes as usize],
@@ -3369,6 +3421,7 @@ mod tests {
         std::fs::write(&path, b"aaaa").unwrap();
         let frame = || {
             Arc::new(VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: 1,
                 height: 1,
                 rgba: vec![1, 2, 3, 4],

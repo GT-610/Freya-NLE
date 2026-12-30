@@ -37,7 +37,7 @@ Defines lifecycle hooks and custom functions.
 | Hook | When Called | Use For |
 |------|-----------|---------|
 | `AviQtlOnLoad()` | Plugin loaded at startup | Initialization, loading state |
-| `AviQtlUpdateHook(frame)` | Every frame during playback | Real-time monitoring (keep lightweight!) |
+| `AviQtlUpdateHook()` | Every frame during playback | Real-time monitoring (keep lightweight!) |
 | `AviQtlOnProjectSave(path)` | User saves the project | Saving plugin state, logging |
 
 #### APIs
@@ -61,10 +61,10 @@ complete Lua API documentation.
 New plugins have **zero permissions** by default. The user must grant
 permissions via the Package Manager UI. This plugin needs:
 
-- **project:read** — to read project properties
-- **settings:read/write** — to save/load persistent settings
-- **clip:read** — to list clips
-- **log** — to write to the application log
+- **project.read** — to read project properties
+- **settings.read/write** — to save/load persistent settings
+- **clip.read** — to list clips
+- **log.output** — to write to the application log
 
 Attempting to call an API without the required permission raises a
 Lua error.
