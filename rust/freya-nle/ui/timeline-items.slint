@@ -94,10 +94,12 @@ export component LayerHeaderItem inherits Rectangle {
         // Hidden layers dim the label instead of colouring the whole row, so a
         // hidden layer stays selectable and readable (AviUtl2 keeps visibility
         // on the name cell rather than as a row-wide tint).
-        Text {
-            text: root.layer.visible ? "◉" : "◌";
-            color: root.layer.visible ? AppTheme.success : AppTheme.muted-foreground;
-            font-size: 0.8rem;
+        Image {
+            source: root.layer.visible ? @image-url("icons/eye.svg") : @image-url("icons/eye-off.svg");
+            width: 14px;
+            height: 14px;
+            image-fit: contain;
+            colorize: root.layer.visible ? AppTheme.success : AppTheme.muted-foreground;
             vertical-alignment: center;
         }
         // Only the number: a translated "Layer N" elided to "图层…" in a
@@ -119,10 +121,12 @@ export component LayerHeaderItem inherits Rectangle {
         Rectangle {
             horizontal-stretch: root.layer.name == "" ? 1 : 0;
         }
-        Text {
-            text: root.layer.locked ? "L" : "";
-            color: AppTheme.warning;
-            font-size: 0.72rem;
+        if root.layer.locked : Image {
+            source: @image-url("icons/lock.svg");
+            width: 12px;
+            height: 12px;
+            image-fit: contain;
+            colorize: AppTheme.warning;
             vertical-alignment: center;
         }
     }

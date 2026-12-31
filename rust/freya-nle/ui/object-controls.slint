@@ -437,9 +437,12 @@ export component EffectSidebarEntry inherits Rectangle {
             padding-left: 7px;
             padding-right: 5px;
             spacing: 6px;
-            Text {
-                text: "☷";
-                color: AppTheme.muted-foreground;
+            Image {
+                source: @image-url("icons/grip.svg");
+                width: 10px;
+                height: 14px;
+                image-fit: contain;
+                colorize: AppTheme.muted-foreground;
                 vertical-alignment: center;
             }
             CheckBox {

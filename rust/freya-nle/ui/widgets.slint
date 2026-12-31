@@ -52,6 +52,27 @@ export component TabAddButton inherits Rectangle {
     }
 }
 
+// One small monochrome SVG per object kind. These used to be private-use
+// geometric glyphs ("▣", "⌾", "▤", …) that the bundled UI font does not carry,
+// so several kinds appeared as the same empty replacement square. `colorize`
+// paints the single asset with the caller's theme brush.
+export component ObjectKindIcon inherits Image {
+    in property <string> kind;
+    width: 16px;
+    height: 16px;
+    image-fit: contain;
+    colorize: AppTheme.muted-foreground;
+    source: root.kind == "audio" ? @image-url("icons/kind-audio.svg")
+        : root.kind == "video" ? @image-url("icons/kind-video.svg")
+        : root.kind == "image" ? @image-url("icons/kind-image.svg")
+        : root.kind == "text" || root.kind == "counter" ? @image-url("icons/kind-text.svg")
+        : root.kind == "camera" || root.kind == "camera_control" ? @image-url("icons/kind-camera.svg")
+        : root.kind == "scene" ? @image-url("icons/kind-scene.svg")
+        : root.kind == "GroupControl" ? @image-url("icons/kind-group.svg")
+        : root.kind == "frame_buffer" ? @image-url("icons/kind-frame-buffer.svg")
+        : @image-url("icons/kind-other.svg");
+}
+
 export component TransportButton inherits Button {
     in property <string> symbol;
     in property <string> accessible-name;
