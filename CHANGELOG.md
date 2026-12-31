@@ -61,6 +61,13 @@ All notable changes to Freya NLE are documented in this file.
   The requested height is kept separately from the window-clamped visible pane,
   so growing the window reveals the preview rather than freezing the startup
   clamp.
+- Layer visibility/lock indicators, effect drag handles and the Objects panel's
+  object-kind icons are now vector images instead of font glyphs that could show
+  as empty replacement squares. Visibility uses an eye/eye-off pair and locked
+  layers show a padlock, coloured from the active theme.
+- The Objects panel now refreshes the objects at the current frame and its kind
+  filter while seeking, scrubbing, stepping frames or playing, instead of keeping
+  the rows from the last full window sync.
 - AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
   right or justified); vertical-writing labels stay at the default and remain
   available in the original items.
