@@ -388,6 +388,189 @@ pub(super) fn ui_language_from_locale(locale: &str) -> UiLanguage {
 mod tests {
     use super::*;
 
+    /// Every `@tr` message in the Slint sources must have a non-empty entry in
+    /// both bundled catalogs. Slint falls back to the English source for a
+    /// missing message, so an omission otherwise only shows up as a stray
+    /// English label in a translated window (as "Batch Output" did).
+    #[test]
+    fn every_slint_string_is_present_in_the_bundled_catalogs() {
+        use std::collections::{BTreeSet, HashMap};
+
+        fn unescape(inner: &str) -> String {
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch != '\\' {
+                    out.push(ch);
+                    continue;
+                }
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            }
+            out
+        }
+
+        // PO catalog split by context: `None` is the plain catalog, `Some(ctx)`
+        // holds entries selected by `@tr("ctx" => "source")`.
+        type Catalog = HashMap<Option<String>, HashMap<String, String>>;
+
+        fn read_po(path: &std::path::Path) -> Catalog {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            let mut catalog: Catalog = HashMap::new();
+            let mut context: Option<String> = None;
+            let mut msgid: Option<String> = None;
+            let mut msgstr: Option<String> = None;
+            let flush = |catalog: &mut Catalog,
+                         context: &Option<String>,
+                         msgid: &mut Option<String>,
+                         msgstr: &mut Option<String>| {
+                if let (Some(id), Some(value)) = (msgid.take(), msgstr.take()) {
+                    catalog
+                        .entry(context.clone())
+                        .or_default()
+                        .insert(id, value);
+                } else {
+                    *msgid = None;
+                    *msgstr = None;
+                }
+            };
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("msgctxt ") {
+                    flush(&mut catalog, &context, &mut msgid, &mut msgstr);
+                    context = Some(unescape(&po_string(value)));
+                } else if let Some(value) = line.strip_prefix("msgid ") {
+                    if msgstr.is_some() {
+                        flush(&mut catalog, &context, &mut msgid, &mut msgstr);
+                    }
+                    msgid = Some(unescape(&po_string(value)));
+                } else if let Some(value) = line.strip_prefix("msgstr ") {
+                    msgstr = Some(unescape(&po_string(value)));
+                } else if line.starts_with('"') {
+                    let value = unescape(&po_string(line));
+                    if let Some(translation) = msgstr.as_mut() {
+                        translation.push_str(&value);
+                    } else if let Some(id) = msgid.as_mut() {
+                        id.push_str(&value);
+                    }
+                } else if line.trim().is_empty() {
+                    flush(&mut catalog, &context, &mut msgid, &mut msgstr);
+                    context = None;
+                }
+            }
+            flush(&mut catalog, &context, &mut msgid, &mut msgstr);
+            catalog
+        }
+
+        fn po_string(value: &str) -> String {
+            let trimmed = value.trim();
+            trimmed
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(trimmed)
+                .to_owned()
+        }
+
+        fn read_slint_string(after: &str) -> Option<(String, &str)> {
+            let mut escaped = false;
+            for (index, ch) in after.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    return Some((unescape(&after[..index]), &after[index + 1..]));
+                }
+            }
+            None
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut plain = BTreeSet::new();
+        let mut contextual = BTreeSet::new();
+        for entry in std::fs::read_dir(root.join("ui")).expect("read ui folder") {
+            let path = entry.expect("ui entry").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("slint") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read slint source");
+            let mut rest = source.as_str();
+            while let Some(start) = rest.find("@tr(") {
+                let after = rest[start + 4..].trim_start();
+                let Some((first, tail)) = after.strip_prefix('"').and_then(read_slint_string)
+                else {
+                    break;
+                };
+                let tail = tail.trim_start();
+                if let Some(after_arrow) = tail.strip_prefix("=>") {
+                    let Some((source, tail)) = after_arrow
+                        .trim_start()
+                        .strip_prefix('"')
+                        .and_then(read_slint_string)
+                    else {
+                        break;
+                    };
+                    contextual.insert((first, source));
+                    rest = tail;
+                } else {
+                    plain.insert(first);
+                    rest = tail;
+                }
+            }
+        }
+        assert!(plain.len() > 500, "unexpectedly few Slint strings");
+        assert!(
+            contextual.len() >= 8,
+            "contextual Slint strings were not found"
+        );
+        for locale in ["zh_CN", "ja_JP"] {
+            let catalog = read_po(
+                &root
+                    .join("translations")
+                    .join(locale)
+                    .join("LC_MESSAGES")
+                    .join("freya-nle.po"),
+            );
+            let plain_catalog = catalog.get(&None);
+            let missing_plain = plain
+                .iter()
+                .filter(|source| {
+                    plain_catalog
+                        .and_then(|entries| entries.get(source.as_str()))
+                        .is_none_or(String::is_empty)
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                missing_plain.is_empty(),
+                "{locale} is missing translations for {missing_plain:?}"
+            );
+            let mut missing_context = Vec::new();
+            for (context, source) in &contextual {
+                let translated = catalog
+                    .get(&Some(context.clone()))
+                    .and_then(|entries| entries.get(source))
+                    .is_some_and(|value| !value.is_empty());
+                if !translated {
+                    missing_context.push((context, source));
+                }
+            }
+            assert!(
+                missing_context.is_empty(),
+                "{locale} is missing contextual translations for {missing_context:?}"
+            );
+        }
+    }
+
     #[test]
     fn import_notes_are_presented_in_the_selected_language() {
         let classic =
