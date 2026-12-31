@@ -255,25 +255,38 @@ fn localized_import_note_for(language: UiLanguage, note: &str) -> String {
         if let Some(rest) = message
             .strip_suffix(", preserved as a disabled placeholder")
             .and_then(|rest| rest.strip_prefix("ExEdit script "))
-            && let Some((script, reason)) = rest.split_once(' ')
         {
-            let reason = if reason == "exceeds the aggregate script source budget" {
-                if zh {
-                    "超出脚本源码总量上限".to_owned()
-                } else {
-                    "スクリプト本文の合計上限を超えています".to_owned()
-                }
-            } else if let Some(limit) = reason
-                .strip_prefix("exceeds the ")
-                .and_then(|rest| rest.strip_suffix("-byte script body limit"))
+            // The script name is an arbitrary identifier and may contain
+            // spaces, so match the importer's fixed reason suffixes from the
+            // end instead of splitting at the first space.
+            let (script, reason) = if let Some(script) =
+                rest.strip_suffix(" exceeds the aggregate script source budget")
             {
-                if zh {
-                    format!("超出 {limit} 字节的脚本正文上限")
-                } else {
-                    format!("スクリプト本文の上限 {limit} バイトを超えています")
-                }
+                (
+                    script,
+                    if zh {
+                        "超出脚本源码总量上限".to_owned()
+                    } else {
+                        "スクリプト本文の合計上限を超えています".to_owned()
+                    },
+                )
+            } else if let Some((script, limit)) = rest
+                .strip_suffix("-byte script body limit")
+                .and_then(|prefix| prefix.rsplit_once(" exceeds the "))
+                .filter(|(_, limit)| {
+                    !limit.is_empty() && limit.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                (
+                    script,
+                    if zh {
+                        format!("超出 {limit} 字节的脚本正文上限")
+                    } else {
+                        format!("スクリプト本文の上限 {limit} バイトを超えています")
+                    },
+                )
             } else {
-                reason.to_owned()
+                return note.to_owned();
             };
             return if zh {
                 format!("{display}：ExEdit 脚本 {script} {reason}，已保留为禁用占位项")
@@ -625,5 +638,37 @@ mod tests {
         let zh = localized_import_note_for(UiLanguage::SimplifiedChinese, note);
         assert!(zh.contains("对象 7："));
         assert!(zh.contains("音频流不会导入"));
+    }
+
+    #[test]
+    fn script_budget_notes_keep_spaced_script_names() {
+        let budget = "アニメーション効果: ExEdit script my effect exceeds the aggregate script source budget, preserved as a disabled placeholder";
+        let zh = localized_import_note_for(UiLanguage::SimplifiedChinese, budget);
+        assert_eq!(
+            zh,
+            "アニメーション効果：ExEdit 脚本 my effect 超出脚本源码总量上限，已保留为禁用占位项"
+        );
+        let ja = localized_import_note_for(UiLanguage::Japanese, budget);
+        assert_eq!(
+            ja,
+            "アニメーション効果：ExEdit スクリプト my effect は スクリプト本文の合計上限を超えています ため、無効なプレースホルダーとして保持しました"
+        );
+
+        let body_limit = "filter: ExEdit script long script name exceeds the 65536-byte script body limit, preserved as a disabled placeholder";
+        let zh = localized_import_note_for(UiLanguage::SimplifiedChinese, body_limit);
+        assert_eq!(
+            zh,
+            "filter：ExEdit 脚本 long script name 超出 65536 字节的脚本正文上限，已保留为禁用占位项"
+        );
+        let ja = localized_import_note_for(UiLanguage::Japanese, body_limit);
+        assert!(ja.contains("ExEdit スクリプト long script name は"), "{ja}");
+        assert!(ja.contains("65536 バイトを超えています"), "{ja}");
+
+        // An unrecognised reason is left alone rather than partly rewritten.
+        let unknown = "filter: ExEdit script my effect failed for another reason, preserved as a disabled placeholder";
+        assert_eq!(
+            localized_import_note_for(UiLanguage::SimplifiedChinese, unknown),
+            unknown
+        );
     }
 }
