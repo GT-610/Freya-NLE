@@ -1370,8 +1370,17 @@ fn batch_result_message(mut message: String, diagnostics: &[(String, String)]) -
 
 fn show_export_result(window: &ExportWindow, success: bool, message: &str) {
     window.set_result_success(success);
-    window.set_result_message(message.into());
+    window.set_result_message(export_result_message(success, message).into());
     window.set_result_visible(true);
+}
+
+/// The export crate reports its clean result in English; show it in the UI language.
+fn export_result_message(success: bool, message: &str) -> String {
+    if success && message == "Export complete" {
+        localized("Export complete", "导出完成", "エクスポート完了").to_owned()
+    } else {
+        message.to_owned()
+    }
 }
 
 fn choose_export_output(choose_folder: bool, current_path: &str) -> Option<PathBuf> {
@@ -1403,5 +1412,29 @@ fn choose_export_output(choose_folder: bool, current_path: &str) -> Option<PathB
             dialog = dialog.set_file_name(name.to_string_lossy().into_owned());
         }
         dialog.save_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_result_message;
+    use crate::localization::{CURRENT_UI_LANGUAGE, UiLanguage};
+
+    #[test]
+    fn clean_export_completion_is_shown_in_the_ui_language() {
+        let previous = CURRENT_UI_LANGUAGE.with(|language| language.get());
+        CURRENT_UI_LANGUAGE.with(|language| language.set(UiLanguage::SimplifiedChinese));
+        assert_eq!(export_result_message(true, "Export complete"), "导出完成");
+        CURRENT_UI_LANGUAGE.with(|language| language.set(UiLanguage::Japanese));
+        assert_eq!(
+            export_result_message(true, "Export complete"),
+            "エクスポート完了"
+        );
+        // Failure details and notices keep their diagnostic wording.
+        assert_eq!(
+            export_result_message(false, "Export complete"),
+            "Export complete"
+        );
+        CURRENT_UI_LANGUAGE.with(|language| language.set(previous));
     }
 }

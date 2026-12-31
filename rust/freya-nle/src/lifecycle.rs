@@ -213,12 +213,13 @@ pub(super) fn show_fragment_report(model: &mut ApplicationModel) {
 /// A single unsupported filter is repeated once for every object that carries
 /// it, so the raw list for a large project is hundreds of identical lines.
 fn import_notes_report(notes: &[String]) -> String {
-    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for note in notes {
-        *counts.entry(note.as_str()).or_insert(0) += 1;
+        let note = crate::localization::localized_import_note(note);
+        *counts.entry(note).or_insert(0) += 1;
     }
     let mut groups = counts.into_iter().collect::<Vec<_>>();
-    groups.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    groups.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     let header = localized(
         "{} import note(s); repeated notes are grouped:",
         "导入说明共 {} 条（重复的已合并）：",

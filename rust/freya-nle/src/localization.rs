@@ -59,6 +59,250 @@ pub(super) fn current_ui_language() -> UiLanguage {
     CURRENT_UI_LANGUAGE.with(|language| language.get())
 }
 
+/// Renders one importer note in the interface language.
+///
+/// Import notes are composed in the UI-independent importer crate so that
+/// reports, logs and tests share one vocabulary. The dialog translates the
+/// known note shapes here, at the presentation boundary; effect names, script
+/// names and identifiers stay verbatim. Anything unrecognised is returned
+/// unchanged instead of being partly rewritten.
+pub(super) fn localized_import_note(note: &str) -> String {
+    localized_import_note_for(current_ui_language(), note)
+}
+
+fn localized_import_note_for(language: UiLanguage, note: &str) -> String {
+    let english = UiLanguage::English == language;
+    if english {
+        return note.to_owned();
+    }
+    let zh = UiLanguage::SimplifiedChinese == language;
+    let ja = UiLanguage::Japanese == language;
+    debug_assert!(zh || ja);
+
+    // Notes that begin with an AviUtl2 object or figure rather than a display name.
+    if let Some(rest) = note.strip_prefix("object ")
+        && let Some((object, message)) = rest.split_once(" at frame ")
+        && let Some(frame) = message.strip_suffix(" has nothing importable")
+    {
+        return if zh {
+            format!("对象 {object}（第 {frame} 帧）没有可导入的内容")
+        } else {
+            format!("オブジェクト {object}（{frame} フレーム）にインポートできる内容がありません")
+        };
+    }
+    if let Some(rest) = note.strip_prefix("object ")
+        && let Some((object, message)) = rest.split_once(": ")
+    {
+        if message == "the filter object has no filters" {
+            return if zh {
+                format!("对象 {object}：滤镜对象没有任何滤镜")
+            } else {
+                format!("オブジェクト {object}：フィルターオブジェクトにフィルターがありません")
+            };
+        }
+        if message == "a transform on a group control is not imported" {
+            return if zh {
+                format!("对象 {object}：组控制上的变换不会导入")
+            } else {
+                format!("オブジェクト {object}：グループ制御の標準描画はインポートされません")
+            };
+        }
+        if message == "映像再生 is imported as a video object; its audio stream is not imported"
+        {
+            return if zh {
+                format!("对象 {object}：映像再生按视频对象导入，其中的音频流不会导入")
+            } else {
+                format!(
+                    "オブジェクト {object}：映像再生は動画オブジェクトとしてインポートされ、音声ストリームはインポートされません"
+                )
+            };
+        }
+        if message == "深度ぼけ has no Freya NLE counterpart on the camera and is not imported"
+        {
+            return if zh {
+                format!("对象 {object}：摄像机上没有与深度ぼけ对应的功能，因此不导入")
+            } else {
+                format!(
+                    "オブジェクト {object}：Freya NLE のカメラに対応する深度ぼけがないため、インポートされません"
+                )
+            };
+        }
+        if let Some(name) = message
+            .strip_prefix("filter ")
+            .and_then(|name| name.strip_suffix(" has no Freya NLE mapping, kept as a placeholder"))
+        {
+            return if zh {
+                format!("对象 {object}：滤镜 {name} 没有对应的 Freya NLE 映射，已保留为占位项")
+            } else {
+                format!(
+                    "オブジェクト {object}：フィルター {name} に対応する Freya NLE のマッピングがないため、プレースホルダーとして保持しました"
+                )
+            };
+        }
+        if let Some(name) =
+            message.strip_suffix(" has no Freya NLE filter mapping, kept as a placeholder")
+        {
+            return if zh {
+                format!("对象 {object}：{name} 没有对应的 Freya NLE 滤镜映射，已保留为占位项")
+            } else {
+                format!(
+                    "オブジェクト {object}：{name} に対応する Freya NLE のフィルターがないため、プレースホルダーとして保持しました"
+                )
+            };
+        }
+        if let Some(other) =
+            message.strip_suffix(" is not an importable AviUtl2 object, kept as a placeholder")
+        {
+            return if zh {
+                format!("对象 {object}：{other} 不是可导入的 AviUtl2 对象，已保留为占位项")
+            } else {
+                format!(
+                    "オブジェクト {object}：{other} はインポートできる AviUtl2 オブジェクトではないため、プレースホルダーとして保持しました"
+                )
+            };
+        }
+    }
+    if let Some(rest) = note.strip_prefix("object at frame ")
+        && let Some(frame) = rest.strip_suffix(" has no filters")
+    {
+        return if zh {
+            format!("第 {frame} 帧的对象没有滤镜")
+        } else {
+            format!("{frame} フレーム目のオブジェクトにフィルターがありません")
+        };
+    }
+    if let Some(rest) = note.strip_prefix("figure ")
+        && let Some(other) =
+            rest.strip_suffix(" has no Freya NLE counterpart, kept as a placeholder")
+    {
+        return if zh {
+            format!("图形 {other} 没有对应的 Freya NLE 对象，已保留为占位项")
+        } else {
+            format!(
+                "図形 {other} に対応する Freya NLE のオブジェクトがないため、プレースホルダーとして保持しました"
+            )
+        };
+    }
+    if let Some(rest) = note.strip_prefix("text decoration ")
+        && let Some(decoration) = rest.strip_suffix(" has no counterpart")
+    {
+        return if zh {
+            format!("文字装饰 {decoration} 没有对应设置")
+        } else {
+            format!("文字装飾 {decoration} に対応する設定がありません")
+        };
+    }
+    if let Some((display, message)) = note.split_once(": ") {
+        if message == "built-in ExEdit effect; not translated yet, kept as a disabled placeholder" {
+            return if zh {
+                format!("{display}：ExEdit 内置效果，尚未翻译，已保留为禁用占位项")
+            } else {
+                format!(
+                    "{display}：ExEdit の組み込みエフェクトですが未対応のため、無効なプレースホルダーとして保持しました"
+                )
+            };
+        }
+        if message
+            == "built-in ExEdit object; not imported yet, its filters stay as disabled placeholders"
+        {
+            return if zh {
+                format!("{display}：ExEdit 内置对象，尚未导入，其滤镜保留为禁用占位项")
+            } else {
+                format!(
+                    "{display}：ExEdit の組み込みオブジェクトですが未対応のため、フィルターは無効なプレースホルダーとして保持しました"
+                )
+            };
+        }
+        if message == "no Freya NLE equivalent, preserved as a disabled placeholder" {
+            return if zh {
+                format!("{display}：Freya NLE 没有对应功能，已保留为禁用占位项")
+            } else {
+                format!(
+                    "{display}：Freya NLE に対応する機能がないため、無効なプレースホルダーとして保持しました"
+                )
+            };
+        }
+        if let Some(script) = message
+            .strip_prefix("needs the ExEdit script ")
+            .and_then(|rest| rest.strip_suffix(", preserved as a disabled placeholder"))
+        {
+            return if zh {
+                format!("{display}：需要 ExEdit 脚本 {script}，已保留为禁用占位项")
+            } else {
+                format!(
+                    "{display}：ExEdit スクリプト {script} が必要なため、無効なプレースホルダーとして保持しました"
+                )
+            };
+        }
+        if message == "the GroupControl object has no usable layer range" {
+            return if zh {
+                format!("{display}：GroupControl 对象没有可用的图层范围")
+            } else {
+                format!("{display}：GroupControl オブジェクトに使用できるレイヤー範囲がありません")
+            };
+        }
+        if message
+            == "波紋数/波紋間隔/増幅減衰回数 settings are not translated yet, preserved as a disabled placeholder"
+        {
+            return if zh {
+                format!("{display}：波紋数/波紋間隔/増幅減衰回数 设置尚未翻译，已保留为禁用占位项")
+            } else {
+                format!(
+                    "{display}：波紋数/波紋間隔/増幅減衰回数 の設定は未対応のため、無効なプレースホルダーとして保持しました"
+                )
+            };
+        }
+        if let Some(rest) = message
+            .strip_suffix(", preserved as a disabled placeholder")
+            .and_then(|rest| rest.strip_prefix("ExEdit script "))
+            && let Some((script, reason)) = rest.split_once(' ')
+        {
+            let reason = if reason == "exceeds the aggregate script source budget" {
+                if zh {
+                    "超出脚本源码总量上限".to_owned()
+                } else {
+                    "スクリプト本文の合計上限を超えています".to_owned()
+                }
+            } else if let Some(limit) = reason
+                .strip_prefix("exceeds the ")
+                .and_then(|rest| rest.strip_suffix("-byte script body limit"))
+            {
+                if zh {
+                    format!("超出 {limit} 字节的脚本正文上限")
+                } else {
+                    format!("スクリプト本文の上限 {limit} バイトを超えています")
+                }
+            } else {
+                reason.to_owned()
+            };
+            return if zh {
+                format!("{display}：ExEdit 脚本 {script} {reason}，已保留为禁用占位项")
+            } else {
+                format!(
+                    "{display}：ExEdit スクリプト {script} は {reason} ため、無効なプレースホルダーとして保持しました"
+                )
+            };
+        }
+        if let Some(kind) = message.strip_prefix("the ").and_then(|rest| {
+            rest.strip_suffix(" object is not available")
+                .map(|id| (id, true))
+                .or_else(|| {
+                    rest.strip_suffix(" effect is not available")
+                        .map(|id| (id, false))
+                })
+        }) {
+            let (id, object) = kind;
+            return match (zh, object) {
+                (true, true) => format!("{display}：没有可用的 {id} 对象"),
+                (true, false) => format!("{display}：没有可用的 {id} 效果"),
+                (false, true) => format!("{display}：{id} オブジェクトを利用できません"),
+                (false, false) => format!("{display}：{id} エフェクトを利用できません"),
+            };
+        }
+    }
+    note.to_owned()
+}
+
 pub(super) fn localized_effect_metadata(value: &str) -> Cow<'_, str> {
     let translated = |catalog: &'static [(&'static str, &'static str)]| {
         catalog
@@ -137,5 +381,66 @@ pub(super) fn ui_language_from_locale(locale: &str) -> UiLanguage {
         UiLanguage::Japanese
     } else {
         UiLanguage::English
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_notes_are_presented_in_the_selected_language() {
+        let classic =
+            "ワイプ: built-in ExEdit effect; not translated yet, kept as a disabled placeholder";
+        let aup2 = "object 6: クロマキー has no Freya NLE filter mapping, kept as a placeholder";
+        let figure = "figure \"三角形\" has no Freya NLE counterpart, kept as a placeholder";
+        for note in [classic, aup2, figure] {
+            assert_eq!(localized_import_note_for(UiLanguage::English, note), note);
+        }
+        for (language, expected) in [
+            (UiLanguage::SimplifiedChinese, "尚未翻译"),
+            (UiLanguage::Japanese, "未対応"),
+        ] {
+            let translated = localized_import_note_for(language, classic);
+            assert!(translated.contains("ワイプ"), "{translated}");
+            assert!(translated.contains(expected), "{translated}");
+            assert!(!translated.contains("placeholder"), "{translated}");
+
+            let translated = localized_import_note_for(language, aup2);
+            assert!(translated.contains("クロマキー"), "{translated}");
+            assert!(translated.contains("Freya NLE"), "{translated}");
+            assert!(
+                !translated.contains("kept as a placeholder"),
+                "{translated}"
+            );
+
+            let translated = localized_import_note_for(language, figure);
+            assert!(translated.contains("三角形"), "{translated}");
+            assert!(!translated.contains("counterpart"), "{translated}");
+        }
+        assert!(localized_import_note_for(UiLanguage::SimplifiedChinese, classic).contains("占位"));
+        assert!(localized_import_note_for(UiLanguage::Japanese, aup2).contains("プレースホルダー"));
+        // Unknown diagnostics stay intact rather than being partially rewritten.
+        let unknown = "custom error: something the presenter does not know";
+        assert_eq!(
+            localized_import_note_for(UiLanguage::SimplifiedChinese, unknown),
+            unknown
+        );
+    }
+
+    #[test]
+    fn structured_import_notes_keep_their_names_and_identifiers() {
+        let note = "text: needs the ExEdit script my_effect, preserved as a disabled placeholder";
+        let zh = localized_import_note_for(UiLanguage::SimplifiedChinese, note);
+        assert_eq!(zh, "text：需要 ExEdit 脚本 my_effect，已保留为禁用占位项");
+        let note = "object 12: filter ワイプ has no Freya NLE mapping, kept as a placeholder";
+        let ja = localized_import_note_for(UiLanguage::Japanese, note);
+        assert!(ja.starts_with("オブジェクト 12："));
+        assert!(ja.contains("フィルター ワイプ"));
+        let note =
+            "object 7: 映像再生 is imported as a video object; its audio stream is not imported";
+        let zh = localized_import_note_for(UiLanguage::SimplifiedChinese, note);
+        assert!(zh.contains("对象 7："));
+        assert!(zh.contains("音频流不会导入"));
     }
 }
