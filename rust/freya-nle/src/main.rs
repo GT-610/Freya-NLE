@@ -216,9 +216,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // pane needs; grow it first, so the height below is bounded by the window
     // the user actually gets instead of the saved short one.
     lifecycle::ensure_timeline_height_for_preview(&timeline);
-    timeline.set_preview_pane_height(
-        settings::preview_pane_height(&timeline, &settings.borrow()) as f32
-    );
+    timeline.set_preview_pane_height(settings::preview_pane_height(&settings.borrow()) as f32);
     restore_window_geometry(
         save_confirmation.window(),
         &settings.borrow(),

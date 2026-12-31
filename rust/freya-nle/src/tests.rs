@@ -136,6 +136,45 @@ fn choosing_an_editor_layout_leaves_the_merged_workspace() {
 }
 
 #[test]
+fn merging_restores_the_requested_preview_height_after_a_short_start() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(1280, 332));
+    timeline.show().expect("show timeline");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let temp = tempfile::tempdir().expect("temporary settings folder");
+    let (settings, _) = freya_nle_app::settings::SettingsStore::load_from(
+        temp.path().join("settings.json"),
+        serde_json::Map::new(),
+    );
+    let requested = crate::settings::preview_pane_height(&settings);
+    assert_eq!(requested, 320);
+    timeline.set_preview_pane_height(requested as f32);
+    // In a short separate timeline only the visible pane is clamped.
+    assert_eq!(timeline.get_visible_preview_height(), 120.0);
+    assert_eq!(timeline.get_preview_pane_height(), 320.0);
+
+    // Merging grows the timeline to the merged minimum, which must reveal the
+    // remembered pane height rather than leave the startup 120px sliver.
+    timeline.set_preview_visible(true);
+    crate::lifecycle::sync_workspace_presentation(&main, &timeline);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let visible = timeline.get_visible_preview_height();
+    assert!(
+        visible >= 220.0,
+        "visible {visible}, window {:?}, requested {}",
+        timeline.window().size(),
+        timeline.get_preview_pane_height()
+    );
+    assert_eq!(timeline.get_preview_pane_height(), 320.0);
+}
+
+#[test]
 fn workspace_presets_keep_window_origins_on_the_current_monitor() {
     for screen in [
         WindowGeometry::new(-1920, 0, 1920, 1000),

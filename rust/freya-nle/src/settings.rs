@@ -146,7 +146,7 @@ pub(super) fn sync_timeline_runtime_settings(
     // The preview window's View menu names the layout action, so it has to
     // know what the timeline is doing.
     main.set_merged_workspace(timeline.get_preview_visible());
-    timeline.set_preview_pane_height(preview_pane_height(timeline, settings) as f32);
+    timeline.set_preview_pane_height(preview_pane_height(settings) as f32);
     let skimming_enabled = settings.bool_value("enableTimelineSkimming", true);
     timeline.set_timeline_skimming_enabled(skimming_enabled);
     if !skimming_enabled {
@@ -169,10 +169,13 @@ pub(super) fn preview_pane_max_height(timeline: &TimelineWindow) -> i32 {
 
 /// Height for the merged preview pane.
 ///
-/// The saved value, bounded by the window like the divider drag is.
-pub(super) fn preview_pane_height(timeline: &TimelineWindow, settings: &SettingsStore) -> i32 {
-    let requested = settings.i32_value("timelinePreviewHeight", 320);
-    requested.clamp(120, preview_pane_max_height(timeline))
+/// This is the remembered request; Slint clamps the visible pane against the
+/// current window. Returning the window-clamped value here used to overwrite
+/// the preference at startup, leaving a merged pane stuck at its 120px floor.
+pub(super) fn preview_pane_height(settings: &SettingsStore) -> i32 {
+    settings
+        .i32_value("timelinePreviewHeight", 320)
+        .clamp(120, 720)
 }
 
 /// Persists the merged-preview preferences.

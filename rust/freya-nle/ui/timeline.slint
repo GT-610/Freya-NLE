@@ -130,7 +130,10 @@ export component TimelineWindow inherits Window {
     // own height calculation (a ratio read of `root.height` there forms a loop).
     in-out property <length> preview-pane-height: 320px;
     // Keep the requested height when a temporary resize constrains the pane.
-    private property <length> visible-preview-height:
+    // Requested height stays independent of the current window: a short window
+    // clamps only what is shown, so merging the workspace later can reveal the
+    // pane at its remembered height instead of keeping a startup 120px floor.
+    out property <length> visible-preview-height:
         clamp(root.preview-pane-height, 120px, root.preview-height-ceiling());
     // Footer readings. The host projects the selected scene alongside the
     // playhead, mirroring AviUtl2's footer format (style.conf [Format]):
