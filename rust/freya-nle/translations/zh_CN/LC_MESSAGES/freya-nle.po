@@ -1757,3 +1757,6 @@ msgstr "选择 AviUtl 包文件夹"
 
 msgid "The AviUtl package folder must be an absolute path."
 msgstr "AviUtl 包文件夹必须是绝对路径。"
+
+msgid "Plugin search path changes take effect after restart"
+msgstr "插件搜索路径的更改将在重启后生效"

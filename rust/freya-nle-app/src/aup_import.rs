@@ -12,7 +12,9 @@ use crate::script_catalog::ScriptCatalog;
 use freya_nle_core::api::{
     ClipDocument, LayerSettingDocument, ProjectDocument, ProjectSettings, SceneDocument,
 };
-use freya_nle_core::exo::{AupProject, ExoFile, MAX_PROJECT_BYTES, parse_project};
+use freya_nle_core::exo::{
+    AupProject, ExoFile, MAX_PROJECT_BYTES, MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES, parse_project,
+};
 use std::path::Path;
 
 /// The largest project file this module reads.
@@ -63,9 +65,15 @@ pub fn plan_project(
     };
     let mut notes = Vec::new();
     let mut next_clip_id = 1;
+    let mut materialized_budget = MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES;
     let sources = scene_sources(project);
     for (scene, source) in scenes.iter().zip(&sources) {
-        let exo: ExoFile = project.to_exo_file(source.map_or(0, |scene| scene.index));
+        let exo: ExoFile = project
+            .to_exo_file_with_budget(
+                source.map_or(0, |scene| scene.index),
+                &mut materialized_budget,
+            )
+            .map_err(|error| format!("could not convert AviUtl project: {error}"))?;
         let outcome = plan_import_with_scripts(
             &exo,
             scene,
@@ -238,12 +246,10 @@ fn scene_documents(
 mod tests {
     use super::*;
 
-    /// Reads the first `.aup` below the configured AviUtl package, or nothing when no package
-    /// is configured.
+    /// Reads the first `.aup` below the configured AviUtl package.
     fn sample_project() -> Vec<u8> {
-        let Some(root) = std::env::var_os("AVIUTL_SAMPLES") else {
-            return Vec::new();
-        };
+        let root = std::env::var_os("AVIUTL_SAMPLES")
+            .expect("set AVIUTL_SAMPLES to the AviUtl package root");
         let root = std::path::Path::new(&root);
         let mut stack = vec![root.to_path_buf()];
         while let Some(directory) = stack.pop() {
@@ -258,11 +264,11 @@ mod tests {
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("aup"))
                 {
-                    return std::fs::read(path).unwrap_or_default();
+                    return std::fs::read(path).expect("read sample project");
                 }
             }
         }
-        Vec::new()
+        panic!("no .aup file found below {}", root.display());
     }
 
     #[test]
@@ -353,9 +359,6 @@ mod tests {
     #[ignore = "needs an AviUtl package; set AVIUTL_SAMPLES"]
     fn a_project_opens_with_every_scene_and_clip() {
         let bytes = sample_project();
-        if bytes.is_empty() {
-            return;
-        }
         let project = parse_project(&bytes).expect("parse");
         let (catalog, _) = EffectCatalog::load();
         let planned = plan_project(

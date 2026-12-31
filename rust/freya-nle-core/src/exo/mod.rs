@@ -24,7 +24,10 @@ mod motion;
 mod script;
 mod track;
 
-pub use aup::{AupError, AupProject, AupScene, BpmGrid, MAX_PROJECT_BYTES, parse as parse_project};
+pub use aup::{
+    AupError, AupProject, AupScene, BpmGrid, MAX_PROJECT_BYTES,
+    MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES, parse as parse_project,
+};
 pub use aup2::{
     Aup2Effect, Aup2Error, Aup2Object, Aup2Project, Aup2Scene, MAX_AUP2_BYTES, is_color,
     parse as parse_aup2, parse_number as parse_aup2_number,

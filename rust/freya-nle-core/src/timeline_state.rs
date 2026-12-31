@@ -1364,6 +1364,52 @@ pub(crate) struct Transaction {
     inverse: Patch,
 }
 
+impl Transaction {
+    /// All audio-plugin snapshots carried by this transaction's patches.
+    pub(crate) fn audio_plugin_documents(&self) -> Vec<&AudioPluginDocument> {
+        fn collect<'a>(patch: &'a Patch, documents: &mut Vec<&'a AudioPluginDocument>) {
+            for operation in &patch.operations {
+                match operation {
+                    PatchOperation::InsertClip { clip, .. }
+                    | PatchOperation::RemoveClip { clip, .. } => {
+                        documents.extend(&clip.audio_plugins);
+                    }
+                    PatchOperation::ReplaceClip { before, after, .. } => {
+                        documents.extend(&before.audio_plugins);
+                        documents.extend(&after.audio_plugins);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut documents = Vec::new();
+        collect(&self.forward, &mut documents);
+        collect(&self.inverse, &mut documents);
+        documents
+    }
+
+    /// Rewrites audio-plugin runtime metadata in both the forward and inverse
+    /// snapshots so history stays replayable after a host-owned hydration pass.
+    pub(crate) fn rewrite_audio_plugins(
+        &mut self,
+        rewrite: &mut dyn FnMut(&mut Vec<AudioPluginDocument>),
+    ) {
+        for patch in [&mut self.forward, &mut self.inverse] {
+            for operation in &mut patch.operations {
+                match operation {
+                    PatchOperation::InsertClip { clip, .. }
+                    | PatchOperation::RemoveClip { clip, .. } => rewrite(&mut clip.audio_plugins),
+                    PatchOperation::ReplaceClip { before, after, .. } => {
+                        rewrite(&mut before.audio_plugins);
+                        rewrite(&mut after.audio_plugins);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Patch {
     operations: Vec<PatchOperation>,

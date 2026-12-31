@@ -317,6 +317,14 @@ pub(crate) fn project_selection_settings(
                     .extra
                     .get("format")
                     .and_then(Value::as_str)
+                    .filter(|format| !format.is_empty())
+                    .or_else(|| {
+                        plugin
+                            .id
+                            .split(':')
+                            .next()
+                            .filter(|format| !format.is_empty())
+                    })
                     .unwrap_or_default()
                     .to_owned(),
                 enabled: plugin.enabled,

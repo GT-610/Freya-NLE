@@ -32,6 +32,8 @@ const MAX_COMPILED_EXPRESSIONS: usize = 1_000;
 const INSTRUCTION_BUDGET: i64 = 100_000;
 const MEMORY_CAP: usize = 16 * 1024 * 1024;
 const LOADER_INPUT_BUDGET: usize = 64 * 1024;
+const MAX_TEXT_SCRIPT_BLOCKS: usize = 4096;
+const MAX_TEXT_SCRIPT_OUTPUT_BYTES: usize = 1 << 20;
 
 thread_local! {
     static EVALUATOR: RefCell<Option<Evaluator>> = const { RefCell::new(None) };
@@ -108,26 +110,60 @@ pub(crate) fn expand_text_scripts(
         let mut output = String::with_capacity(content.len());
         let mut ran = false;
         let mut truncated = false;
+        let mut budget_exceeded = false;
+        let mut blocks = 0usize;
         let mut rest = content;
         while let Some(start) = rest.find("<?") {
+            if output.len().saturating_add(start) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                budget_exceeded = true;
+                break;
+            }
             output.push_str(&rest[..start]);
             let after = &rest[start + 2..];
             let Some(end) = after.find("?>") else {
+                if output.len().saturating_add(rest[start..].len()) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                    budget_exceeded = true;
+                    break;
+                }
                 output.push_str(&rest[start..]);
                 truncated = true;
                 break;
             };
             let block = &after[..end];
+            blocks += 1;
+            if blocks > MAX_TEXT_SCRIPT_BLOCKS {
+                budget_exceeded = true;
+                break;
+            }
             match vm.evaluate_block(block) {
                 Some(value) => {
                     ran = true;
+                    if output.len().saturating_add(value.len()) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                        budget_exceeded = true;
+                        break;
+                    }
                     output.push_str(&value);
                 }
-                None => output.push_str(&rest[start..start + 2 + end + 2]),
+                None => {
+                    let literal = &rest[start..start + 2 + end + 2];
+                    if output.len().saturating_add(literal.len()) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                        budget_exceeded = true;
+                        break;
+                    }
+                    output.push_str(literal);
+                }
             }
             rest = &after[end + 2..];
         }
+        if budget_exceeded {
+            // Preserve the authored text rather than returning a silently
+            // truncated script expansion.
+            return (content.to_owned(), None);
+        }
         if !truncated {
+            if output.len().saturating_add(rest.len()) > MAX_TEXT_SCRIPT_OUTPUT_BYTES {
+                return (content.to_owned(), None);
+            }
             output.push_str(rest);
         }
         // Only report a transform the script actually changed: a block that
@@ -153,6 +189,7 @@ struct TextScriptVm {
     /// closure alive for every later block on this thread.
     load: Value,
     load_ticket: HostRootTicket,
+    remaining: i64,
 }
 
 /// Runs one block in a fresh environment.
@@ -249,6 +286,7 @@ impl TextScriptVm {
             setfenv,
             load,
             load_ticket,
+            remaining: INSTRUCTION_BUDGET,
         }
     }
 
@@ -258,6 +296,8 @@ impl TextScriptVm {
     /// block is visible to the next, the way one script running per frame sees
     /// its own earlier statements.
     fn begin(&mut self, clock: &TextScriptClock) {
+        self.remaining = INSTRUCTION_BUDGET;
+        self.vm.set_instr_budget(Some(self.remaining));
         let _ = self.vm.set_global("time", clock.time);
         let _ = self.vm.set_global("totaltime", clock.total_time);
         let _ = self.vm.set_global("frame", i64::from(clock.frame));
@@ -321,6 +361,7 @@ impl TextScriptVm {
              obj.mes = mes",
             "=text-script-collector",
         );
+        self.remaining = self.vm.instr_budget_remaining().unwrap_or(0).max(0);
     }
 
     /// Runs one `<?...?>` block and returns what it printed.
@@ -344,22 +385,24 @@ impl TextScriptVm {
             .load(TEXT_SCRIPT_WRAPPER.as_bytes(), b"=text-script")
             .ok()?;
         let source = Value::Str(self.vm.intern_str(&script));
-        // The budget is per call, not per VM: this VM is reused for every text
-        // object on the thread, so without re-arming it the allowance would be
-        // spent by earlier scripts until a later one fails and stays literal.
-        self.vm.set_instr_budget(Some(INSTRUCTION_BUDGET));
-        let values = self
-            .vm
-            .call_value(
-                Value::Closure(wrapper),
-                &[
-                    self.setmetatable,
-                    self.setfenv,
-                    self.vm.read_host(self.load_ticket).unwrap_or(self.load),
-                    source,
-                ],
-            )
-            .ok()?;
+        if self.remaining <= 0 {
+            return None;
+        }
+        // One budget covers all blocks of one text object/frame. It is re-armed
+        // per object in begin(), not per block, so many small blocks cannot run
+        // an unbounded number of instructions.
+        self.vm.set_instr_budget(Some(self.remaining));
+        let result = self.vm.call_value(
+            Value::Closure(wrapper),
+            &[
+                self.setmetatable,
+                self.setfenv,
+                self.vm.read_host(self.load_ticket).unwrap_or(self.load),
+                source,
+            ],
+        );
+        self.remaining = self.vm.instr_budget_remaining().unwrap_or(0).max(0);
+        let values = result.ok()?;
         // The chunk always returns a string; a block that printed nothing
         // yields the empty string.
         Some(match values.first()? {
@@ -692,6 +735,32 @@ mod tests {
     /// The text of one expansion, which is what most tests care about.
     fn text(content: &str, clock: &TextScriptClock) -> String {
         expand_text_scripts(content, clock).0
+    }
+
+    #[test]
+    fn text_script_output_limit_checks_literal_suffixes_before_appending() {
+        let clock = clock(0.0, 1.0);
+        let suffix = "a".repeat(MAX_TEXT_SCRIPT_OUTPUT_BYTES);
+        let content = format!("<?=1?>{suffix}");
+        let (expanded, transform) = expand_text_scripts(&content, &clock);
+        assert_eq!(expanded, content);
+        assert!(transform.is_none());
+
+        let unterminated = format!("<?=1?>{suffix}<?unterminated");
+        let (expanded, _) = expand_text_scripts(&unterminated, &clock);
+        assert_eq!(expanded, unterminated);
+    }
+
+    #[test]
+    fn a_budget_exhausting_text_object_does_not_break_the_next_objects_mes() {
+        let clock = clock(1.0, 2.0);
+        let heavy = "<? while true do end ?>";
+        let (expanded, _) = expand_text_scripts(heavy, &clock);
+        assert_eq!(expanded, heavy);
+        assert_eq!(
+            text("before <? obj.mes('ok') ?> after", &clock),
+            "before ok after"
+        );
     }
 
     #[test]

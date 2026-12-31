@@ -21,6 +21,8 @@
 //! that table does not describe keeps its display name and imports as a placeholder.
 
 use std::collections::HashSet;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use super::aup_effects::{EFFECT_DEFINITIONS, EffectDefinition};
 use super::encoding::TextEncoding;
@@ -52,7 +54,18 @@ const OBJECT_CHAIN_GROUP: usize = 0x50;
 pub const MAX_PROJECT_BYTES: usize = 512 << 20;
 /// The largest number of objects one project may carry.
 pub const MAX_PROJECT_OBJECTS: usize = 100_000;
-
+/// Upper bound on extension strings materialized while converting one scene
+/// into the object-file model. Shared ext payloads parse without copying, but
+/// unknown-effect hex strings and inherited payloads are owned Strings in
+/// `ExoFilter`; charge the worst case (two hex characters per byte) before
+/// allocating them. Distinct payloads up to half this budget still convert.
+const MAX_MATERIALIZED_EXTENSION_BYTES: usize = 128 << 20;
+/// Upper bound on extension strings materialized while converting a whole
+/// project. The legacy parser accepted up to `MAX_PROJECT_BYTES` of inherited
+/// payload bytes, so allow the worst-case hex expansion of that same payload:
+/// two characters per byte. Scenes share this budget instead of each receiving
+/// an independent allowance.
+pub const MAX_PROJECT_MATERIALIZED_EXTENSION_BYTES: usize = MAX_PROJECT_BYTES.saturating_mul(2);
 /// Why a project file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AupError {
@@ -149,6 +162,27 @@ pub struct AupTrackbar {
     pub parameter: i32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AupExtension {
+    blob: Arc<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl AupExtension {
+    fn from_shared(blob: Arc<[u8]>, start: usize, end: usize) -> Self {
+        Self { blob, start, end }
+    }
+}
+
+impl Deref for AupExtension {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.blob[self.start..self.end]
+    }
+}
+
 /// One filter effect of an object.
 #[derive(Debug, Clone, Default)]
 pub struct AupFilter {
@@ -156,7 +190,7 @@ pub struct AupFilter {
     pub enabled: bool,
     pub trackbars: Vec<AupTrackbar>,
     pub checkboxes: Vec<i32>,
-    pub ext: Vec<u8>,
+    pub ext: AupExtension,
 }
 
 /// One timeline object.
@@ -282,7 +316,18 @@ impl AupProject {
     }
 
     /// Converts one scene into the object-file model the importer consumes.
-    pub fn to_exo_file(&self, scene_index: u32) -> ExoFile {
+    pub fn to_exo_file(&self, scene_index: u32) -> Result<ExoFile, AupError> {
+        let mut materialized_budget = MAX_MATERIALIZED_EXTENSION_BYTES;
+        self.to_exo_file_with_budget(scene_index, &mut materialized_budget)
+    }
+
+    /// Converts one scene while sharing the caller's materialized-extension
+    /// budget with any other scenes in the same project import.
+    pub fn to_exo_file_with_budget(
+        &self,
+        scene_index: u32,
+        materialized_budget: &mut usize,
+    ) -> Result<ExoFile, AupError> {
         let scene = self.scenes.iter().find(|scene| scene.index == scene_index);
         let width = scene
             .map(|scene| scene.width)
@@ -317,18 +362,23 @@ impl AupProject {
         } else {
             self.scene_objects(scene_index).collect()
         };
-        ExoFile {
+        let objects = objects
+            .iter()
+            .map(|object| self.to_exo_object(object, materialized_budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ExoFile {
             encoding: self.encoding,
             header,
-            objects: objects
-                .iter()
-                .map(|object| self.to_exo_object(object))
-                .collect(),
-        }
+            objects,
+        })
     }
 
     /// Converts one object record into the object-file model.
-    fn to_exo_object(&self, object: &AupObject) -> ExoObject {
+    fn to_exo_object(
+        &self,
+        object: &AupObject,
+        materialized_budget: &mut usize,
+    ) -> Result<ExoObject, AupError> {
         // ExEdit writes `overlay=1` for every media or media-filter object, whether or
         // not it is clipped. Clipping travels in its own `clipping` field, so the two
         // must not be folded together.
@@ -336,7 +386,12 @@ impl AupProject {
         let camera = (object.media() && !object.audio()
             || object.media_filter() && object.control())
         .then_some(object.camera());
-        ExoObject {
+        let filters = object
+            .filters
+            .iter()
+            .map(|filter| self.to_exo_filter(filter, materialized_budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ExoObject {
             start: object.start as i32 + 1,
             end: object.end as i32 + 1,
             layer: object.layer as i32 + 1,
@@ -346,27 +401,52 @@ impl AupProject {
             camera,
             audio: object.audio(),
             chain: object.chain,
-            filters: object
-                .filters
-                .iter()
-                .map(|filter| self.to_exo_filter(filter))
-                .collect(),
+            filters,
             extra: Vec::new(),
-        }
+        })
     }
 
     /// Converts one effect. The object-file names come from the effect definition table,
     /// because the project stores only slot numbers.
-    fn to_exo_filter(&self, filter: &AupFilter) -> ExoFilter {
-        let mut entries: Vec<(String, String)> = Vec::new();
+    fn to_exo_filter(
+        &self,
+        filter: &AupFilter,
+        materialized_budget: &mut usize,
+    ) -> Result<ExoFilter, AupError> {
         let Some(effect_type) = self.effect_types.get(filter.type_index) else {
-            return ExoFilter::new(entries);
+            return Ok(ExoFilter::new(Vec::new()));
         };
+        let definition = definition_for(filter.type_index, effect_type);
+        if !filter.ext.is_empty() {
+            let bytes_per_input = if definition.is_some_and(|definition| {
+                matches!(
+                    definition.name,
+                    "テキスト"
+                        | "図形"
+                        | "縁取り"
+                        | "アニメーション効果"
+                        | "カスタムオブジェクト"
+                        | "カメラ効果"
+                        | "シーンチェンジ"
+                )
+            }) {
+                // Decoded UTF-8 strings can grow to three bytes per input byte;
+                // hex-encoded payloads need two characters per byte.
+                3
+            } else {
+                2
+            };
+            let worst_case = filter.ext.len().saturating_mul(bytes_per_input);
+            if worst_case > *materialized_budget {
+                return Err(AupError::TooLarge);
+            }
+            *materialized_budget -= worst_case;
+        }
+        let mut entries: Vec<(String, String)> = Vec::new();
         entries.push(("_name".to_owned(), effect_type.name.clone()));
         if !filter.enabled {
             entries.push(("_disable".to_owned(), "1".to_owned()));
         }
-        let definition = definition_for(filter.type_index, effect_type);
         if definition.is_none() {
             // Keep the raw slots so a placeholder still carries the values it could not
             // name. The indexed keys deliberately cannot collide with a real parameter.
@@ -411,7 +491,7 @@ impl AupProject {
                 }
             }
         }
-        ExoFilter::new(entries)
+        Ok(ExoFilter::new(entries))
     }
 
     /// Formats one trackbar the way an object file stores it:
@@ -892,6 +972,9 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
         let width = u32::from_le_bytes(record[0x48..0x4c].try_into().expect("four bytes"));
         let height = u32::from_le_bytes(record[0x4c..0x50].try_into().expect("four bytes"));
         let length = u32::from_le_bytes(record[0x50..0x54].try_into().expect("four bytes"));
+        if width > i32::MAX as u32 || height > i32::MAX as u32 || length > i32::MAX as u32 {
+            return Err(AupError::TooLarge);
+        }
         raw.scenes
             .push((index, record[8..72].to_vec(), width, height, length));
     }
@@ -915,7 +998,6 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
     // A midpoint continuation stores no extended data, and ExEdit takes both the effect's
     // enabled state and its payload from the first object of the chain.
     let mut chain_head: Option<Vec<AupFilter>> = None;
-    let mut inherited_payload = 0usize;
     for _ in 0..object_count {
         let (mut object, chain_group) = read_object(&mut cursor, &raw, last_chain_group)?;
         if object.chain {
@@ -931,11 +1013,9 @@ fn read_timeline(data: &[u8], project: &mut AupProject) -> Result<(), AupError> 
                     // figure, media path). A drawing effect's blend mode is not copied:
                     // the reference export leaves a continuation's drawing at its default.
                     if payload_effect && filter.ext.is_empty() {
-                        inherited_payload = inherited_payload.saturating_add(head_filter.ext.len());
-                        if inherited_payload > MAX_PROJECT_BYTES {
-                            return Err(AupError::TooLarge);
-                        }
-                        filter.ext.clone_from(&head_filter.ext);
+                        // Reference-counted storage makes inheritance a pointer
+                        // clone instead of a second full copy of the payload.
+                        filter.ext = head_filter.ext.clone();
                     }
                 }
             }
@@ -1030,7 +1110,7 @@ fn read_object(
         u32::from_le_bytes(record[offset..offset + 4].try_into().expect("four bytes"))
     };
     let ext_size = field_u32(0xf4) as usize;
-    let ext = cursor.take(ext_size)?;
+    let ext: Arc<[u8]> = Arc::from(cursor.take(ext_size)?);
     let chain_group = field_u32(OBJECT_CHAIN_GROUP);
     let mut object = AupObject {
         start: field_u32(8),
@@ -1115,13 +1195,25 @@ fn read_object(
                 .checked_add(*effect_ext_size as usize)
                 .filter(|end| *end <= ext.len())
                 .ok_or(AupError::Corrupt)?;
-            filter.ext = ext[start_ext..end_ext].to_vec();
+            // Every effect in this object shares one allocation of the
+            // extension blob and keeps only its byte range. A repeated range
+            // cannot multiply memory twelvefold, while legitimate projects
+            // with more than 16 MiB of text/script payloads still parse.
+            filter.ext = AupExtension::from_shared(Arc::clone(&ext), start_ext, end_ext);
             ext_offset = ext_offset.max(end_ext);
         }
         object.filters.push(filter);
     }
     if ext_offset > ext_size {
         return Err(AupError::Corrupt);
+    }
+    let converted_limit = i32::MAX as u32 - 1;
+    if object.start > converted_limit
+        || object.end > converted_limit
+        || object.layer > converted_limit
+        || (object.group != 0 && object.group > i32::MAX as u32)
+    {
+        return Err(AupError::TooLarge);
     }
     Ok((object, chain_group))
 }
@@ -1384,7 +1476,7 @@ mod tests {
         assert_eq!(project.objects[0].start, 9);
         assert_eq!(project.objects[0].filters.len(), 2);
 
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert_eq!(exo.header.width, 1280);
         assert_eq!(exo.header.length, 120);
         assert_eq!(exo.objects.len(), 1);
@@ -1406,12 +1498,18 @@ mod tests {
         record[0x5c4..0x5c8].copy_from_slice(&1u32.to_le_bytes());
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(1);
+        let exo = project.to_exo_file(1).expect("convert scene");
         assert_eq!(exo.header.width, 400);
         assert_eq!(exo.header.height, 600);
         assert_eq!(exo.header.length, 60);
         assert_eq!(exo.objects.len(), 1);
-        assert!(project.to_exo_file(0).objects.is_empty());
+        assert!(
+            project
+                .to_exo_file(0)
+                .expect("convert scene")
+                .objects
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1425,7 +1523,7 @@ mod tests {
         let project = parse(&builder.file()).expect("parse");
         assert!(project.objects[0].clipping());
         assert!(project.objects[0].media_filter());
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert!(exo.objects[0].clipping);
         // ExEdit writes overlay=1 for a media-filter object whether or not it clips.
         assert!(exo.objects[0].overlay);
@@ -1453,7 +1551,7 @@ mod tests {
         let record = object_record(&[(text, 0), (script, 2096)], &ext);
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         let text = &exo.objects[0].filters[0];
         assert_eq!(text.value("soft"), Some("1"));
         assert_eq!(text.value("spacing_x"), Some("252"));
@@ -1476,7 +1574,7 @@ mod tests {
         let record = object_record(&[(effect, 0)], &[]);
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert_eq!(exo.objects[0].filters[0].display_name(), "プラグイン効果");
     }
 
@@ -1509,7 +1607,7 @@ mod tests {
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
         assert!(project.scenes.is_empty());
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         assert_eq!(exo.objects.len(), 1);
         assert_eq!(exo.header.width, 1280);
     }
@@ -1526,7 +1624,7 @@ mod tests {
         record[0x400..0x404].copy_from_slice(&0i32.to_le_bytes());
         builder.object(record);
         let project = parse(&builder.file()).expect("parse");
-        let exo = project.to_exo_file(0);
+        let exo = project.to_exo_file(0).expect("convert scene");
         let filter = &exo.objects[0].filters[0];
         assert_eq!(filter.value("ループ再生"), Some("1"));
         assert_eq!(filter.value("参照ファイル"), None);
@@ -1576,5 +1674,106 @@ mod tests {
         let project = parse(&builder.file()).expect("parse");
         assert!(!project.objects[0].chain);
         assert!(project.objects[1].chain);
+    }
+
+    #[test]
+    fn large_extension_payloads_share_storage_without_a_16_mib_project_cap() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        let unknown = builder.effect_type(0, 0, 1 << 20, "不明");
+        // Two effects referencing the same range share one allocation, while a
+        // project with more than 16 MiB of distinct payloads still parses.
+        builder.object(object_record(
+            &[(unknown, 0), (unknown, 0)],
+            &vec![1u8; 1 << 20],
+        ));
+        for _ in 0..16 {
+            builder.object(object_record(&[(unknown, 0)], &vec![0u8; 1 << 20]));
+        }
+        let project = parse(&builder.file()).expect("large project with valid payloads parses");
+        assert_eq!(project.objects.len(), 17);
+        let first = &project.objects[0];
+        assert!(Arc::ptr_eq(
+            &first.filters[0].ext.blob,
+            &first.filters[1].ext.blob
+        ));
+        assert_eq!(first.filters[0].ext.len(), 1 << 20);
+        assert_eq!(project.objects[16].filters[0].ext.len(), 1 << 20);
+    }
+
+    #[test]
+    fn inherited_unknown_payloads_are_bounded_during_conversion() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        let unknown = builder.effect_type(0, 0, 1 << 20, "不明");
+        let mut head = object_record(&[(unknown, 0)], &vec![1u8; 1 << 20]);
+        head[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+        builder.object(head);
+        for _ in 0..64 {
+            let mut continuation = object_record(&[(unknown, 0)], &[]);
+            continuation[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+            builder.object(continuation);
+        }
+        let project = parse(&builder.file()).expect("shared payloads parse");
+        assert!(
+            project
+                .objects
+                .iter()
+                .all(|object| { object.filters[0].ext.len() == 1 << 20 })
+        );
+        assert!(matches!(project.to_exo_file(0), Err(AupError::TooLarge)));
+    }
+
+    #[test]
+    fn scene_conversions_share_one_materialization_budget() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        builder.scene(1, 640, 480, 30);
+        let unknown = builder.effect_type(0, 0, 1 << 20, "不明");
+        for scene in [0u32, 1] {
+            let mut head = object_record(&[(unknown, 0)], &vec![1u8; 1 << 20]);
+            head[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+            head[0x5c4..0x5c8].copy_from_slice(&scene.to_le_bytes());
+            builder.object(head);
+            let mut continuation = object_record(&[(unknown, 0)], &[]);
+            continuation[0x50..0x54].copy_from_slice(&7u32.to_le_bytes());
+            continuation[0x5c4..0x5c8].copy_from_slice(&scene.to_le_bytes());
+            builder.object(continuation);
+        }
+        let project = parse(&builder.file()).expect("shared payloads parse");
+        // Each scene needs 4 MiB of hex materialization if measured alone.
+        let mut budget = 5 << 20;
+        project
+            .to_exo_file_with_budget(0, &mut budget)
+            .expect("first scene fits");
+        assert!(matches!(
+            project.to_exo_file_with_budget(1, &mut budget),
+            Err(AupError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn decoded_text_extensions_charge_their_utf8_expansion() {
+        let mut builder = Builder::new();
+        builder.scene(0, 640, 480, 30);
+        let figure = builder.effect_type(3, 2, 264, "図形");
+        builder.object(object_record(&[(figure, 0)], &vec![0xa6; 264]));
+        let project = parse(&builder.file()).expect("figure payload parses");
+        let mut budget = 528;
+        assert!(matches!(
+            project.to_exo_file_with_budget(0, &mut budget),
+            Err(AupError::TooLarge)
+        ));
+
+        let mut hex_builder = Builder::new();
+        hex_builder.scene(0, 640, 480, 30);
+        let unknown = hex_builder.effect_type(0, 0, 264, "不明");
+        hex_builder.object(object_record(&[(unknown, 0)], &vec![1u8; 264]));
+        let hex_project = parse(&hex_builder.file()).expect("hex payload parses");
+        let mut budget = 528;
+        hex_project
+            .to_exo_file_with_budget(0, &mut budget)
+            .expect("hex payload still uses the two-byte charge");
+        assert_eq!(budget, 0);
     }
 }

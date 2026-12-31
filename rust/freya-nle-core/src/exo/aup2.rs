@@ -29,6 +29,12 @@ pub const MAX_AUP2_BYTES: usize = 256 << 20;
 pub const MAX_AUP2_SECTIONS: usize = 200_000;
 /// The largest single line, which bounds one key or value.
 pub const MAX_AUP2_LINE_BYTES: usize = 1 << 20;
+/// Upper bound on key/value entries carried by one section.
+pub const MAX_AUP2_ENTRIES_PER_SECTION: usize = 4096;
+/// Upper bound on entries across the whole project. A long project with many
+/// thousands of objects/effects can carry hundreds of thousands of keys, while
+/// a million entries still bound the parser's worst-case allocation.
+pub const MAX_AUP2_TOTAL_ENTRIES: usize = 1_000_000;
 /// The largest number of effects attached to one object.
 pub const MAX_AUP2_EFFECTS: usize = 4096;
 
@@ -208,8 +214,6 @@ pub struct Aup2Project {
     pub extra: Vec<(String, Vec<Entry>)>,
 }
 
-impl Aup2Project {}
-
 /// Resolves the documented text escapes: `\\n` becomes a newline and `\\\\` a backslash.
 /// Everything else is kept literally, including a backslash before another character.
 pub fn unescape(value: &str) -> String {
@@ -298,6 +302,7 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
     // Objects may be written before or after their effects; collect effect sections keyed
     // by object id and attach them after every section is known.
     let mut objects: Vec<(u32, Aup2Object)> = Vec::new();
+    let mut object_ids = HashSet::new();
     let mut effects: Vec<(u32, Aup2Effect)> = Vec::new();
     for section in sections.drain(..) {
         let name = section.name.trim().to_owned();
@@ -314,6 +319,12 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
         {
             effects.push((object_id, effect_from(effect_id, section.entries)));
         } else if let Ok(object_id) = name.parse::<u32>() {
+            if !object_ids.insert(object_id) {
+                return Err(Aup2Error::Syntax {
+                    line: section.line,
+                    complaint: "two object sections share one id",
+                });
+            }
             objects.push((object_id, object_from(object_id, section.entries)));
         } else {
             project.extra.push((name, section.entries));
@@ -379,6 +390,17 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
                 complaint: "an object has no valid frame range",
             });
         }
+        let has_valid_layer = object
+            .entries
+            .iter()
+            .find(|(key, _)| key == "layer")
+            .is_some_and(|(_, value)| value.trim().parse::<i32>().is_ok_and(|layer| layer >= 0));
+        if !has_valid_layer {
+            return Err(Aup2Error::Syntax {
+                line: 0,
+                complaint: "an object has no valid layer",
+            });
+        }
     }
     Ok(project)
 }
@@ -386,6 +408,7 @@ pub fn parse(bytes: &[u8]) -> Result<Aup2Project, Aup2Error> {
 fn read_sections(text: &str) -> Result<Vec<Section>, Aup2Error> {
     let mut sections: Vec<Section> = Vec::new();
     let mut current: Option<Section> = None;
+    let mut total_entries = 0usize;
     for (index, raw) in text.split('\n').enumerate() {
         let line_number = index + 1;
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -438,7 +461,16 @@ fn read_sections(text: &str) -> Result<Vec<Section>, Aup2Error> {
         // A value is kept exactly as written: text items may carry meaningful leading or
         // trailing spaces, and the documented escape sequences are the only ones. Readers
         // that parse numbers or flags trim there instead.
+        if section.entries.len() >= MAX_AUP2_ENTRIES_PER_SECTION
+            || total_entries >= MAX_AUP2_TOTAL_ENTRIES
+        {
+            return Err(Aup2Error::Syntax {
+                line: line_number,
+                complaint: "the section has too many entries",
+            });
+        }
         section.entries.push((key, value.to_owned()));
+        total_entries += 1;
     }
     if let Some(section) = current {
         sections.push(section);
@@ -619,6 +651,27 @@ display.tempo.beat=3\r\ndisplay.tempo.offset=12.000000\r\n\
     #[test]
     fn duplicate_scene_indices_are_rejected() {
         let data = "[project]\n[scene.0]\nscene=0\n[scene.0]\nscene=0\n";
+        assert!(parse(data.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn duplicate_object_ids_and_missing_layers_are_rejected() {
+        let duplicate = "[project]\n[0]\nlayer=0\nframe=0,1\n[0]\nlayer=1\nframe=0,1\n";
+        assert!(parse(duplicate.as_bytes()).is_err());
+        let missing_layer = "[project]\n[0]\nframe=0,1\n";
+        assert!(parse(missing_layer.as_bytes()).is_err());
+        let invalid_layer = "[project]\n[0]\nlayer=abc\nframe=0,1\n";
+        assert!(parse(invalid_layer.as_bytes()).is_err());
+        let conflicting_layers = "[project]\n[0]\nlayer=-1\nlayer=0\nframe=0,1\n";
+        assert!(parse(conflicting_layers.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_section_entry_amplification() {
+        let mut data = String::from("[project]\n");
+        for index in 0..=MAX_AUP2_ENTRIES_PER_SECTION {
+            data.push_str(&format!("k{index}=v\n"));
+        }
         assert!(parse(data.as_bytes()).is_err());
     }
 

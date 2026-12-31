@@ -131,7 +131,13 @@ fn converted_scenes_match_the_reference_exports() {
                 continue;
             };
             compared += 1;
-            let ours = project.to_exo_file(scene.index);
+            let ours = match project.to_exo_file(scene.index) {
+                Ok(ours) => ours,
+                Err(error) => {
+                    problems.push(format!("{stem}/{position}: conversion failed: {error}"));
+                    continue;
+                }
+            };
             if ours.objects.len() != reference.objects.len() {
                 problems.push(format!(
                     "{stem}/{position}: {} objects, reference {}",

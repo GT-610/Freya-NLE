@@ -3867,36 +3867,66 @@ fn local_media_path(vm: &mut Vm, state: Gc<Table>, raw: &[u8]) -> Result<Option<
     let Ok(path) = std::str::from_utf8(raw) else {
         return Ok(None);
     };
-    if path.starts_with(['\\', '/']) && matches!(raw.get(1), Some(b'/' | b'\\'))
-        || path.contains(':') && !Path::new(path).is_absolute()
-    {
+    if unsafe_script_path(path) {
         return Ok(None);
     }
     charge_source(vm, 8192 + raw.len())?;
     Ok(resolve_module_path(vm, state, path))
 }
 
-/// Resolves a relative path against the module roots the state recorded at setup;
-/// native absolute paths must exist, and relative paths accept either separator.
-fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<String> {
-    if Path::new(path).is_absolute() {
-        if Path::new(path).is_file() {
-            return Some(path.to_owned());
-        }
-        // A classic script often appends a Windows suffix to script_path.
-        let normalized = path.replace('\\', "/");
-        return Path::new(&normalized).is_file().then_some(normalized);
+/// Rejects network paths, URI schemes and drive-relative Windows paths before
+/// any filesystem probe. Drive-absolute paths (C:\...) are allowed only if the
+/// caller later proves they live below a module root.
+fn unsafe_script_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return true;
     }
-    if path.starts_with('\\') || path.as_bytes().get(1) == Some(&b':') {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return true;
+    }
+    if let Some((prefix, rest)) = path.split_once(':') {
+        let drive = prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic();
+        if !drive || !rest.starts_with(['\\', '/']) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a path against the module roots recorded at setup. Both relative
+/// paths (with either separator) and script-root absolute paths must remain
+/// inside one of those roots after canonicalization.
+fn resolve_module_path(vm: &mut Vm, state: Gc<Table>, path: &str) -> Option<String> {
+    if unsafe_script_path(path) {
         return None;
     }
+    let roots = ["module_dir", "module_root"]
+        .into_iter()
+        .filter_map(|key| read_string(vm, state, key))
+        .filter_map(|root| Path::new(&root).canonicalize().ok())
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return None;
+    }
+    let inside = |candidate: &Path| {
+        let canonical = candidate.canonicalize().ok()?;
+        roots
+            .iter()
+            .any(|root| canonical.starts_with(root) && canonical.is_file())
+            .then(|| candidate.to_string_lossy().into_owned())
+    };
+    if Path::new(path).is_absolute() {
+        return inside(Path::new(path)).or_else(|| {
+            // A classic script sometimes appends a Windows suffix to script_path.
+            let normalized = path.replace('\\', "/");
+            inside(Path::new(&normalized))
+        });
+    }
     let relative = path.replace('\\', "/");
-    for key in ["module_dir", "module_root"] {
-        if let Some(root) = read_string(vm, state, key) {
-            let joined = Path::new(&root).join(&relative);
-            if joined.is_file() {
-                return Some(joined.to_string_lossy().into_owned());
-            }
+    for root in &roots {
+        if let Some(found) = inside(&root.join(&relative)) {
+            return Some(found);
         }
     }
     None
@@ -7294,6 +7324,20 @@ mod tests {
             evaluate("io.open(nil)"),
             Err(ScriptDrawError::Runtime(_))
         ));
+    }
+
+    #[test]
+    fn script_paths_reject_mixed_separator_unc_prefixes() {
+        for path in [
+            "\\\\server\\share\\image.png",
+            "//server/share/image.png",
+            "\\/server/share/image.png",
+            "/\\server/share/image.png",
+        ] {
+            assert!(unsafe_script_path(path), "{path}");
+        }
+        assert!(!unsafe_script_path("texture/dot.png"));
+        assert!(!unsafe_script_path("C:\\pack\\texture\\dot.png"));
     }
 
     #[test]

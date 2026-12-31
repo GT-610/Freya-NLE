@@ -236,6 +236,12 @@ pub(super) fn install_timeline_file_drop(
             extension == FRAGMENT_EXTENSION || extension == LEGACY_FRAGMENT_EXTENSION
         });
         let brings_a_report = is_fragment || extension.as_deref() == Some("exo");
+        if result.is_some() && is_fragment {
+            // A fragment's host-owned loader fields were stripped while parsing;
+            // restore them from the scanned catalog before the imported clip can
+            // reach playback or export.
+            lifecycle.hydrate_audio_plugins();
+        }
         match &load_error {
             Some(message) => show_error_dialog(message),
             // The file read fine and the workspace refused it — too few layers for a fragment,
@@ -456,6 +462,7 @@ pub(super) fn install_callbacks(
     let model = lifecycle_ui.model.clone();
     let settings = lifecycle_ui.settings.clone();
     let effect_catalog = lifecycle_ui.effect_catalog.clone();
+    let mod_host = lifecycle_ui.mod_host.clone();
     let WindowRefs {
         launcher,
         recovery,
@@ -1972,6 +1979,7 @@ pub(super) fn install_callbacks(
     });
     let permission_accept_window = plugin_permissions.as_weak();
     let permission_accept_settings = settings.clone();
+    let permission_accept_mod_host = mod_host.clone();
     plugin_permissions.on_accept(move || {
         let Some(window) = permission_accept_window.upgrade() else {
             return;
@@ -1982,12 +1990,16 @@ pub(super) fn install_callbacks(
             .filter(|row| row.granted)
             .map(|row| row.name.to_string())
             .collect::<Vec<_>>();
-        match save_plugin_permission_grants(
+        let saved = save_plugin_permission_grants(
             &mut permission_accept_settings.borrow_mut(),
             window.get_plugin_id().as_str(),
             &granted,
-        ) {
+        );
+        match saved {
             Ok(()) => {
+                permission_accept_mod_host
+                    .borrow_mut()
+                    .refresh_permissions(&permission_accept_settings.borrow());
                 let _ = window.hide();
             }
             Err(error) => show_error_dialog(&error),

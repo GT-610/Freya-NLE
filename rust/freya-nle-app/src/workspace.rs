@@ -196,6 +196,7 @@ pub struct WorkspaceModel {
     undo_group_start: Option<usize>,
     continuous_edit: Option<ContinuousEdit>,
     updating_continuous_edit: bool,
+    audio_plugin_hydration_deferred: bool,
     document_revision: u64,
     status: String,
     /// The same sentence as `status`, in every language the interface speaks, when
@@ -226,6 +227,7 @@ impl WorkspaceModel {
             undo_group_start: None,
             continuous_edit: None,
             updating_continuous_edit: false,
+            audio_plugin_hydration_deferred: false,
             document_revision: 0,
             status: ready.english().to_owned(),
             status_message: Some(ready),
@@ -775,14 +777,31 @@ impl WorkspaceModel {
     }
 
     pub fn hydrate_audio_plugins(&mut self, catalog: &AudioPluginCatalog) -> AudioPluginHydration {
-        let pending = catalog.pending_hydration_count(&self.project.document);
-        if pending > 0
-            && (!self.undo.is_empty() || !self.redo.is_empty() || self.continuous_edit.is_some())
-        {
+        let (pending, additions) = {
+            let mut plugins = self
+                .project
+                .document
+                .clips
+                .iter()
+                .flat_map(|clip| &clip.audio_plugins)
+                .collect::<Vec<_>>();
+            for transaction in self.undo.iter().chain(self.redo.iter()) {
+                plugins.extend(transaction.audio_plugin_documents());
+            }
+            for clip in &self.clip_clipboard {
+                plugins.extend(&clip.audio_plugins);
+            }
+            (
+                catalog.pending_hydration_count_for(plugins.iter().copied()),
+                catalog.additions_for(plugins.iter().copied()),
+            )
+        };
+        if pending > 0 && self.continuous_edit.is_some() {
+            self.audio_plugin_hydration_deferred = true;
             self.set_status(status_message!(
-                "Deferred restoring {pending} audio plugin(s) until the project is reopened",
-                "已推迟到重新打开项目时恢复 {pending} 个音频插件",
-                "オーディオプラグイン {pending} 件の復元はプロジェクトを開き直すまで延期しました"
+                "Restoring {pending} audio plugin(s) is waiting for the current edit to finish",
+                "正在等待当前编辑结束以恢复 {pending} 个音频插件",
+                "現在の編集が終了するとオーディオプラグイン {pending} 件を復元します"
             ));
             return AudioPluginHydration {
                 hydrated: 0,
@@ -790,27 +809,41 @@ impl WorkspaceModel {
                 errors: Vec::new(),
             };
         }
+        self.audio_plugin_hydration_deferred = false;
         let mut document = self.project.document.clone();
-        let result = catalog.hydrate_document(&mut document);
-        if result.hydrated == 0 {
-            return result;
-        }
-        let applied = self
-            .project
-            .state
-            .plan(TimelineCommand::ReplaceDocument { document })
-            .and_then(|transaction| self.project.state.apply(&transaction));
+        let result = catalog.hydrate_document_with(&mut document, &additions);
+        let applied = if result.hydrated == 0 {
+            Ok(())
+        } else {
+            self.project
+                .state
+                .plan(TimelineCommand::ReplaceDocument { document })
+                .and_then(|transaction| self.project.state.apply(&transaction))
+        };
         match applied {
             Ok(()) => {
-                self.project.refresh();
-                self.reconcile_after_edit();
-                self.document_revision = self.document_revision.wrapping_add(1);
-                self.set_status(status_message!(
-                    "Restored {} project audio plugin(s)",
-                    "已恢复 {} 个项目音频插件",
-                    "プロジェクトのオーディオプラグインを {} 件復元しました",
-                    result.hydrated
-                ));
+                // Hydration may finish after the user has already edited the
+                // project. Rewrite plugin metadata in history snapshots too so
+                // undo/redo keeps replaying with the restored loader identity.
+                for transaction in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+                    transaction.rewrite_audio_plugins(&mut |plugins| {
+                        catalog.hydrate_plugin_documents_with(plugins, &additions);
+                    });
+                }
+                for clip in &mut self.clip_clipboard {
+                    catalog.hydrate_plugin_documents_with(&mut clip.audio_plugins, &additions);
+                }
+                if result.hydrated > 0 {
+                    self.project.refresh();
+                    self.reconcile_after_edit();
+                    self.document_revision = self.document_revision.wrapping_add(1);
+                    self.set_status(status_message!(
+                        "Restored {} project audio plugin(s)",
+                        "已恢复 {} 个项目音频插件",
+                        "プロジェクトのオーディオプラグインを {} 件復元しました",
+                        result.hydrated
+                    ));
+                }
                 result
             }
             Err(error) => AudioPluginHydration {
@@ -819,6 +852,38 @@ impl WorkspaceModel {
                 errors: vec![error.to_string()],
             },
         }
+    }
+
+    /// Whether deferred plugin restoration is now unblocked because the open
+    /// edit ended (committed or cancelled). The catalog lives in the UI layer,
+    /// so the shell polls this after edit-ending operations and calls
+    /// [`Self::hydrate_audio_plugins`] with the scanned catalog.
+    pub fn audio_plugin_hydration_ready(&self) -> bool {
+        self.audio_plugin_hydration_deferred && self.continuous_edit.is_none()
+    }
+
+    pub fn audio_plugin_restoration_deferred(&self) -> bool {
+        self.audio_plugin_hydration_deferred
+    }
+
+    /// Enabled audio plugins that still lack loader metadata. While discovery
+    /// is running these are expected to restore; exporting now would encode
+    /// without their effects.
+    pub fn has_unrestored_audio_plugins(&self, scene_id: Option<i32>) -> bool {
+        self.project
+            .document
+            .clips
+            .iter()
+            .filter(|clip| scene_id.is_none_or(|scene| clip.scene_id == scene))
+            .flat_map(|clip| &clip.audio_plugins)
+            .any(|plugin| {
+                plugin.enabled
+                    && plugin
+                        .extra
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+            })
     }
 
     pub fn reorder_audio_plugins(&mut self, source: usize, target: usize) -> bool {
@@ -4323,6 +4388,19 @@ impl WorkspaceModel {
         clips: Vec<ClipDocument>,
         summary: String,
     ) -> Option<(i32, i32)> {
+        if let Some(locked) = clips
+            .iter()
+            .map(|clip| clip.layer)
+            .find(|layer| scene.locked_layers.contains(layer))
+        {
+            self.set_status(status_message!(
+                "Layer {} is locked",
+                "图层 {} 已锁定",
+                "レイヤー {} はロックされています",
+                locked + 1
+            ));
+            return None;
+        }
         let next_frame = clips
             .iter()
             .map(|clip| clip.start.saturating_add(clip.duration))
@@ -5959,17 +6037,6 @@ fn audio_plugin_preset_commands(
     Ok(commands)
 }
 
-fn effect_from_metadata(metadata: &EffectMetadata) -> EffectDocument {
-    EffectDocument {
-        id: metadata.id.clone(),
-        name: metadata.name.clone(),
-        enabled: true,
-        params: metadata.params.clone(),
-        keyframes: None,
-        extra: BTreeMap::new(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn object_clip_from_metadata(
     clip_id: i32,
@@ -5984,9 +6051,9 @@ fn object_clip_from_metadata(
 ) -> ClipDocument {
     let mut effects = transform
         .into_iter()
-        .map(effect_from_metadata)
+        .map(crate::exo_import::effect_from_metadata)
         .collect::<Vec<_>>();
-    let mut object_effect = effect_from_metadata(object);
+    let mut object_effect = crate::exo_import::effect_from_metadata(object);
     if let Some(target_scene_id) = target_scene_id {
         object_effect
             .params

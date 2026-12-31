@@ -139,7 +139,11 @@ pub(crate) fn normalize_metadata(input: &[u8]) -> Option<Map<String, Value>> {
         .and_then(Value::as_bool)
         .is_some_and(|builtin| builtin);
     let runtime = metadata.get("runtime").and_then(normalize_runtime);
-    if id.is_empty() || name.is_empty() || (!builtin && runtime.is_none()) {
+    if id.is_empty()
+        || !crate::preset::preset_name_is_safe(id)
+        || name.is_empty()
+        || (!builtin && runtime.is_none())
+    {
         return None;
     }
     let version = string(metadata.get("version"))?;

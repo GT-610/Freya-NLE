@@ -46,7 +46,6 @@ pub struct PackageOperationOutcome {
     pub errors: Vec<String>,
     pub reload_effect_catalog: bool,
     pub reload_script_plugins: bool,
-    pub self_update_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,9 +254,6 @@ enum PackageInstallOutcome {
         package_id: String,
         package_type: String,
     },
-    SelfUpdate {
-        version: String,
-    },
 }
 
 impl PackageManagerModel {
@@ -401,9 +397,6 @@ impl PackageManagerModel {
                             matches!(package_type.as_str(), "effect" | "object");
                         outcome.reload_script_plugins = package_type == "mod";
                     }
-                    Ok(PackageInstallOutcome::SelfUpdate { version }) => {
-                        outcome.self_update_version = Some(version);
-                    }
                     Err(error) => {
                         self.set_status(crate::status_message!(
                             "Installation failed",
@@ -458,9 +451,6 @@ impl PackageManagerModel {
                                 matches!(package_type.as_str(), "effect" | "object");
                             outcome.reload_script_plugins |= package_type == "mod";
                         }
-                        Ok(PackageInstallOutcome::SelfUpdate { version }) => {
-                            outcome.self_update_version = Some(version);
-                        }
                         Err(error) => outcome.errors.push(error),
                     }
                 }
@@ -500,17 +490,20 @@ impl PackageManagerModel {
             .find(package_id, source_repository)
             .ok_or_else(|| format!("Package not found: {package_id}"))?;
         if package_id == "org.aviqtl.app" {
-            let version = if requested_version.is_empty() {
-                text(catalog_entry.get("latest_version"))
-            } else {
-                requested_version.to_owned()
-            };
-            self.set_status(crate::status_message!(
-                "Freya NLE update available. Restart to apply.",
-                "Freya NLE 有可用更新。重启后生效。",
-                "Freya NLE の更新があります。再起動すると適用されます。"
+            return Err(
+                "Self-update is not supported in this build; download a release from the project page"
+                    .to_owned(),
+            );
+        }
+        let repository_url = text(catalog_entry.get("_primary_repo"));
+        if !self
+            .enabled_repositories()
+            .iter()
+            .any(|repository| text(repository.get("url")) == repository_url)
+        {
+            return Err(format!(
+                "Package repository is disabled or removed: {repository_url}"
             ));
-            return Ok(PackageInstallOutcome::SelfUpdate { version });
         }
         let catalog_type = text(catalog_entry.get("type"));
         if !package_type_is_installable(&catalog_type) {
@@ -713,6 +706,38 @@ impl PackageManagerModel {
                     .filter(|package| package_matches(package, &query)),
             );
         }
+        if section == PackageSection::Installed {
+            let present = packages
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<BTreeSet<_>>();
+            packages.extend(
+                self.installed
+                    .iter()
+                    .filter_map(|(id, value)| {
+                        let installed = value.as_object()?;
+                        let version = text(installed.get("version"));
+                        let package_type = text(installed.get("type"));
+                        if version.is_empty() || package_type.is_empty() || present.contains(id) {
+                            return None;
+                        }
+                        Some(PackageListItem {
+                            id: id.clone(),
+                            package_type,
+                            display_name: id.clone(),
+                            description: String::new(),
+                            author: String::new(),
+                            version: version.clone(),
+                            installed_version: version,
+                            latest_version: String::new(),
+                            source_repository: text(installed.get("installed_from_repo")),
+                            local_file_plugin: false,
+                            has_update: false,
+                        })
+                    })
+                    .filter(|package| package_matches(package, &query)),
+            );
+        }
         packages
     }
 
@@ -739,6 +764,15 @@ impl PackageManagerModel {
                 continue;
             };
             let repository_url = text(document.get("_repo_url"));
+            if !self.repositories.iter().any(|repository| {
+                repository
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                    && text(repository.get("url")) == repository_url
+            }) {
+                continue;
+            }
             let repository = Map::from_iter([("url".to_owned(), Value::String(repository_url))]);
             let packages = document
                 .get("packages")
@@ -825,7 +859,13 @@ impl PackageManagerModel {
             Value::Array(repositories.clone()),
         );
         settings.apply(replacement)?;
+        // A disabled or removed repository must not keep serving packages from
+        // its synchronized cache; an explicitly re-enabled one starts clean and
+        // is fetched again on the next Sync.
+        let _ = fs::remove_file(self.root.join(repository_cache_name(url)));
+        self.package_details.clear();
         self.repositories = repositories;
+        self.reload_cached_packages();
         Ok(true)
     }
 
@@ -1936,6 +1976,69 @@ fn aviqtl_effect(
         assert!(!secure_network_url("http://example.invalid/packages"));
         assert!(!secure_network_url("https://user@example.invalid/packages"));
         assert!(!secure_network_url("not a URL"));
+    }
+
+    #[test]
+    fn disabled_repositories_cannot_serve_cached_or_installed_packages() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path().join("repos");
+        fs::create_dir_all(&root).expect("root creates");
+        fs::write(
+            root.join(repository_cache_name("https://disabled.invalid")),
+            serde_json::to_vec(&json!({
+                "_repo_url": "https://disabled.invalid",
+                "packages": [{
+                    "id": "effect.disabled", "type": "effect", "version": "1.0.0",
+                    "display_name": {"en": "Disabled"}, "_primary_repo": "https://disabled.invalid",
+                    "metadata_url": "https://disabled.invalid/pkg.json"
+                }]
+            }))
+            .expect("cache serializes"),
+        )
+        .expect("cache writes");
+        fs::write(
+            root.join("installed.json"),
+            serde_json::to_vec(&json!({
+                "effect.disabled": {
+                    "version": "1.0.0",
+                    "type": "effect",
+                    "installed_from_repo": "https://disabled.invalid"
+                }
+            }))
+            .expect("installed state serializes"),
+        )
+        .expect("installed state writes");
+        let repositories = vec![json!({
+            "url": "https://disabled.invalid", "enabled": false, "priority": 1
+        })];
+        let mut model = PackageManagerModel::load_from(
+            root.clone(),
+            repositories,
+            "en".to_owned(),
+            "0.9.0".to_owned(),
+        );
+        assert!(model.packages(PackageSection::Effect, "").is_empty());
+        let installed = model.packages(PackageSection::Installed, "");
+        assert!(installed.iter().any(|package| {
+            package.id == "effect.disabled"
+                && package.installed_version == "1.0.0"
+                && package.can_remove()
+        }));
+        let client = FakeHttpClient {
+            responses: BTreeMap::new(),
+        };
+        let error = match model.install_package(
+            &client,
+            "effect.disabled",
+            "https://disabled.invalid",
+            "",
+            &mut |_, _| {},
+        ) {
+            Ok(_) => panic!("disabled repository must not install"),
+            Err(error) => error,
+        };
+        assert!(error.contains("not found") || error.contains("disabled"));
+        fs::remove_dir_all(root.parent().expect("root has parent")).expect("cleanup");
     }
 
     #[test]

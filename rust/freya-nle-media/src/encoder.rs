@@ -371,6 +371,14 @@ impl AudioEncoder {
         bitrate: usize,
         global_header: bool,
     ) -> Result<Self, EncodeError> {
+        // libopus accepts 8/12/16/24/48 kHz only. Opening with 44.1 kHz fails
+        // inside FFmpeg with an opaque error; reject the combination clearly
+        // before mutating the output container.
+        if codec.id() == codec::Id::OPUS
+            && !matches!(sample_rate, 8_000 | 12_000 | 16_000 | 24_000 | 48_000)
+        {
+            return Err(EncodeError::InvalidConfiguration);
+        }
         let sample_format = choose_sample_format(codec);
         let time_base = Rational(1, sample_rate as i32);
         let mut context = codec::Context::new_with_codec(untyped_codec)
@@ -392,7 +400,10 @@ impl AudioEncoder {
             stream.copy_parameters_from_context(&encoder);
             index
         };
-        let frame_size = encoder.frame_size().max(1_024) as usize;
+        let frame_size = match encoder.frame_size() {
+            size if size > 0 => size as usize,
+            _ => 1_024,
+        };
         let variable_frame_size = codec
             .capabilities()
             .contains(Capabilities::VARIABLE_FRAME_SIZE);
@@ -481,7 +492,7 @@ impl AudioEncoder {
             .expect("audio stream remains present")
             .time_base();
         let mut packet = Packet::empty();
-        while self.encoder.receive_packet(&mut packet).is_ok() {
+        while receive_packet_succeeded(self.encoder.receive_packet(&mut packet))? {
             packet.set_stream(self.stream);
             packet.rescale_ts(self.time_base, output_time_base);
             packet.write_interleaved(output)?;
@@ -560,12 +571,24 @@ fn drain_video_packets(
         .expect("video stream remains present")
         .time_base();
     let mut packet = Packet::empty();
-    while encoder.receive_packet(&mut packet).is_ok() {
+    while receive_packet_succeeded(encoder.receive_packet(&mut packet))? {
         packet.set_stream(stream_index);
         packet.rescale_ts(input_time_base, output_time_base);
         packet.write_interleaved(output)?;
     }
     Ok(())
+}
+
+/// `receive_packet` returns EAGAIN when no packet is currently ready and EOF
+/// when the encoder is drained. Any other error is a real encoder failure and
+/// must not be mistaken for normal completion.
+fn receive_packet_succeeded(result: Result<(), ffmpeg::Error>) -> Result<bool, EncodeError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(ffmpeg::Error::Eof) => Ok(false),
+        Err(ffmpeg::Error::Other { errno }) if errno == libc::EAGAIN => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +598,7 @@ mod tests {
     #[test]
     fn saves_png_and_quality_controlled_jpeg_frames() {
         let frame = VideoFrame {
+            revision: crate::next_frame_revision(),
             width: 2,
             height: 2,
             rgba: vec![
@@ -603,6 +627,7 @@ mod tests {
         let error = save_still_image(
             &path,
             &VideoFrame {
+                revision: crate::next_frame_revision(),
                 width: 2,
                 height: 2,
                 rgba: vec![0; 3],
@@ -613,6 +638,24 @@ mod tests {
         )
         .expect_err("short buffer is rejected");
         assert!(matches!(error, EncodeError::InvalidFrame));
+    }
+
+    #[test]
+    fn receive_packet_treats_ffmpeg_eagain_as_normal_drain_completion() {
+        assert!(receive_packet_succeeded(Ok(())).expect("packet"));
+        assert!(!receive_packet_succeeded(Err(ffmpeg::Error::Eof)).expect("eof"));
+        assert!(
+            !receive_packet_succeeded(Err(ffmpeg::Error::Other {
+                errno: libc::EAGAIN
+            }))
+            .expect("eagain")
+        );
+        assert!(
+            receive_packet_succeeded(Err(ffmpeg::Error::Other {
+                errno: libc::EINVAL
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -648,6 +691,7 @@ mod tests {
             encoder
                 .push_frame(
                     &VideoFrame {
+                        revision: crate::next_frame_revision(),
                         width: 64,
                         height: 64,
                         rgba: [color, 40, 180, 255].repeat(64 * 64),
@@ -696,6 +740,7 @@ mod tests {
             encoder
                 .push_frame(
                     &VideoFrame {
+                        revision: crate::next_frame_revision(),
                         width: 64,
                         height: 64,
                         rgba: [40, 160, 200, 255].repeat(64 * 64),
@@ -757,6 +802,7 @@ mod tests {
                 encoder
                     .push_frame(
                         &VideoFrame {
+                            revision: crate::next_frame_revision(),
                             width: 64,
                             height: 64,
                             rgba: [color, 40, 180, 255].repeat(64 * 64),

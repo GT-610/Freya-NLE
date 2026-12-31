@@ -655,6 +655,7 @@ fn push_command(command: ScriptHostCommand) {
 /// site so every append path shares them.
 const MAX_DISPATCH_COMMANDS: usize = 4096;
 const MAX_DISPATCH_DIAGNOSTICS: usize = 1024;
+const MAX_PLUGIN_SETTINGS: usize = MAX_DISPATCH_COMMANDS;
 
 fn push_diagnostic(message: String) {
     ACTIVE_CONTEXT.with(|active| {
@@ -942,8 +943,16 @@ fn api_settings_set(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, L
     require_permission(vm, "settings_set")?;
     let key = string_arg(vm, function, arguments, 0)?;
     let value = string_arg(vm, function, arguments, 1)?;
-    ACTIVE_CONTEXT.with(|active| {
+    let accepted = ACTIVE_CONTEXT.with(|active| {
         if let Some(context) = active.borrow_mut().as_mut() {
+            if context.execution.commands.len() >= MAX_DISPATCH_COMMANDS {
+                return false;
+            }
+            if !context.snapshot.plugin_settings.contains_key(&key)
+                && context.snapshot.plugin_settings.len() >= MAX_PLUGIN_SETTINGS
+            {
+                return false;
+            }
             context
                 .snapshot
                 .plugin_settings
@@ -952,8 +961,13 @@ fn api_settings_set(vm: &mut Vm, function: u32, arguments: u32) -> Result<u32, L
                 .execution
                 .commands
                 .push(ScriptHostCommand::SettingsSet { key, value });
+            return true;
         }
+        false
     });
+    if !accepted {
+        return Err(host_error(vm, "script settings command limit exceeded"));
+    }
     Ok(0)
 }
 

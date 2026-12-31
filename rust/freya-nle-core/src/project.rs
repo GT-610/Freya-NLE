@@ -26,6 +26,21 @@ pub const MAX_MARK_NOTE_CHARS: usize = 512;
 pub const MAX_SCENE_LABEL_CHARS: usize = 64;
 /// Longest name a layer setting may carry, counted the same way.
 pub const MAX_LAYER_NAME_CHARS: usize = 64;
+/// Plugin loader fields owned by the host's scanned catalog. Projects,
+/// fragments, history snapshots and hydration must all treat these as
+/// untrusted input and restore them only from a discovery result.
+pub const HOST_OWNED_AUDIO_PLUGIN_KEYS: [&str; 10] = [
+    "hostBackend",
+    "path",
+    "format",
+    "nativeId",
+    "label",
+    "uniqueId",
+    "index",
+    "carlaNativeLibrary",
+    "carlaHostLibrary",
+    "carlaResourceDir",
+];
 /// Largest per-layer coordinate offset, in pixels. AviUtl2's layer settings are
 /// free numeric fields; the bound only keeps a malformed document from
 /// producing coordinates a float cannot render.
@@ -612,6 +627,15 @@ fn normalize_audio_plugins(value: Option<&Value>) -> Value {
                     Value::Object(object(plugin.get("keyframes"))),
                 );
             }
+            // Plugin loader metadata is host-owned, not project-owned. A project
+            // may remember which plugin it used, but the native library path,
+            // backend and identifiers are restored from the installed plugin
+            // catalog during hydration. Leaving serialized values here would
+            // let an untrusted project point the audio host at an arbitrary
+            // local library when the project is opened or played.
+            for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
+                plugin.remove(key);
+            }
             Some(Value::Object(plugin))
         })
         .collect();
@@ -995,6 +1019,32 @@ mod tests {
             1
         );
         assert_eq!(normalized["clips"][0]["effects"][0]["id"], "camera_control");
+    }
+
+    #[test]
+    fn audio_plugin_documents_drop_project_supplied_loader_identity() {
+        let normalized = normalize(
+            r#"{
+                "version": 3,
+                "clips": [{"id": 8, "type": "audio", "audioPlugins": [{
+                    "id": "CLAP:fixture:0", "enabled": true, "params": {"0": 0.5},
+                    "path": "/tmp/attacker.clap", "hostBackend": "carla",
+                    "format": "CLAP", "nativeId": "fixture",
+                    "carlaHostLibrary": "/tmp/attacker.so"
+                }]}]
+            }"#,
+        );
+        let plugin = &normalized["clips"][0]["audioPlugins"][0];
+        assert_eq!(plugin["id"], "CLAP:fixture:0");
+        for key in [
+            "path",
+            "hostBackend",
+            "format",
+            "nativeId",
+            "carlaHostLibrary",
+        ] {
+            assert!(plugin.get(key).is_none(), "{key} must not round-trip");
+        }
     }
 
     #[test]

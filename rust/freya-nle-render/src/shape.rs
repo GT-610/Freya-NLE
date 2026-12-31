@@ -83,6 +83,7 @@ pub fn rasterize_shape(
         }
     }
     Ok(VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width,
         height,
         rgba: straight_alpha_rgba(pixmap.data()),

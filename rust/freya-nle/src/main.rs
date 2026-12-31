@@ -429,6 +429,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings: settings.clone(),
         effect_catalog: effect_catalog.clone(),
         audio_plugin_catalog: audio_plugin_catalog.clone(),
+        mod_host: mod_host.clone(),
         quit_confirmed: Cell::new(false),
     });
     lifecycle_ui.sync_live_settings();
@@ -539,6 +540,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         export_codecs.clone(),
         export_planner.clone(),
         export_batch.clone(),
+        audio_plugin_discovery.clone(),
     );
 
     {
@@ -715,11 +717,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if !outcome.errors.is_empty() {
                             window.set_error_message(SharedString::from(outcome.errors.join("\n")));
                         }
-                        if let Some(version) = outcome.self_update_version {
-                            window.set_update_message(SharedString::from(format!(
-                                "Freya NLE {version} is available. Restart to apply the update."
-                            )));
-                        }
                         sync_package_manager(&window, &animation_package_model.borrow());
                     }
                 }
@@ -757,7 +754,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if hydration.deferred > 0 {
                     status.push_str(&format!(
-                        " · deferred {} project plugin(s) to preserve undo",
+                        " · waiting for the current edit to finish to restore {} project plugin(s)",
                         hydration.deferred
                     ));
                 }
@@ -793,6 +790,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             _ => {}
+        }
+        let deferred_hydration = {
+            let catalog = animation_audio_catalog.borrow();
+            animation_model
+                .borrow_mut()
+                .retry_deferred_audio_plugin_hydration(&catalog)
+        };
+        if let Some(hydration) = deferred_hydration {
+            let mut status_parts = Vec::new();
+            if hydration.hydrated > 0 {
+                status_parts.push(format!("restored {} project plugin(s)", hydration.hydrated));
+                log::info!(
+                    target: "plugin",
+                    "Restored {} deferred audio plugin(s)",
+                    hydration.hydrated
+                );
+            }
+            if hydration.deferred > 0 {
+                status_parts.push(format!(
+                    "waiting for the current edit to finish to restore {} project plugin(s)",
+                    hydration.deferred
+                ));
+            }
+            if !hydration.errors.is_empty() {
+                status_parts.push(format!(
+                    "{} project plugin(s) unavailable",
+                    hydration.errors.len()
+                ));
+            }
+            let status = if status_parts.is_empty() {
+                "Audio plugins · ready".to_owned()
+            } else {
+                format!("Audio plugins · {}", status_parts.join(" · "))
+            };
+            for error in &hydration.errors {
+                log::warn!(target: "plugin", "Audio plugin restore warning: {error}");
+            }
+            if let Some(window) = animation_settings.upgrade() {
+                window.set_plugin_scan_status(SharedString::from(status));
+                if hydration.hydrated > 0 {
+                    let effect_catalog = animation_effect_catalog.borrow();
+                    sync_object_settings(&window, &animation_model.borrow(), &effect_catalog);
+                }
+            }
         }
         {
             let defaults = project_defaults(&animation_mod_settings.borrow());

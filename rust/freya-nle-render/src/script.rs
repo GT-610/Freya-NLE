@@ -21,11 +21,12 @@ use freya_nle_core::exo::{
     ScriptQuad, ScriptResource, ScriptTextMeasure, ScriptTransform,
 };
 use freya_nle_media::VideoFrame;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::f32::consts::PI;
 use std::fmt::{Display, Formatter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, Paint, PathBuilder, Pattern, Pixmap, Point, Rect,
@@ -156,6 +157,7 @@ impl<'a> ScriptFrameBuffer<'a> {
             .ok_or(ScriptRasterError::BufferBudget)?;
         let overlay = self.overlay.get_or_insert_with(|| {
             Arc::new(VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: canvas.width(),
                 height: canvas.height(),
                 rgba: vec![0; bytes],
@@ -628,9 +630,18 @@ fn resource_pixmap(
         // A path-only plan can still reference an absent optional asset. A
         // present but undecodable image must not silently become transparent.
         ScriptResource::Image { path } if !Path::new(path.as_ref()).is_file() => Ok(None),
-        ScriptResource::Image { path } => freya_nle_media::decode_image(Path::new(path.as_ref()))
-            .map_err(|_| ScriptRasterError::ImageDecode(path.to_string()))
-            .and_then(|frame| text_pixmap(&frame, available).map(Some)),
+        ScriptResource::Image { path } => cached_script_image(Path::new(path.as_ref()))
+            .ok_or_else(|| ScriptRasterError::ImageDecode(path.to_string()))
+            .and_then(|pixels| {
+                let size = tiny_skia::IntSize::from_wh(pixels.width as u32, pixels.height as u32)
+                    .ok_or(ScriptRasterError::InvalidDimensions)?;
+                if pixels.rgba.len() > available {
+                    return Err(ScriptRasterError::BufferBudget);
+                }
+                Pixmap::from_vec(premultiplied_rgba(&pixels.rgba), size)
+                    .map(Some)
+                    .ok_or(ScriptRasterError::InvalidDimensions)
+            }),
         _ => {
             let draw = ScriptDraw {
                 after_effect: 0,
@@ -653,6 +664,84 @@ fn resource_pixmap(
 }
 
 fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels> {
+    cached_script_image(path).map(|pixels| (*pixels).clone())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScriptFileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn script_file_stamp(path: &Path) -> Option<ScriptFileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    Some(ScriptFileStamp {
+        len: metadata.len(),
+        modified,
+    })
+}
+
+thread_local! {
+    /// Decoded script images are reused across frames. The old path decoded
+    /// the same PNG again for every animation frame and every pixel retry.
+    static SCRIPT_IMAGE_CACHE: RefCell<HashMap<PathBuf, (ScriptFileStamp, Arc<ScriptPixels>)>> =
+        RefCell::new(HashMap::new());
+    static SCRIPT_AUDIO_DECODERS: RefCell<HashMap<PathBuf, (ScriptFileStamp, freya_nle_media::AudioDecoder)>> =
+        RefCell::new(HashMap::new());
+    static SCRIPT_MOVIE_DECODERS: RefCell<HashMap<PathBuf, (ScriptFileStamp, freya_nle_media::VideoDecoder)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_script_image(path: &Path) -> Option<Arc<ScriptPixels>> {
+    const MAX_SCRIPT_IMAGE_CACHE: usize = 16;
+    const MAX_SCRIPT_IMAGE_CACHE_BYTES: usize = 64 << 20;
+    let stamp = script_file_stamp(path);
+    let key = path.to_path_buf();
+    if let Some(stamp) = stamp
+        && let Some(pixels) = SCRIPT_IMAGE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .get(&key)
+                .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                .map(|(_, pixels)| Arc::clone(pixels))
+        })
+    {
+        return Some(pixels);
+    }
+    let pixels = Arc::new(decode_script_image_uncached(path)?);
+    if let Some(stamp) = stamp {
+        SCRIPT_IMAGE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.remove(&key);
+            let image_bytes = pixels.rgba.len();
+            let mut retained_bytes = cache
+                .values()
+                .map(|(_, pixels)| pixels.rgba.len())
+                .sum::<usize>();
+            if image_bytes > MAX_SCRIPT_IMAGE_CACHE_BYTES {
+                return;
+            }
+            while !cache.is_empty()
+                && (cache.len() >= MAX_SCRIPT_IMAGE_CACHE
+                    || retained_bytes.saturating_add(image_bytes) > MAX_SCRIPT_IMAGE_CACHE_BYTES)
+            {
+                let Some(oldest) = cache.keys().next().cloned() else {
+                    break;
+                };
+                if let Some((_, removed)) = cache.remove(&oldest) {
+                    retained_bytes = retained_bytes.saturating_sub(removed.rgba.len());
+                }
+            }
+            if retained_bytes.saturating_add(image_bytes) <= MAX_SCRIPT_IMAGE_CACHE_BYTES {
+                cache.insert(key, (stamp, Arc::clone(&pixels)));
+            }
+        });
+    }
+    Some(pixels)
+}
+
+fn decode_script_image_uncached(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels> {
     let frame = freya_nle_media::decode_image(path).ok()?;
     Some(freya_nle_core::exo::ScriptPixels {
         width: i64::from(frame.width),
@@ -662,7 +751,35 @@ fn decode_script_image(path: &Path) -> Option<freya_nle_core::exo::ScriptPixels>
 }
 
 fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio> {
-    let mut decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
+    let Some(stamp) = script_file_stamp(path) else {
+        let mut decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
+        return decode_script_audio_window(&mut decoder, frame, fps);
+    };
+    SCRIPT_AUDIO_DECODERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache
+            .get(path)
+            .is_some_and(|(cached_stamp, _)| *cached_stamp != stamp)
+        {
+            cache.remove(path);
+        }
+        if !cache.contains_key(path) {
+            if cache.len() >= 8 {
+                cache.clear();
+            }
+            let decoder = freya_nle_media::AudioDecoder::open_local_native(path).ok()?;
+            cache.insert(path.to_path_buf(), (stamp, decoder));
+        }
+        let decoder = &mut cache.get_mut(path)?.1;
+        decode_script_audio_window(decoder, frame, fps)
+    })
+}
+
+fn decode_script_audio_window(
+    decoder: &mut freya_nle_media::AudioDecoder,
+    frame: i32,
+    fps: f64,
+) -> Option<ScriptAudio> {
     let rate = decoder.sample_rate();
     let (start, count) = ScriptAudio::sample_window(frame, fps, rate)?;
     let mut block = decoder.decode_window(start, count).ok()?;
@@ -677,7 +794,35 @@ fn decode_script_audio(path: &Path, frame: i32, fps: f64) -> Option<ScriptAudio>
 }
 
 fn decode_script_movie(path: &Path, time: f64, alpha: bool) -> Option<ScriptMovie> {
-    let mut decoder = freya_nle_media::VideoDecoder::open_local(path).ok()?;
+    let Some(stamp) = script_file_stamp(path) else {
+        let mut decoder = freya_nle_media::VideoDecoder::open_local(path).ok()?;
+        return decode_script_movie_frame(&mut decoder, time, alpha);
+    };
+    SCRIPT_MOVIE_DECODERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache
+            .get(path)
+            .is_some_and(|(cached_stamp, _)| *cached_stamp != stamp)
+        {
+            cache.remove(path);
+        }
+        if !cache.contains_key(path) {
+            if cache.len() >= 4 {
+                cache.clear();
+            }
+            let decoder = freya_nle_media::VideoDecoder::open_local(path).ok()?;
+            cache.insert(path.to_path_buf(), (stamp, decoder));
+        }
+        let decoder = &mut cache.get_mut(path)?.1;
+        decode_script_movie_frame(decoder, time, alpha)
+    })
+}
+
+fn decode_script_movie_frame(
+    decoder: &mut freya_nle_media::VideoDecoder,
+    time: f64,
+    alpha: bool,
+) -> Option<ScriptMovie> {
     let (width, height) = decoder.dimensions();
     let bytes = usize::try_from(width)
         .ok()?
@@ -974,6 +1119,7 @@ fn rasterize_with_frame(
         frame,
     )?;
     Ok(VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: screen.0,
         height: screen.1,
         rgba: straight_alpha_rgba(rendered.canvas.data()),

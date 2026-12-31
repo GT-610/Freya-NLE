@@ -848,8 +848,8 @@ caught up with AviUtl2's everyday capabilities.
   in the timeline, the launcher lists recent projects, scene boundaries are drawn
   as grid lines, and audio monitoring shows waveform feedback
 - Startup lists the graphics adapters it found and refuses a CPU-only adapter with
-  an explanation instead of crashing; the standalone `no-gpu-probes` crates keep
-  the measurements that decision rests on
+  an explanation instead of crashing; the standalone `no-gpu-probes` crates used
+  for those measurements were later retired after the decision was recorded
 - `--validate-gpu` renders a fixed number of frames, reports which backend ran,
   and fails on a recorded wgpu error, so a packaged build can be smoke tested
   without a person at the keyboard

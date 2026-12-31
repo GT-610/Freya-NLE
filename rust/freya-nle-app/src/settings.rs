@@ -137,6 +137,30 @@ fn legacy_application_data_root() -> PathBuf {
     platform_data_root(LEGACY_APPLICATION_DIRECTORY)
 }
 
+/// Last-resort data root when the platform user directory cannot be found.
+///
+/// A fixed shared path under `/tmp` lets another local user create the
+/// directory first and supply settings or auto-loaded Lua plugins. Keep the
+/// fallback private to this process instead: a securely created random
+/// directory per run, with owner-only permissions on Unix.
+fn private_fallback_data_root() -> &'static Path {
+    use std::sync::OnceLock;
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let path = tempfile::Builder::new()
+            .prefix("freya-nle-user-")
+            .tempdir()
+            .expect("create private application data directory")
+            .keep();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        }
+        path
+    })
+}
+
 fn platform_data_root(directory: &str) -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
@@ -161,7 +185,7 @@ fn platform_data_root(directory: &str) -> PathBuf {
                 .join(directory);
         }
     }
-    std::env::temp_dir().join(directory)
+    private_fallback_data_root().join(directory)
 }
 
 /// Carries settings and recovery snapshots over from the directory the
@@ -318,8 +342,6 @@ fn platform_default_settings() -> Map<String, Value> {
         ),
         ("SFZ", &["SFZ_PATH"][..], &["/usr/share/sounds/sfz"][..]),
         ("JSFX", &[][..], &[][..]),
-        ("Effects", &["AVIQTL_EFFECTS_PATH"][..], &[][..]),
-        ("Objects", &["AVIQTL_OBJECTS_PATH"][..], &[][..]),
     ] {
         settings.insert(
             format!("pluginPaths{format}"),

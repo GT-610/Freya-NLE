@@ -66,6 +66,7 @@ pub fn rasterize_procedural_object(
         ProceduralObjectRenderPlan::LensFlare(plan) => rasterize_lens_flare(plan)?,
     };
     Ok(VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: pixmap.width(),
         height: pixmap.height(),
         rgba: straight_alpha_rgba(pixmap.data()),

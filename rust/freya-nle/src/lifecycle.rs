@@ -29,6 +29,7 @@ use freya_nle_app::audio_plugin::AudioPluginCatalog;
 use freya_nle_app::backup::BackupProject;
 use freya_nle_app::effect_catalog::EffectCatalog;
 use freya_nle_app::fragment::FRAGMENT_EXTENSION;
+use freya_nle_app::mod_host::ModHost;
 use freya_nle_app::settings::SettingsStore;
 use freya_nle_app::{ApplicationModel, LifecycleStep, WorkspaceModel};
 use slint::winit_030::WinitWindowAccessor;
@@ -70,6 +71,7 @@ pub(super) struct LifecycleUi {
     pub(super) settings: Rc<RefCell<SettingsStore>>,
     pub(super) effect_catalog: Rc<RefCell<EffectCatalog>>,
     pub(super) audio_plugin_catalog: Rc<RefCell<AudioPluginCatalog>>,
+    pub(super) mod_host: Rc<RefCell<ModHost>>,
     pub(super) quit_confirmed: Cell<bool>,
 }
 
@@ -1003,6 +1005,7 @@ impl LifecycleUi {
             workspace.append_fragment(&fragment, freya_nle_app::MAX_TIMELINE_LAYERS)
         };
         if imported.is_some() {
+            self.hydrate_audio_plugins();
             self.report_fragment();
             self.sync();
             if let Some(timeline) = self.timeline.upgrade() {
@@ -1269,7 +1272,7 @@ impl LifecycleUi {
         if result.deferred > 0 {
             log::info!(
                 target: "plugin",
-                "Audio plugin restore deferred for {} plugin(s) to preserve undo history",
+                "Audio plugin restore waiting for the current edit to finish for {} plugin(s)",
                 result.deferred
             );
         }

@@ -196,11 +196,20 @@ struct ActiveExport {
     next_frame: i32,
     ready_for_frame: bool,
     awaiting_decode: bool,
+    pending_readback: Option<PendingExportFrame>,
     pending_audio: Option<Vec<TimelineAudioSource>>,
     commands: Sender<WorkerCommand>,
     events: Receiver<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
     failure_override: Option<String>,
+}
+
+struct PendingExportFrame {
+    timeline_frame: i32,
+    width: u32,
+    height: u32,
+    timestamp_seconds: f64,
+    audio_sources: Vec<TimelineAudioSource>,
 }
 
 pub struct ExportManager {
@@ -255,6 +264,7 @@ impl ExportManager {
             next_frame: job.start_frame(),
             ready_for_frame: true,
             awaiting_decode: false,
+            pending_readback: None,
             pending_audio: None,
             commands: command_sender,
             events: event_receiver,
@@ -316,6 +326,7 @@ impl ExportManager {
             active.pending_audio = None;
             let _ = active.commands.send(WorkerCommand::Cancel);
         }
+        self.preview.discard_pending_readback();
     }
 
     pub fn cancel(&mut self) {
@@ -325,10 +336,12 @@ impl ExportManager {
             active.pending_audio = None;
             let _ = active.commands.send(WorkerCommand::Cancel);
         }
+        self.preview.discard_pending_readback();
     }
 
     pub fn poll(&mut self) -> Vec<ExportEvent> {
         self.poll_decoded_frame();
+        self.poll_pending_readback();
         self.poll_worker_events()
     }
 
@@ -360,29 +373,58 @@ impl ExportManager {
             ExportJob::Video { fps, .. } => f64::from(active.next_frame) / fps.max(1.0),
             ExportJob::ImageSequence { .. } => 0.0,
         };
-        match self.preview.read_rgba() {
-            Ok(rgba) => {
+        if let Err(error) = self.preview.begin_read_rgba() {
+            active.failure_override = Some(format!("Frame grab error: {error}"));
+            active.awaiting_decode = false;
+            active.ready_for_frame = false;
+            let _ = active.commands.send(WorkerCommand::Cancel);
+            return;
+        }
+        active.pending_readback = Some(PendingExportFrame {
+            timeline_frame: active.next_frame,
+            width: batch.scene.width.max(1),
+            height: batch.scene.height.max(1),
+            timestamp_seconds,
+            audio_sources,
+        });
+        active.awaiting_decode = false;
+        active.ready_for_frame = false;
+    }
+
+    fn poll_pending_readback(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.pending_readback.is_none() {
+            return;
+        }
+        match self.preview.poll_read_rgba() {
+            Ok(None) => {}
+            Ok(Some(rgba)) => {
+                let Some(pending) = active.pending_readback.take() else {
+                    return;
+                };
                 let frame = VideoFrame {
-                    width: batch.scene.width.max(1),
-                    height: batch.scene.height.max(1),
+                    revision: freya_nle_media::next_frame_revision(),
+                    width: pending.width,
+                    height: pending.height,
                     rgba,
-                    timestamp_seconds,
+                    timestamp_seconds: pending.timestamp_seconds,
                 };
                 if active
                     .commands
                     .send(WorkerCommand::Frame(ExportFrame {
-                        timeline_frame: active.next_frame,
+                        timeline_frame: pending.timeline_frame,
                         frame,
-                        audio_sources,
+                        audio_sources: pending.audio_sources,
                     }))
                     .is_err()
                 {
                     active.failure_override = Some("Export worker stopped unexpectedly".to_owned());
                 }
-                active.awaiting_decode = false;
-                active.ready_for_frame = false;
             }
             Err(error) => {
+                active.pending_readback = None;
                 active.failure_override = Some(format!("Frame grab error: {error}"));
                 active.awaiting_decode = false;
                 active.ready_for_frame = false;
@@ -434,6 +476,7 @@ impl ExportManager {
             }
         }
         self.media_preview.reset();
+        self.preview.discard_pending_readback();
         public_events.push(ExportEvent::Finished(ExportResult {
             success,
             message,
@@ -966,7 +1009,7 @@ fn configuration_error_message(error: ExportConfigurationError) -> &'static str 
         ExportConfigurationError::InvalidOutputSize => "Configuration error: invalid output size",
         ExportConfigurationError::InvalidFps => "Configuration error: invalid FPS",
         ExportConfigurationError::InvalidRange => {
-            "Configuration error: export end frame must be after start frame"
+            "Configuration error: export range must be ordered and within the timeline"
         }
         ExportConfigurationError::ProjectFpsMismatch => {
             "Configuration error: export FPS does not match project FPS"
@@ -1019,6 +1062,7 @@ mod tests {
         ExportFrame {
             timeline_frame,
             frame: VideoFrame {
+                revision: freya_nle_media::next_frame_revision(),
                 width: 2,
                 height: 2,
                 rgba: [timeline_frame as u8, 40, 80, 255].repeat(4),
@@ -1587,10 +1631,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ffmpeg software codecs (libx264, aac)"]
     fn video_worker_reports_clip_audio_it_could_not_decode() {
         if !media_video_encoders().contains(&"libx264") || !media_audio_encoders().contains(&"aac")
         {
-            return;
+            panic!(
+                "libx264 and aac encoders are required; run with --ignored on a host that has them"
+            );
         }
         let temp = tempfile::tempdir().expect("temporary directory");
         let path = temp.path().join("silent-clip.mp4");
@@ -1652,6 +1699,7 @@ mod tests {
             .send(WorkerCommand::Frame(ExportFrame {
                 timeline_frame: 0,
                 frame: VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: 64,
                     height: 64,
                     rgba: [40, 80, 120, 255].repeat(64 * 64),
@@ -1720,10 +1768,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ffmpeg software codecs (libx264, aac)"]
     fn video_worker_preserves_previous_output_on_cancellation_and_publishes_success() {
         if !media_video_encoders().contains(&"libx264") || !media_audio_encoders().contains(&"aac")
         {
-            return;
+            panic!(
+                "libx264 and aac encoders are required; run with --ignored on a host that has them"
+            );
         }
         let temp = tempfile::tempdir().expect("temporary directory");
         let path = temp.path().join("cancelled-video.mp4");
@@ -1761,6 +1812,7 @@ mod tests {
             .send(WorkerCommand::Frame(ExportFrame {
                 timeline_frame: 0,
                 frame: VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: 64,
                     height: 64,
                     rgba: [40, 80, 120, 255].repeat(64 * 64),
@@ -1785,6 +1837,7 @@ mod tests {
             .send(WorkerCommand::Frame(ExportFrame {
                 timeline_frame: 1,
                 frame: VideoFrame {
+                    revision: freya_nle_media::next_frame_revision(),
                     width: 64,
                     height: 64,
                     rgba: [40, 80, 120, 255].repeat(64 * 64),
@@ -1806,6 +1859,7 @@ mod tests {
                 .send(WorkerCommand::Frame(ExportFrame {
                     timeline_frame,
                     frame: VideoFrame {
+                        revision: freya_nle_media::next_frame_revision(),
                         width: 64,
                         height: 64,
                         rgba: [40, 80, 120, 255].repeat(64 * 64),

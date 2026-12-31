@@ -279,6 +279,7 @@ fn run_animation(
     }
     Ok(Some((
         VideoFrame {
+            revision: freya_nle_media::next_frame_revision(),
             width: image.width as u32,
             height: image.height as u32,
             rgba: image.rgba,

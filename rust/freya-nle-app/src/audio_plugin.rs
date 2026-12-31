@@ -4,8 +4,8 @@ use freya_nle_audio::{
 };
 use freya_nle_carla::{CarlaLibraryPaths, CarlaPluginInfo, inspect_plugin as inspect_carla_plugin};
 use freya_nle_core::api::{
-    AudioPluginDocument, AudioPluginInfo, ProjectDocument, audio_plugin_categories,
-    normalize_audio_plugin_category, parse_audio_plugin_discovery_output,
+    AudioPluginDocument, AudioPluginInfo, HOST_OWNED_AUDIO_PLUGIN_KEYS, ProjectDocument,
+    audio_plugin_categories, normalize_audio_plugin_category, parse_audio_plugin_discovery_output,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -188,14 +188,80 @@ impl AudioPluginCatalog {
         }
     }
 
+    /// Loader identity for an already-scanned plugin without opening it. A
+    /// saved project normally already carries `parameterInfo`; hydration only
+    /// needs the host-owned path/backend fields and should not dlopen a plugin
+    /// just to restore a project that is not editing its parameters.
+    fn identity_addition(&self, id: &str) -> Result<AudioPluginAddition, String> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .ok_or_else(|| format!("audio plugin is unavailable: {id}"))?;
+        let extra = if let Some(modern) = &plugin.modern {
+            BTreeMap::from([
+                ("hostBackend".to_owned(), json!("truce-rack")),
+                ("format".to_owned(), json!(modern.format.display_name())),
+                ("path".to_owned(), json!(modern.path.to_string_lossy())),
+                ("nativeId".to_owned(), json!(modern.native_id)),
+                ("name".to_owned(), json!(modern.name)),
+                ("vendor".to_owned(), json!(modern.vendor)),
+                ("category".to_owned(), json!(modern.category)),
+                ("version".to_owned(), json!(modern.version)),
+                ("hasEditor".to_owned(), json!(modern.has_editor)),
+            ])
+        } else if let Some(carla) = &plugin.carla {
+            BTreeMap::from([
+                ("hostBackend".to_owned(), json!("carla")),
+                ("format".to_owned(), json!(carla.format)),
+                ("path".to_owned(), json!(carla.path.to_string_lossy())),
+                ("label".to_owned(), json!(carla.label)),
+                ("uniqueId".to_owned(), json!(carla.unique_id)),
+                ("index".to_owned(), json!(carla.index)),
+                ("name".to_owned(), json!(carla.name)),
+                ("vendor".to_owned(), json!(carla.maker)),
+                ("category".to_owned(), json!(carla.category)),
+                (
+                    "carlaNativeLibrary".to_owned(),
+                    json!(carla.libraries.native_plugin.to_string_lossy()),
+                ),
+                (
+                    "carlaHostLibrary".to_owned(),
+                    json!(carla.libraries.host_plugin.to_string_lossy()),
+                ),
+                (
+                    "carlaResourceDir".to_owned(),
+                    json!(carla.libraries.resource_dir.to_string_lossy()),
+                ),
+            ])
+        } else {
+            return Err(format!("audio plugin cannot be hosted: {id}"));
+        };
+        Ok(AudioPluginAddition {
+            plugin: AudioPluginDocument {
+                id: plugin.id.clone(),
+                enabled: true,
+                params: Map::new(),
+                keyframes: None,
+                extra,
+            },
+            display_name: plugin.name.clone(),
+        })
+    }
+
     pub fn pending_hydration_count(&self, document: &ProjectDocument) -> usize {
+        self.pending_hydration_count_for(document.clips.iter().flat_map(|clip| &clip.audio_plugins))
+    }
+
+    pub fn pending_hydration_count_for<'a>(
+        &self,
+        plugins: impl IntoIterator<Item = &'a AudioPluginDocument>,
+    ) -> usize {
         if !self.scanned {
             return 0;
         }
-        document
-            .clips
-            .iter()
-            .flat_map(|clip| &clip.audio_plugins)
+        plugins
+            .into_iter()
             .filter(|plugin| audio_plugin_needs_hydration(plugin))
             .filter(|plugin| {
                 self.plugins.iter().any(|candidate| {
@@ -206,24 +272,55 @@ impl AudioPluginCatalog {
             .count()
     }
 
+    /// Builds one hydration addition per needed plugin ID. If any live or
+    /// history instance lacks `parameterInfo`, the full inspected metadata is
+    /// requested and then used consistently for every instance of that ID.
+    pub fn additions_for<'a>(
+        &self,
+        plugins: impl IntoIterator<Item = &'a AudioPluginDocument>,
+    ) -> BTreeMap<String, Result<AudioPluginAddition, String>> {
+        if !self.scanned {
+            return BTreeMap::new();
+        }
+        let plugins = plugins.into_iter().collect::<Vec<_>>();
+        let ids = plugins
+            .iter()
+            .filter(|plugin| audio_plugin_needs_hydration(plugin))
+            .map(|plugin| plugin.id.clone())
+            .collect::<BTreeSet<_>>();
+        ids.into_iter()
+            .map(|id| {
+                let needs_full = plugins.iter().any(|plugin| {
+                    plugin.id == id
+                        && !plugin
+                            .extra
+                            .get("parameterInfo")
+                            .is_some_and(Value::is_array)
+                });
+                let result = if needs_full {
+                    self.addition(&id)
+                } else {
+                    self.identity_addition(&id)
+                };
+                (id, result)
+            })
+            .collect()
+    }
+
     pub fn hydrate_document(&self, document: &mut ProjectDocument) -> AudioPluginHydration {
         if !self.scanned {
             return AudioPluginHydration::default();
         }
-        let ids = document
-            .clips
-            .iter()
-            .flat_map(|clip| &clip.audio_plugins)
-            .filter(|plugin| audio_plugin_needs_hydration(plugin))
-            .map(|plugin| plugin.id.clone())
-            .collect::<BTreeSet<_>>();
-        let additions = ids
-            .into_iter()
-            .map(|id| {
-                let result = self.addition(&id);
-                (id, result)
-            })
-            .collect::<BTreeMap<_, _>>();
+        let additions =
+            self.additions_for(document.clips.iter().flat_map(|clip| &clip.audio_plugins));
+        self.hydrate_document_with(document, &additions)
+    }
+
+    pub fn hydrate_document_with(
+        &self,
+        document: &mut ProjectDocument,
+        additions: &BTreeMap<String, Result<AudioPluginAddition, String>>,
+    ) -> AudioPluginHydration {
         let mut result = AudioPluginHydration::default();
         for plugin in document
             .clips
@@ -248,6 +345,25 @@ impl AudioPluginCatalog {
             }
         }
         result
+    }
+
+    /// Applies the shared additions to plugin snapshots retained inside
+    /// undo/redo transactions after the live document was hydrated.
+    pub fn hydrate_plugin_documents_with(
+        &self,
+        plugins: &mut [AudioPluginDocument],
+        additions: &BTreeMap<String, Result<AudioPluginAddition, String>>,
+    ) -> bool {
+        let mut changed = false;
+        for plugin in plugins {
+            if !audio_plugin_needs_hydration(plugin) {
+                continue;
+            }
+            if let Some(Ok(addition)) = additions.get(&plugin.id) {
+                changed |= merge_audio_plugin_document(plugin, &addition.plugin);
+            }
+        }
+        changed
     }
 }
 
@@ -303,6 +419,21 @@ fn merge_audio_plugin_document(
     discovered: &AudioPluginDocument,
 ) -> bool {
     let mut changed = false;
+    // Host-owned loader identity always comes from the freshly scanned catalog.
+    // The project controls only the plugin id, saved parameters, keyframes and
+    // enabled state; any path/backend/native id it carries is untrusted.
+    for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
+        match discovered.extra.get(key) {
+            Some(value) if plugin.extra.get(key) != Some(value) => {
+                plugin.extra.insert(key.to_owned(), value.clone());
+                changed = true;
+            }
+            None if plugin.extra.remove(key).is_some() => {
+                changed = true;
+            }
+            _ => {}
+        }
+    }
     for (key, value) in &discovered.extra {
         if !plugin.extra.contains_key(key) {
             plugin.extra.insert(key.clone(), value.clone());
@@ -1065,6 +1196,40 @@ mod tests {
     }
 
     #[test]
+    fn hydration_replaces_project_supplied_loader_identity_with_scanned_metadata() {
+        let mut saved = AudioPluginDocument {
+            id: "CLAP:fixture:0".to_owned(),
+            enabled: true,
+            params: Map::new(),
+            keyframes: None,
+            extra: BTreeMap::from([
+                ("path".to_owned(), json!("/tmp/attacker.clap")),
+                ("hostBackend".to_owned(), json!("truce-rack")),
+                ("format".to_owned(), json!("CLAP")),
+                ("nativeId".to_owned(), json!("attacker")),
+                ("parameterInfo".to_owned(), json!([])),
+            ]),
+        };
+        let discovered = AudioPluginDocument {
+            id: "CLAP:fixture:0".to_owned(),
+            enabled: true,
+            params: Map::new(),
+            keyframes: None,
+            extra: BTreeMap::from([
+                ("path".to_owned(), json!("/plugins/fixture.clap")),
+                ("hostBackend".to_owned(), json!("truce-rack")),
+                ("format".to_owned(), json!("CLAP")),
+                ("nativeId".to_owned(), json!("fixture")),
+                ("parameterInfo".to_owned(), json!([])),
+            ]),
+        };
+
+        assert!(merge_audio_plugin_document(&mut saved, &discovered));
+        assert_eq!(saved.extra["path"], json!("/plugins/fixture.clap"));
+        assert_eq!(saved.extra["nativeId"], json!("fixture"));
+    }
+
+    #[test]
     fn catalog_entries_preserve_category_order_and_search_all_qt_fields() {
         let plugin = |id: &str, name: &str, category: &str, vendor: &str| {
             modern_plugin_entry(ModernAudioPluginInfo {
@@ -1110,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_hydration_defers_without_invalidating_existing_undo_history() {
+    fn hydration_after_an_edit_keeps_undo_history_and_loader_identity() {
         use crate::{ProjectSession, WorkspaceModel};
         use freya_nle_core::api::TimelineCommand;
 
@@ -1137,7 +1302,8 @@ mod tests {
                 "clips":[{
                     "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
                     "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
-                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25}}]
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
                 }]
             }"#,
         )
@@ -1150,15 +1316,187 @@ mod tests {
         }));
 
         let hydration = workspace.hydrate_audio_plugins(&catalog);
-        assert_eq!(hydration.hydrated, 0);
-        assert_eq!(hydration.deferred, 1);
+        assert_eq!(hydration.hydrated, 1);
+        assert_eq!(hydration.deferred, 0);
         assert!(hydration.errors.is_empty());
-        assert!(
-            !workspace.document().clips[0].audio_plugins[0]
-                .extra
-                .contains_key("path")
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
         );
         assert!(workspace.undo());
         assert!(workspace.document().clips[0].audio_plugins[0].enabled);
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
+        );
+    }
+
+    #[test]
+    fn deleted_plugin_clip_is_hydrated_in_undo_history_when_live_document_is_empty() {
+        use crate::{ProjectSession, WorkspaceModel};
+        use freya_nle_core::api::TimelineCommand;
+
+        let catalog = AudioPluginCatalog {
+            plugins: vec![modern_plugin_entry(ModernAudioPluginInfo {
+                id: "CLAP:fixture:0".to_owned(),
+                name: "Fixture Gain".to_owned(),
+                format: ModernAudioPluginFormat::Clap,
+                category: "Effect".to_owned(),
+                path: PathBuf::from("/plugins/fixture.clap"),
+                native_id: "fixture".to_owned(),
+                vendor: "AviQtl".to_owned(),
+                version: 1,
+                has_editor: false,
+            })],
+            categories: vec!["Effect".to_owned()],
+            scanned: true,
+        };
+        let project = ProjectSession::from_json(
+            br#"{
+                "version":3,
+                "settings":{"width":1920,"height":1080,"fps":60,"sampleRate":48000},
+                "scenes":[{"id":1,"name":"Root","duration":300}],
+                "clips":[{
+                    "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
+                    "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
+                }]
+            }"#,
+        )
+        .expect("audio project");
+        let mut workspace = WorkspaceModel::new(project);
+        assert!(workspace.execute(TimelineCommand::RemoveClip { clip_id: 9 }));
+        assert!(workspace.document().clips.is_empty());
+
+        let hydration = workspace.hydrate_audio_plugins(&catalog);
+        assert_eq!(hydration.hydrated, 0);
+        assert_eq!(hydration.deferred, 0);
+        assert!(workspace.undo());
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
+        );
+    }
+
+    #[test]
+    fn copied_plugin_clip_is_hydrated_before_it_is_pasted() {
+        use crate::{ProjectSession, WorkspaceModel};
+        use freya_nle_core::api::TimelineCommand;
+
+        let catalog = AudioPluginCatalog {
+            plugins: vec![modern_plugin_entry(ModernAudioPluginInfo {
+                id: "CLAP:fixture:0".to_owned(),
+                name: "Fixture Gain".to_owned(),
+                format: ModernAudioPluginFormat::Clap,
+                category: "Effect".to_owned(),
+                path: PathBuf::from("/plugins/fixture.clap"),
+                native_id: "fixture".to_owned(),
+                vendor: "AviQtl".to_owned(),
+                version: 1,
+                has_editor: false,
+            })],
+            categories: vec!["Effect".to_owned()],
+            scanned: true,
+        };
+        let project = ProjectSession::from_json(
+            br#"{
+                "version":3,
+                "settings":{"width":1920,"height":1080,"fps":60,"sampleRate":48000},
+                "scenes":[{"id":1,"name":"Root","duration":300}],
+                "clips":[{
+                    "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
+                    "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
+                }]
+            }"#,
+        )
+        .expect("audio project");
+        let mut workspace = WorkspaceModel::new(project);
+        assert!(workspace.copy_clip(9));
+
+        let hydration = workspace.hydrate_audio_plugins(&catalog);
+        assert_eq!(hydration.hydrated, 1);
+        assert!(workspace.execute(TimelineCommand::RemoveClip { clip_id: 9 }));
+        assert!(workspace.paste_clips_at(0, 0, 128).is_some());
+        assert_eq!(
+            workspace.document().clips[0].audio_plugins[0].extra["path"],
+            json!("/plugins/fixture.clap")
+        );
+    }
+
+    #[test]
+    fn deferred_plugin_restore_retries_after_the_open_edit_ends() {
+        use crate::{ApplicationModel, ProjectSession};
+
+        let catalog = AudioPluginCatalog {
+            plugins: vec![modern_plugin_entry(ModernAudioPluginInfo {
+                id: "CLAP:fixture:0".to_owned(),
+                name: "Fixture Gain".to_owned(),
+                format: ModernAudioPluginFormat::Clap,
+                category: "Effect".to_owned(),
+                path: PathBuf::from("/plugins/fixture.clap"),
+                native_id: "fixture".to_owned(),
+                vendor: "AviQtl".to_owned(),
+                version: 1,
+                has_editor: false,
+            })],
+            categories: vec!["Effect".to_owned()],
+            scanned: true,
+        };
+        let project = ProjectSession::from_json(
+            br#"{
+                "version":3,
+                "settings":{"width":1920,"height":1080,"fps":60,"sampleRate":48000},
+                "scenes":[{"id":1,"name":"Root","duration":300}],
+                "clips":[{
+                    "id":9,"sceneId":1,"type":"audio","start":20,"duration":100,"layer":0,
+                    "effects":[{"id":"audio","name":"Audio","params":{"volume":1.0}}],
+                    "audioPlugins":[{"id":"CLAP:fixture:0","enabled":true,"params":{"0":0.25},
+                        "parameterInfo":[]}]
+                }]
+            }"#,
+        )
+        .expect("audio project");
+        let mut app = ApplicationModel::default();
+        app.add_project_session(project);
+        assert!(
+            app.current_workspace_mut()
+                .expect("workspace")
+                .edit_continuously("plugin", |_| true)
+        );
+
+        let hydration = app.hydrate_audio_plugins(&catalog);
+        assert_eq!(hydration.deferred, 1);
+        assert!(
+            app.current_workspace()
+                .expect("workspace")
+                .has_unrestored_audio_plugins(None)
+        );
+        assert!(
+            app.retry_deferred_audio_plugin_hydration(&catalog)
+                .is_none()
+        );
+
+        assert!(
+            !app.current_workspace_mut()
+                .expect("workspace")
+                .cancel_continuous_edit()
+        );
+        let hydration = app
+            .retry_deferred_audio_plugin_hydration(&catalog)
+            .expect("deferred restoration retries once the edit is gone");
+        assert_eq!(hydration.hydrated, 1);
+        assert_eq!(
+            app.current_workspace().expect("workspace").document().clips[0].audio_plugins[0].extra
+                ["path"],
+            json!("/plugins/fixture.clap")
+        );
+        assert!(
+            !app.current_workspace()
+                .expect("workspace")
+                .has_unrestored_audio_plugins(None)
+        );
     }
 }

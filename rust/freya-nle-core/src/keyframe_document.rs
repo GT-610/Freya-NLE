@@ -279,29 +279,30 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
     let pair = &points[right - 1..=right];
     let first_frame = point_frame(&pair[0]);
     let second_frame = point_frame(&pair[1]);
-    let first_value = point_value(&pair[0])
-        .cloned()
-        .unwrap_or_else(|| fallback.clone());
-    let second_value = point_value(&pair[1])
-        .cloned()
-        .unwrap_or_else(|| fallback.clone());
-    let first = pair[0].as_object().cloned().unwrap_or_default();
+    let first_value = point_value(&pair[0]).unwrap_or(fallback);
+    let second_value = point_value(&pair[1]).unwrap_or(fallback);
+    let empty = Map::new();
+    let first = pair[0].as_object().unwrap_or(&empty);
     let interpolation = first
         .get("interp")
         .and_then(Value::as_str)
         .unwrap_or_default();
     if interpolation == "none" {
         return if frame < second_frame {
-            first_value
+            first_value.clone()
         } else {
-            second_value
+            second_value.clone()
         };
     }
+    let points = if matches!(interpolation, "custom" | "bezier") {
+        custom_points(first)
+    } else {
+        Vec::new()
+    };
     if let (Some(first_number), Some(second_number)) = (
-        payload(&first_value).as_f64(),
-        payload(&second_value).as_f64(),
+        payload(first_value).as_f64(),
+        payload(second_value).as_f64(),
     ) {
-        let points = custom_points(&first);
         return serde_json::Number::from_f64(evaluate_numeric_segment(NumericSegment {
             interpolation,
             first_value: first_number,
@@ -310,18 +311,17 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
             second_frame,
             frame,
             custom_points: &points,
-            amplitude: mode_number(&first, "amplitude", 1.0),
-            period: mode_number(&first, "period", 0.3),
-            step_frames: mode_integer(&first, "stepFrames", 1).max(1),
+            amplitude: mode_number(first, "amplitude", 1.0),
+            period: mode_number(first, "period", 0.3),
+            step_frames: mode_integer(first, "stepFrames", 1).max(1),
         }))
         .map(Value::Number)
-        .unwrap_or(first_value);
+        .unwrap_or_else(|| first_value.clone());
     }
     if let (Some(first_color), Some(second_color)) = (
-        payload(&first_value).as_str(),
-        payload(&second_value).as_str(),
+        payload(first_value).as_str(),
+        payload(second_value).as_str(),
     ) {
-        let points = custom_points(&first);
         let progress = evaluate_numeric_segment(NumericSegment {
             interpolation,
             first_value: 0.0,
@@ -330,9 +330,9 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
             second_frame,
             frame,
             custom_points: &points,
-            amplitude: mode_number(&first, "amplitude", 1.0),
-            period: mode_number(&first, "period", 0.3),
-            step_frames: mode_integer(&first, "stepFrames", 1).max(1),
+            amplitude: mode_number(first, "amplitude", 1.0),
+            period: mode_number(first, "period", 0.3),
+            step_frames: mode_integer(first, "stepFrames", 1).max(1),
         });
         if let Some(color) = interpolate_color(first_color, second_color, progress) {
             return color;
@@ -340,9 +340,9 @@ fn evaluate_track(points: &[Value], frame: i32, fallback: &Value) -> Value {
     }
     // Discrete values hold until the next keyframe, not through it.
     if frame == second_frame {
-        second_value
+        second_value.clone()
     } else {
-        first_value
+        first_value.clone()
     }
 }
 

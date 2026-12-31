@@ -24,7 +24,6 @@ use freya_nle_app::exo_import::{
     ImportPlacement, PLACEHOLDER_ID, compose_dialog, plan_import_with_scripts,
 };
 use freya_nle_app::script_catalog::ScriptCatalog;
-use freya_nle_core::api::{ProjectDocument, ProjectSettings, SceneDocument};
 use freya_nle_core::exo::{ExoFile, ExoFilter, ExoObject, ScriptFile, ScriptFormat};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -34,69 +33,10 @@ mod common;
 
 /// Collects every `.exo` file below `root`.
 fn object_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("exo"))
-            {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
+    common::files_with_extension(root, "exo")
 }
 
-fn scene_for(file: &ExoFile) -> SceneDocument {
-    SceneDocument {
-        id: 1,
-        name: "Root".to_owned(),
-        label: String::new(),
-        width: file.header.width,
-        height: file.header.height,
-        fps: file.header.fps(),
-        start: 0,
-        duration: file.header.length.max(1),
-        nested_duration: 0,
-        locked_layers: Vec::new(),
-        hidden_layers: Vec::new(),
-        grid_mode: "none".to_owned(),
-        grid_bpm: 120.0,
-        grid_offset: 0.0,
-        grid_interval: 10,
-        grid_subdivision: 4,
-        enable_snap: true,
-        magnetic_snap_range: 10,
-        marks: Vec::new(),
-        layer_settings: Vec::new(),
-        extra: Default::default(),
-    }
-}
-
-fn empty_project(file: &ExoFile, scene: &SceneDocument) -> ProjectDocument {
-    ProjectDocument {
-        version: 3,
-        settings: ProjectSettings {
-            width: file.header.width,
-            height: file.header.height,
-            fps: file.header.fps(),
-            sample_rate: file.header.audio_rate,
-            extra: Default::default(),
-        },
-        scenes: vec![scene.clone()],
-        clips: Vec::new(),
-        extra: Default::default(),
-    }
-}
+use common::{empty_project, scene_for};
 
 /// What went wrong for one file, or nothing when the import held up.
 fn check_import(
@@ -855,6 +795,7 @@ fn classic_waveform_uses_pcm_to_move_the_drawn_line() {
     let frame = planner.evaluate(0);
     let plan = frame.layers[0].animation.as_ref().unwrap();
     let input = VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: 8,
         height: 8,
         rgba: [255, 0, 0, 255].repeat(64),
@@ -902,6 +843,7 @@ fn classic_sand_writes_only_the_screen_and_blends_against_the_backdrop() {
     use freya_nle_render::{ScriptFrameBuffer, TextRasterizer, rasterize_animation_with_frame};
     let mut planner = frame_animation_plan("沙尘化_CN");
     let mut input = VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: 16,
         height: 16,
         rgba: [255, 0, 0, 255].repeat(16 * 16),
@@ -961,6 +903,7 @@ fn classic_frame_overlay_masks_the_actual_backdrop_with_the_input_object() {
     let frame = planner.evaluate(0);
     let animation = frame.layers[0].animation.as_ref().unwrap();
     let input = VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: 16,
         height: 16,
         rgba: [255, 0, 0, 255].repeat(16 * 16),
@@ -1078,6 +1021,7 @@ fn classic_radial_fade_expands_midway_and_stops_after_the_entrance() {
     let mut planner =
         freya_nle_core::api::SceneRenderPlan::from_document(&project, scene.id).unwrap();
     let input = VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: 16,
         height: 16,
         rgba: [255, 0, 0, 255].repeat(16 * 16),
@@ -1135,6 +1079,7 @@ fn classic_ta_easing_uses_the_builtin_curve_without_a_settings_file() {
     let frame = planner.evaluate(15);
     let animation = frame.layers[0].animation.as_ref().unwrap();
     let input = VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: 16,
         height: 16,
         rgba: [20, 100, 200, 255].repeat(16 * 16),
@@ -1331,6 +1276,7 @@ fn classic_mobject_receiver_reads_its_point_across_a_waveform_retry() {
     let layer = &frame.layers[0];
     assert_eq!(layer.transform.scale_percent, 100.0);
     let input = VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width: 200,
         height: 200,
         rgba: [255, 0, 0, 255].repeat(200 * 200),

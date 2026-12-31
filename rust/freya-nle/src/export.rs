@@ -2,6 +2,7 @@
 use crate::batch::{self, BatchOutcome, BatchQueue};
 use crate::dialogs::show_and_redraw;
 use crate::localization::{UiLanguage, current_ui_language, localized};
+use crate::packages::AudioPluginDiscoveryRuntime;
 use crate::playback::PreviewSourceKey;
 use crate::projection::{setting_string, sync_transport_weak};
 use crate::{ExportWindow, MainWindow, TimelineWindow};
@@ -147,6 +148,7 @@ pub(super) fn install_export_callbacks(
     codecs: Rc<RefCell<ExportCodecState>>,
     planner: Rc<RefCell<ExportPlannerRuntime>>,
     batch: Rc<RefCell<BatchQueue>>,
+    discovery: Rc<RefCell<Option<AudioPluginDiscoveryRuntime>>>,
 ) {
     let open_window = export.as_weak();
     let open_model = model.clone();
@@ -220,6 +222,7 @@ pub(super) fn install_export_callbacks(
     let start_manager = manager.clone();
     let start_codecs = codecs.clone();
     let start_planner = planner.clone();
+    let start_discovery = discovery.clone();
     export.on_start_export(move || {
         let Some(window) = start_window.upgrade() else {
             return;
@@ -244,6 +247,16 @@ pub(super) fn install_export_callbacks(
                 return;
             }
         };
+        if request.mode == ExportMode::Video {
+            let plugins_restoring = {
+                let application = start_model.borrow();
+                audio_plugin_restoration_pending(&application, &start_discovery)
+            };
+            if plugins_restoring {
+                show_export_result(&window, false, &plugin_restore_pending_message());
+                return;
+            }
+        }
         let runtime_settings = export_runtime_settings(&start_settings.borrow());
         match start_manager.borrow_mut().start(
             project_instance_id,
@@ -583,6 +596,7 @@ pub(super) fn install_export_callbacks(
     let batch_start_settings = settings.clone();
     let batch_start_planner = planner.clone();
     let batch_start_queue = batch.clone();
+    let batch_start_discovery = discovery.clone();
     export.on_batch_start(move || {
         let Some(window) = batch_start_window.upgrade() else {
             return;
@@ -603,6 +617,22 @@ pub(super) fn install_export_callbacks(
                 "已有一个导出正在运行",
                 "書き出しが実行中です",
             ));
+            sync_batch(&window, &batch_start_queue.borrow());
+            return;
+        }
+        let processes_audio = batch_start_queue
+            .borrow()
+            .items()
+            .iter()
+            .any(|item| item.request.mode == ExportMode::Video);
+        let plugins_restoring = processes_audio && {
+            let application = batch_start_model.borrow();
+            audio_plugin_restoration_pending(&application, &batch_start_discovery)
+        };
+        if plugins_restoring {
+            batch_start_queue
+                .borrow_mut()
+                .set_message(plugin_restore_pending_message());
             sync_batch(&window, &batch_start_queue.borrow());
             return;
         }
@@ -670,10 +700,27 @@ pub(super) fn install_export_callbacks(
     let batch_resume_settings = settings.clone();
     let batch_resume_planner = planner.clone();
     let batch_resume_queue = batch.clone();
+    let batch_resume_discovery = discovery.clone();
     export.on_batch_resume(move || {
         let Some(window) = batch_resume_window.upgrade() else {
             return;
         };
+        let processes_audio = batch_resume_queue
+            .borrow()
+            .items()
+            .iter()
+            .any(|item| item.request.mode == ExportMode::Video);
+        let plugins_restoring = processes_audio && {
+            let application = batch_resume_model.borrow();
+            audio_plugin_restoration_pending(&application, &batch_resume_discovery)
+        };
+        if plugins_restoring {
+            batch_resume_queue
+                .borrow_mut()
+                .set_message(plugin_restore_pending_message());
+            sync_batch(&window, &batch_resume_queue.borrow());
+            return;
+        }
         let next = batch_resume_queue.borrow_mut().resume();
         match next {
             Some(index) => begin_batch_item(
@@ -997,6 +1044,29 @@ fn current_export_project(model: &ApplicationModel) -> Option<(u64, ExportProjec
             sample_rate: settings.sample_rate,
         },
     ))
+}
+
+/// Imported clips can carry plugins whose loader metadata is restored only
+/// after the startup discovery finishes. Starting an encode in that window
+/// would silently process those clips without their effects.
+fn audio_plugin_restoration_pending(
+    model: &ApplicationModel,
+    discovery: &Rc<RefCell<Option<AudioPluginDiscoveryRuntime>>>,
+) -> bool {
+    let Some(workspace) = model.current_workspace() else {
+        return false;
+    };
+    (discovery.borrow().is_some() || workspace.audio_plugin_restoration_deferred())
+        && workspace.has_unrestored_audio_plugins(None)
+}
+
+fn plugin_restore_pending_message() -> String {
+    localized(
+        "Audio plugins are still being restored. Finish the current edit or wait for plugin discovery to complete, then export so imported plugins are included.",
+        "音频插件仍在恢复中。请结束当前编辑或等待插件扫描完成后再导出，以便包含导入的插件。",
+        "オーディオプラグインを復元中です。現在の編集を終えるかプラグインのスキャン完了を待ってから書き出してください。",
+    )
+    .to_owned()
 }
 
 pub(super) fn export_workspace_for_frame(

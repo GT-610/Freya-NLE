@@ -4,7 +4,8 @@
 -- AviQtlOnLoad: Called when the plugin is loaded at startup.
 -- Use this for initialization, registering commands, loading state.
 function AviQtlOnLoad()
-    aviqtl.log("[Hello Mod] Loaded! Version " .. aviqtl.settings.get("hello_mod_version") or "unknown")
+    local version = aviqtl.settings.get("hello_mod_version") or "unknown"
+    aviqtl.log("[Hello Mod] Loaded! Version " .. tostring(version))
 
     -- Save a persistent setting
     aviqtl.settings.set("hello_mod_version", "1.0.0")
@@ -21,11 +22,10 @@ end
 -- AviQtlUpdateHook: Called every frame during playback.
 -- Use this for real-time monitoring or animation logic.
 -- WARNING: Keep this lightweight — it runs 60 times per second.
-function AviQtlUpdateHook(frame)
-    -- Uncomment to log every 60th frame (once per second at 60fps):
-    -- if frame % 60 == 0 then
-    --     aviqtl.log("[Hello Mod] Frame " .. frame)
-    -- end
+function AviQtlUpdateHook()
+    -- The Update hook receives no arguments. Use
+    -- aviqtl.transport.get_frame() when a frame number is needed; it requires
+    -- the transport.control permission. Keep this hook lightweight.
 end
 
 -- AviQtlOnProjectSave: Called when the user saves the project.
@@ -54,7 +54,7 @@ function count_clips()
     aviqtl.log("[Hello Mod] Total clips: " .. #clips)
     for i, clip in ipairs(clips) do
         aviqtl.log(string.format("  [%d] %s (layer %d, frames %d-%d)",
-            i, clip.id, clip.layer, clip.startFrame, clip.endFrame))
+            i, clip.id, clip.layer, clip.startFrame, clip.startFrame + clip.duration))
     end
     return #clips
 end

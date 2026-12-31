@@ -15,7 +15,9 @@
 //! The file is JSON: the project's own clip representation, plus the settings the clips were
 //! authored against so an import can say when the frame rate or frame size differs.
 
-use freya_nle_core::api::{ClipDocument, ProjectDocument, ProjectSettings, SceneDocument};
+use freya_nle_core::api::{
+    ClipDocument, HOST_OWNED_AUDIO_PLUGIN_KEYS, ProjectDocument, ProjectSettings, SceneDocument,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -135,6 +137,15 @@ impl FragmentDocument {
         let mut document: Self =
             serde_json::from_value(value).map_err(|_| FragmentError::InvalidDocument)?;
         document.format = FRAGMENT_FORMAT.to_owned();
+        for plugin in document
+            .clips
+            .iter_mut()
+            .flat_map(|clip| &mut clip.audio_plugins)
+        {
+            for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
+                plugin.extra.remove(key);
+            }
+        }
         Ok(document)
     }
 
@@ -337,6 +348,7 @@ pub fn select_clips<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freya_nle_core::api::AudioPluginDocument;
     use serde_json::{Map, Value};
 
     fn clip(id: i32, start: i32, duration: i32, layer: i32) -> ClipDocument {
@@ -405,6 +417,31 @@ mod tests {
         let bytes = fragment.to_bytes().expect("serializes");
         let reparsed = FragmentDocument::parse(&bytes).expect("parses");
         assert_eq!(reparsed, fragment);
+    }
+
+    #[test]
+    fn parsing_a_fragment_strips_host_owned_plugin_loader_keys() {
+        let mut document = project(vec![clip(1, 0, 10, 0)]);
+        let mut extra = std::collections::BTreeMap::new();
+        for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
+            extra.insert(key.to_owned(), Value::String(format!("crafted-{key}")));
+        }
+        extra.insert("custom".to_owned(), Value::Bool(true));
+        document.clips[0].audio_plugins.push(AudioPluginDocument {
+            id: "CLAP:fixture:0".to_owned(),
+            enabled: true,
+            params: Map::new(),
+            keyframes: None,
+            extra,
+        });
+        let fragment = FragmentDocument::new(&document, &scene(), document.clips.clone());
+        let parsed = FragmentDocument::parse(&fragment.to_bytes().expect("serializes"))
+            .expect("crafted fragment parses");
+        let plugin = &parsed.clips[0].audio_plugins[0];
+        for key in HOST_OWNED_AUDIO_PLUGIN_KEYS {
+            assert!(!plugin.extra.contains_key(key), "{key} must be stripped");
+        }
+        assert_eq!(plugin.extra.get("custom"), Some(&Value::Bool(true)));
     }
 
     /// The documented file shape, pinned: the developer page shows this JSON, and a reader

@@ -572,6 +572,7 @@ fn rasterize_with_face(
     }
 
     Ok(VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width,
         height,
         rgba: straight_alpha_rgba(pixmap.data()),
@@ -859,6 +860,7 @@ fn rasterize_runs(
         // A timing directive cleared every character: draw an empty frame
         // instead of a background or outline with nothing inside it.
         return Ok(VideoFrame {
+            revision: freya_nle_media::next_frame_revision(),
             width: 1,
             height: 1,
             rgba: vec![0, 0, 0, 0],
@@ -1420,6 +1422,7 @@ fn rasterize_runs(
     }
 
     Ok(VideoFrame {
+        revision: freya_nle_media::next_frame_revision(),
         width,
         height,
         rgba: straight_alpha_rgba(pixmap.data()),
