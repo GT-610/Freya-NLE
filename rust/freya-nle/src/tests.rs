@@ -2475,3 +2475,191 @@ fn the_command_line_opens_a_project_and_explains_itself() {
         "the refusal repeats the usage: {error}"
     );
 }
+
+#[test]
+fn lowering_the_zoom_limit_clamps_remembered_project_views() {
+    use freya_nle_app::settings::SettingsStore;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let mut model = ApplicationModel::default();
+    model.create_project(ProjectDefaults::default());
+    model.remember_timeline_view(10.0, -640.0, -32.0); // 400%
+    model.create_project(ProjectDefaults::default());
+    model.remember_timeline_view(4.0, -90.0, 0.0); // 200%
+    assert!(model.select_project(0));
+
+    let temp = tempfile::tempdir().expect("temporary settings folder");
+    let (mut store, _) =
+        SettingsStore::load_from(temp.path().join("settings.json"), serde_json::Map::new());
+    let mut values = store.snapshot();
+    values.insert("timelineZoomMin".to_owned(), json!(10));
+    values.insert("timelineZoomMax".to_owned(), json!(100));
+    store.apply(values).expect("zoom settings save");
+
+    // The active timeline was at 400%; applying a 100% limit clamps it.
+    timeline.set_pixels_per_frame(10.0);
+    crate::shortcuts::sync_timeline_zoom_settings(&timeline, &store);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+
+    // Applying settings reconciles the stored view, so the next full window
+    // sync keeps the clamp instead of restoring the old 400%.
+    crate::shortcuts::reconcile_timeline_zoom(&mut model, &store);
+    crate::projection::sync_windows(&main, &timeline, &model);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(model.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+    // The pan is kept while only the zoom is clamped.
+    assert_eq!(timeline.get_viewport_x(), -640.0);
+    assert_eq!(timeline.get_viewport_y(), -32.0);
+
+    // A project that was inactive during the settings change is reconciled
+    // too, so selecting it cannot bring the higher zoom back.
+    assert!(model.select_project(1));
+    crate::projection::sync_windows(&main, &timeline, &model);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(model.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+    assert_eq!(timeline.get_viewport_x(), -90.0);
+
+    // Even a stale stored zoom is bounded by the active limits when restored.
+    model.remember_timeline_view(10.0, -90.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+}
+
+#[test]
+fn dragging_a_builtin_scrollbar_updates_the_remembered_timeline_view() {
+    use slint::ComponentHandle;
+    use slint::platform::{PointerEventButton::Left, WindowEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let model = Rc::new(RefCell::new(ApplicationModel::default()));
+    model
+        .borrow_mut()
+        .create_project(ProjectDefaults::default());
+    {
+        let model = model.clone();
+        timeline.on_timeline_view_changed(move |pixels, viewport_x, viewport_y| {
+            model
+                .borrow_mut()
+                .remember_timeline_view(pixels, viewport_x, viewport_y);
+        });
+    }
+    // The layer column has its own vertical ScrollView; give it layers so
+    // both it and the timeline expose vertical scrollbars.
+    timeline.set_layers(slint::ModelRc::new(
+        slint::VecModel::<crate::LayerData>::default(),
+    ));
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(800, 600));
+    timeline.show().expect("show timeline");
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    assert_eq!(timeline.get_viewport_x(), 0.0);
+
+    // The 3600-frame timeline is wider than the 704px editor area, so the
+    // built-in ScrollView draws a horizontal scrollbar at the bottom of the
+    // timeline area (above the 24px footer). Drag its thumb to the right to
+    // scroll further into the timeline.
+    let window = timeline.window();
+    let y = 600.0 - 24.0 - 7.0;
+    let start = slint::LogicalPosition::new(150.0, y);
+    let end = slint::LogicalPosition::new(260.0, y);
+    window.dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: Left,
+    });
+    window.dispatch_event(WindowEvent::PointerMoved { position: end });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button: Left,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+    let scrolled = timeline.get_viewport_x();
+    assert!(
+        scrolled < -50.0,
+        "dragging the horizontal scrollbar should pan the timeline, got {scrolled}"
+    );
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored")
+        .viewport_x;
+    assert!(
+        (remembered - scrolled).abs() < 0.01,
+        "the scrollbar position must be remembered: timeline {scrolled}, model {remembered}"
+    );
+
+    // A full window sync (as triggered by selecting a clip or changing
+    // settings) must keep the user's scrollbar position instead of restoring
+    // the stale origin and jumping away.
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert!(
+        (timeline.get_viewport_x() - scrolled).abs() < 0.01,
+        "a full sync reverted the scrollbar position to {}",
+        timeline.get_viewport_x()
+    );
+
+    // The timeline's own vertical scrollbar (at the right edge of the tracks
+    // area) reports vertical pans too.
+    model.borrow_mut().remember_timeline_view(1.0, 0.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    let drag = |x: f32, from_y: f32, to_y: f32| {
+        let start = slint::LogicalPosition::new(x, from_y);
+        let end = slint::LogicalPosition::new(x, to_y);
+        window.dispatch_event(WindowEvent::PointerMoved { position: start });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button: Left,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved { position: end });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: end,
+            button: Left,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    };
+    drag(793.0, 100.0, 180.0);
+    let scrolled_y = timeline.get_viewport_y();
+    assert!(
+        scrolled_y < -50.0,
+        "dragging the timeline's vertical scrollbar should pan the layers, got {scrolled_y}"
+    );
+    let remembered_y = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored")
+        .viewport_y;
+    assert!(
+        (remembered_y - scrolled_y).abs() < 0.01,
+        "the vertical scrollbar position must be remembered: timeline {scrolled_y}, model {remembered_y}"
+    );
+
+    // The layer column's own vertical scrollbar drives the same viewport and
+    // reports its drags as well.
+    model.borrow_mut().remember_timeline_view(1.0, 0.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    drag(89.0, 100.0, 180.0);
+    let layer_scrolled_y = timeline.get_viewport_y();
+    assert!(
+        layer_scrolled_y < -50.0,
+        "dragging the layer column scrollbar should pan the layers, got {layer_scrolled_y}"
+    );
+    let remembered_y = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored")
+        .viewport_y;
+    assert!(
+        (remembered_y - layer_scrolled_y).abs() < 0.01,
+        "the layer scrollbar position must be remembered: timeline {layer_scrolled_y}, model {remembered_y}"
+    );
+}

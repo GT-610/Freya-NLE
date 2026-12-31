@@ -2,6 +2,7 @@
 
 use crate::localization::{localized, localized_effect_metadata, status_line};
 use crate::object_settings::finite_f32;
+use crate::shortcuts::clamp_timeline_zoom_scale;
 use crate::{
     LayerData, MainWindow, MediaBinEntryData, MediaBinGroupData, MissingMediaData, ProjectTabData,
     SceneTabData, TimelineClipData, TimelineMarkData, TimelineObjectData, TimelineWindow,
@@ -45,7 +46,14 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
     // Zoom and scroll are per project. Re-applying the active project's view
     // also replaces a longer tab's pan when the selection changes.
     if let Some(view) = model.current_timeline_view() {
-        timeline.set_pixels_per_frame(view.pixels_per_frame);
+        // Remembered zooms can predate a lowered zoom limit; restore the view
+        // within the limits that are active now instead of reviving the old
+        // scale and undoing the clamp applied when the settings changed.
+        timeline.set_pixels_per_frame(clamp_timeline_zoom_scale(
+            view.pixels_per_frame,
+            timeline.get_zoom_min(),
+            timeline.get_zoom_max(),
+        ));
         timeline.set_viewport_x(view.viewport_x);
         timeline.set_viewport_y(view.viewport_y);
     }

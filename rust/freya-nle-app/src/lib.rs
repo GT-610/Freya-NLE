@@ -482,6 +482,28 @@ impl ApplicationModel {
         }
     }
 
+    /// Keeps every open project's remembered zoom inside the active limits.
+    ///
+    /// The zoom preferences can change while several projects are open. A
+    /// project that is not active when the maximum is lowered still has to be
+    /// reconciled, otherwise selecting its tab would restore a zoom the
+    /// current limits no longer allow.
+    pub fn clamp_timeline_zoom(&mut self, minimum_scale: f32, maximum_scale: f32) {
+        if !minimum_scale.is_finite()
+            || !maximum_scale.is_finite()
+            || minimum_scale <= 0.0
+            || maximum_scale < minimum_scale
+        {
+            return;
+        }
+        for project in &mut self.projects {
+            let scale = &mut project.timeline_view.pixels_per_frame;
+            if scale.is_finite() {
+                *scale = scale.clamp(minimum_scale, maximum_scale);
+            }
+        }
+    }
+
     pub fn request_save_current_project(&mut self) -> LifecycleStep {
         if self.pending_lifecycle.is_some() {
             return LifecycleStep::None;
@@ -1066,6 +1088,43 @@ mod tests {
         app.remember_timeline_view(1.0, f32::INFINITY, 0.0);
         assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 2.0);
         assert_eq!(app.current_timeline_view().unwrap().viewport_x, -120.0);
+    }
+
+    #[test]
+    fn clamping_timeline_zoom_covers_active_and_inactive_projects() {
+        let mut app = ApplicationModel::default();
+        app.create_project(ProjectDefaults::default());
+        app.remember_timeline_view(10.0, -500.0, -20.0);
+        app.create_project(ProjectDefaults::default());
+        app.remember_timeline_view(4.0, -30.0, 0.0);
+        // The second project is active while the maximum zoom is lowered.
+        app.clamp_timeline_zoom(0.5, 1.0);
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 1.0,
+                viewport_x: -30.0,
+                viewport_y: 0.0,
+            })
+        );
+        // The inactive first project is reconciled too, so selecting it later
+        // cannot bring the old 400% zoom back.
+        assert!(app.select_project(0));
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 1.0,
+                viewport_x: -500.0,
+                viewport_y: -20.0,
+            })
+        );
+        // Raising the limit later keeps the reconciled value.
+        app.clamp_timeline_zoom(0.5, 10.0);
+        assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+        // Invalid limits are ignored rather than corrupting every view.
+        app.clamp_timeline_zoom(2.0, 1.0);
+        app.clamp_timeline_zoom(f32::NAN, 1.0);
+        assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 1.0);
     }
 
     #[test]

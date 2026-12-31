@@ -1029,12 +1029,37 @@ pub(super) fn timeline_zoom_settings(settings: &SettingsStore) -> (f32, f32, f32
     (minimum, maximum, step)
 }
 
+/// Keeps a timeline scale inside the configured zoom range (in percent).
+pub(super) fn clamp_timeline_zoom_scale(
+    scale: f32,
+    minimum_percent: i32,
+    maximum_percent: i32,
+) -> f32 {
+    let minimum = minimum_percent.max(1) as f32;
+    let maximum = (maximum_percent as f32).max(minimum);
+    zoom_percent_to_scale(scale_to_zoom_percent(scale).clamp(minimum, maximum))
+}
+
+/// Reconciles every open project's remembered zoom with the active limits.
+pub(super) fn reconcile_timeline_zoom(model: &mut ApplicationModel, settings: &SettingsStore) {
+    let (minimum, maximum, _) = timeline_zoom_settings(settings);
+    model.clamp_timeline_zoom(
+        zoom_percent_to_scale(minimum),
+        zoom_percent_to_scale(maximum),
+    );
+}
+
 pub(super) fn sync_timeline_zoom_settings(window: &TimelineWindow, settings: &SettingsStore) {
     let (minimum, maximum, _) = timeline_zoom_settings(settings);
-    window.set_zoom_min(minimum.round() as i32);
-    window.set_zoom_max(maximum.round() as i32);
-    let current = scale_to_zoom_percent(window.get_pixels_per_frame()).clamp(minimum, maximum);
-    window.set_pixels_per_frame(zoom_percent_to_scale(current));
+    let minimum_percent = minimum.round() as i32;
+    let maximum_percent = maximum.round() as i32;
+    window.set_zoom_min(minimum_percent);
+    window.set_zoom_max(maximum_percent);
+    window.set_pixels_per_frame(clamp_timeline_zoom_scale(
+        window.get_pixels_per_frame(),
+        minimum_percent,
+        maximum_percent,
+    ));
 }
 
 fn clamp_viewport(value: f32, visible: f32, viewport: f32) -> f32 {

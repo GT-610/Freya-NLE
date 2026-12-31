@@ -600,6 +600,13 @@ export component TimelineWindow inherits Window {
             min(0px, anchor-x - anchor-frame * new-scale * 1px)
         );
         root.zoom-percent-text = bounded;
+        root.report-timeline-view();
+    }
+
+    // Reports a user-driven view change to the host so it is remembered with
+    // the active project. Programmatic restoration only sets the bound
+    // properties and does not fire the ScrollView `scrolled` callback.
+    function report-timeline-view() {
         root.timeline-view-changed(root.pixels-per-frame, root.viewport-x / 1px, root.viewport-y / 1px);
     }
 
@@ -822,14 +829,14 @@ export component TimelineWindow inherits Window {
         root.pixels-per-frame = result.pixels-per-frame;
         root.viewport-x = result.viewport-x * 1px;
         root.viewport-y = result.viewport-y * 1px;
-        root.timeline-view-changed(root.pixels-per-frame, root.viewport-x / 1px, root.viewport-y / 1px);
+        root.report-timeline-view();
         return true;
     }
 
     function scroll-layers(delta-y: length) -> bool {
         let minimum = min(0px, layer-scroll.visible-height - layer-scroll.viewport-height);
         root.viewport-y = max(minimum, min(0px, root.viewport-y + delta-y));
-        root.timeline-view-changed(root.pixels-per-frame, root.viewport-x / 1px, root.viewport-y / 1px);
+        root.report-timeline-view();
         return true;
     }
 
@@ -1134,6 +1141,9 @@ export component TimelineWindow inherits Window {
                 viewport-height: self.visible-height;
                 viewport-x <=> root.viewport-x;
                 mouse-drag-pan-enabled: false;
+                // Dragging the built-in scrollbar thumb changes viewport-x
+                // directly, so report it like any other user scroll.
+                scrolled => { root.report-timeline-view(); }
                 for tick in root.ruler-tick-count: Rectangle {
                     x: tick * root.ruler-tick-interval * root.pixels-per-frame * 1px;
                     width: 1px;
@@ -1267,6 +1277,9 @@ export component TimelineWindow inherits Window {
                 viewport-width: self.visible-width;
                 viewport-height: root.layers.length * root.timeline-track-height * 1px;
                 viewport-y <=> root.viewport-y;
+                // Wheel scrolling goes through scroll-requested above;
+                // dragging the vertical scrollbar only fires `scrolled`.
+                scrolled => { root.report-timeline-view(); }
                 for layer in root.layers: LayerHeaderItem {
                     select-contents(layer) => { root.layer-select-contents(layer); }
                     y: layer.index * root.timeline-track-height * 1px;
@@ -1303,6 +1316,9 @@ export component TimelineWindow inherits Window {
                 viewport-x <=> root.viewport-x;
                 viewport-y <=> root.viewport-y;
                 mouse-drag-pan-enabled: false;
+                // Built-in horizontal and vertical scrollbar drags update the
+                // bound viewports without calling apply-timeline-scroll.
+                scrolled => { root.report-timeline-view(); }
 
                 background-touch := TouchArea {
                         x: -root.viewport-x;

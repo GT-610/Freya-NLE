@@ -18,6 +18,7 @@ use crate::settings::{
     project_defaults, sync_text_palette, sync_text_presets, sync_timeline_runtime_settings,
     system_theme_index,
 };
+use crate::shortcuts::reconcile_timeline_zoom;
 use crate::{
     AboutWindow, AppTheme, BackupEntryData, BackupHistoryWindow, BackupProjectData,
     EasingConfigWindow, ExportWindow, LayerSettingsWindow, LogWindow, MainWindow, MarkNoteWindow,
@@ -1195,6 +1196,10 @@ impl LifecycleUi {
 
     pub(super) fn sync_live_settings(&self) {
         let settings = self.settings.borrow();
+        // Lowering the zoom limit also has to clamp the viewports of open
+        // projects, not just the active window, so a project selected later
+        // cannot restore a zoom the new limits no longer allow.
+        reconcile_timeline_zoom(&mut self.model.borrow_mut(), &settings);
         let previous_language = current_ui_language();
         let language_changed = match select_bundled_ui_translation(&settings) {
             Ok(language) => language != previous_language,
