@@ -175,50 +175,7 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
         })
         .collect::<Vec<_>>();
     update_vec_model(&clip_model, clips);
-    let kinds = workspace.object_kinds_at_playhead();
-    // The panel stores a kind id; the combo box shows its localized label. A
-    // kind that disappears from the frame falls back to "all" so the list never
-    // filters itself empty.
-    let labels = kinds
-        .iter()
-        .map(|kind| object_kind_label(kind))
-        .collect::<Vec<_>>();
-    let mut filter = timeline.get_object_kind_filter_value().to_string();
-    if !kinds.iter().any(|kind| kind == &filter) {
-        filter.clear();
-        timeline.set_object_kind_filter_value(SharedString::default());
-    }
-    let label = kinds
-        .iter()
-        .position(|kind| kind == &filter)
-        .and_then(|index| labels.get(index).cloned())
-        .unwrap_or_default();
-    if timeline.get_object_kind_label() != label {
-        timeline.set_object_kind_label(SharedString::from(label));
-    }
-    update_vec_model(
-        &timeline.get_object_kind_filters(),
-        labels
-            .into_iter()
-            .map(SharedString::from)
-            .collect::<Vec<_>>(),
-    );
-    let objects = workspace
-        .objects_at_playhead()
-        .into_iter()
-        .filter(|object| filter.is_empty() || object.clip_type == filter)
-        .map(|object| TimelineObjectData {
-            clip_id: object.clip_id,
-            label: SharedString::from(localized_effect_metadata(&object.label).into_owned()),
-            layer: object.layer,
-            kind: SharedString::from(object.clip_type),
-            locked: object.locked,
-            selected: object.selected,
-            clip_by_upper_object: object.clip_by_upper_object,
-        })
-        .collect::<Vec<_>>();
-    update_vec_model(&timeline.get_objects(), objects.clone());
-    sync_object_rows(timeline, objects);
+    sync_object_list(timeline, workspace);
     let selected_layer = workspace.selected_layer();
     let scene = workspace.selected_scene_document();
     let layer_settings = workspace.layer_settings();
@@ -555,6 +512,58 @@ pub(super) fn sync_transport(
     // Mark state follows the playhead, so it belongs to the transport sync
     // rather than to the project-wide sync.
     sync_marks(main, timeline, model);
+    // The Objects panel lists the objects covering the current frame. Seeks,
+    // scrubs and playback only run the transport sync, so the list and its kind
+    // filter must be refreshed here as well, not only on full window syncs.
+    sync_object_list(timeline, workspace);
+}
+
+/// Projects the Objects panel for the current playhead and kind filter.
+fn sync_object_list(timeline: &TimelineWindow, workspace: &freya_nle_app::WorkspaceModel) {
+    let kinds = workspace.object_kinds_at_playhead();
+    // The panel stores a kind id; the combo box shows its localized label. A
+    // kind that disappears from the frame falls back to "all" so the list never
+    // filters itself empty.
+    let labels = kinds
+        .iter()
+        .map(|kind| object_kind_label(kind))
+        .collect::<Vec<_>>();
+    let mut filter = timeline.get_object_kind_filter_value().to_string();
+    if !kinds.iter().any(|kind| kind == &filter) {
+        filter.clear();
+        timeline.set_object_kind_filter_value(SharedString::default());
+    }
+    let label = kinds
+        .iter()
+        .position(|kind| kind == &filter)
+        .and_then(|index| labels.get(index).cloned())
+        .unwrap_or_default();
+    if timeline.get_object_kind_label() != label {
+        timeline.set_object_kind_label(SharedString::from(label));
+    }
+    update_vec_model(
+        &timeline.get_object_kind_filters(),
+        labels
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    );
+    let objects = workspace
+        .objects_at_playhead()
+        .into_iter()
+        .filter(|object| filter.is_empty() || object.clip_type == filter)
+        .map(|object| TimelineObjectData {
+            clip_id: object.clip_id,
+            label: SharedString::from(localized_effect_metadata(&object.label).into_owned()),
+            layer: object.layer,
+            kind: SharedString::from(object.clip_type),
+            locked: object.locked,
+            selected: object.selected,
+            clip_by_upper_object: object.clip_by_upper_object,
+        })
+        .collect::<Vec<_>>();
+    update_vec_model(&timeline.get_objects(), objects.clone());
+    sync_object_rows(timeline, objects);
 }
 
 /// Nominal frame rate for the timecode readings.
@@ -751,5 +760,52 @@ mod tests {
         sync_object_rows(&timeline, shifted);
         release(unlocked);
         assert_eq!(moved.get(), None, "rows changed between press and release");
+    }
+
+    #[test]
+    fn transport_seek_refreshes_the_objects_panel_for_the_new_frame() {
+        i_slint_backend_testing::init_no_event_loop();
+        let main = MainWindow::new().unwrap();
+        let timeline = TimelineWindow::new().unwrap();
+        timeline.set_objects(ModelRc::new(VecModel::<TimelineObjectData>::default()));
+        timeline.set_object_rows(ModelRc::new(VecModel::<TimelineObjectData>::default()));
+        let mut model = ApplicationModel::default();
+        let project = freya_nle_app::ProjectSession::from_json(
+            br#"{
+            "version": 3,
+            "scenes": [{"id": 1, "name": "Root", "duration": 300}],
+            "clips": [
+                {"id": 1, "sceneId": 1, "type": "text", "label": "Title",
+                 "start": 0, "duration": 40, "layer": 0},
+                {"id": 2, "sceneId": 1, "type": "image", "label": "Logo",
+                 "start": 60, "duration": 40, "layer": 1}
+            ]
+        }"#,
+        )
+        .unwrap();
+        model.add_project_session(project);
+        sync_windows(&main, &timeline, &model);
+        assert_eq!(timeline.get_objects().row_count(), 1);
+        assert_eq!(timeline.get_objects().row_data(0).unwrap().clip_id, 1);
+        assert_eq!(timeline.get_object_rows().row_data(0).unwrap().clip_id, 1);
+
+        // Scrubbing and frame stepping run only the transport projection.
+        model.current_workspace_mut().unwrap().seek(70);
+        sync_transport(&main, &timeline, &model);
+        assert_eq!(timeline.get_playhead(), 70);
+        assert_eq!(timeline.get_objects().row_count(), 1);
+        assert_eq!(timeline.get_objects().row_data(0).unwrap().clip_id, 2);
+        assert_eq!(timeline.get_object_rows().row_data(0).unwrap().clip_id, 2);
+        assert_eq!(timeline.get_objects().row_data(0).unwrap().kind, "image");
+        assert_eq!(
+            timeline.get_object_rows().row_data(0).unwrap().kind,
+            "image"
+        );
+
+        // Moving to a gap clears both lists.
+        model.current_workspace_mut().unwrap().seek(50);
+        sync_transport(&main, &timeline, &model);
+        assert_eq!(timeline.get_objects().row_count(), 0);
+        assert_eq!(timeline.get_object_rows().row_count(), 0);
     }
 }
