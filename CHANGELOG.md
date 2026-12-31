@@ -45,6 +45,27 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Disabled AviUtl2 placeholder effects now show their preserved `aup2Items`
+  parameters as read-only rows in object settings. The values were already kept
+  in the project, but the panel only expanded classic `exoTracks` and `exoChecks`
+  groups, so an unmapped filter appeared with no settings at all.
+- Each open project keeps its own timeline zoom and scroll offsets. Panning a
+  long project past its end no longer leaves a shorter tab selected with an
+  empty-looking timeline view. The project tab strip also scrolls the newly
+  selected tab into view when more than five projects overflow the strip.
+- Choosing Editing, Animation or Audio layout from the merged workspace now
+  leaves merged mode as well: the inline preview is removed, the standalone
+  preview window returns, and the menu offers "Merge workspace" again.
+- AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
+  right or justified); vertical-writing labels stay at the default and remain
+  available in the original items.
+- Recovery no longer lists snapshots belonging to projects that are still open.
+  Those live snapshots were being shown as "recovered after an abnormal
+  interruption" when the launcher was opened from File → New Project.
+- Import report notes and the clean "Export complete" result are shown in
+  Simplified Chinese and Japanese. Imported effect names, script names and
+  technical identifiers stay verbatim; an unrecognised diagnostic is left
+  unchanged rather than partly rewritten.
 - Timeline audio decoders now carry the source file's modified time and length;
   replacing an audio file at the same path reopens the decoder and updates script
   audio on the next preview mix while ordinary edits keep the warm decoder. A
