@@ -14,6 +14,100 @@ fn clearing_a_shortcut_disables_it_instead_of_restoring_the_default() {
 }
 
 #[test]
+fn switching_projects_restores_each_timeline_view_without_carrying_a_pan() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let model = Rc::new(RefCell::new(freya_nle_app::ApplicationModel::default()));
+    {
+        let model = model.clone();
+        timeline.on_timeline_view_changed(move |pixels, viewport_x, viewport_y| {
+            model
+                .borrow_mut()
+                .remember_timeline_view(pixels, viewport_x, viewport_y);
+        });
+    }
+    model
+        .borrow_mut()
+        .create_project(freya_nle_app::ProjectDefaults::default());
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(timeline.get_viewport_x(), 0.0);
+    // The timeline reports user pans/zooms through this callback; Rust keeps
+    // the value with the active project.
+    timeline.invoke_timeline_view_changed(1.75, -820.0, -64.0);
+    assert_eq!(
+        model.borrow().current_timeline_view(),
+        Some(freya_nle_app::TimelineViewState {
+            pixels_per_frame: 1.75,
+            viewport_x: -820.0,
+            viewport_y: -64.0,
+        })
+    );
+
+    // Selecting a new short tab must start at its own origin and zoom instead
+    // of inheriting the long project's scroll offset.
+    model
+        .borrow_mut()
+        .create_project(freya_nle_app::ProjectDefaults::default());
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(timeline.get_viewport_x(), 0.0);
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+    timeline.invoke_timeline_view_changed(0.5, -10.0, 0.0);
+
+    // Returning restores both the zoom and the pan of that project.
+    assert!(model.borrow_mut().select_project(0));
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 1.75);
+    assert_eq!(timeline.get_viewport_x(), -820.0);
+    assert_eq!(timeline.get_viewport_y(), -64.0);
+    assert!(model.borrow_mut().select_project(1));
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 0.5);
+    assert_eq!(timeline.get_viewport_x(), -10.0);
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+}
+
+#[test]
+fn an_overflowing_project_strip_reveals_the_new_active_tab() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    main.window().set_size(slint::PhysicalSize::new(640, 400));
+    let tabs = (0..6)
+        .map(|index| crate::ProjectTabData {
+            name: format!("Project {}", index + 1).into(),
+            dirty: false,
+        })
+        .collect::<Vec<_>>();
+    main.set_project_tabs(slint::ModelRc::new(slint::VecModel::from(tabs)));
+    main.set_current_project(0);
+    main.show().expect("show preview");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert_eq!(main.get_project_tab_viewport_offset(), 0.0);
+
+    // The sixth tab sits past the 640px strip's right edge; selecting it must
+    // scroll the strip left rather than leaving the active project hidden.
+    main.set_current_project(5);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert!(
+        main.get_project_tab_viewport_offset() < -60.0,
+        "selected tab should be scrolled into view, offset was {}",
+        main.get_project_tab_viewport_offset()
+    );
+
+    // Selecting the first tab brings the strip back to its origin.
+    main.set_current_project(0);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert_eq!(main.get_project_tab_viewport_offset(), 0.0);
+}
+
+#[test]
 fn workspace_presets_keep_window_origins_on_the_current_monitor() {
     for screen in [
         WindowGeometry::new(-1920, 0, 1920, 1000),

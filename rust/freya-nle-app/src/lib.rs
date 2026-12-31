@@ -60,6 +60,24 @@ pub struct ProjectTab {
     pub dirty: bool,
 }
 
+/// The timeline viewport and zoom a project was last shown with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineViewState {
+    pub pixels_per_frame: f32,
+    pub viewport_x: f32,
+    pub viewport_y: f32,
+}
+
+impl Default for TimelineViewState {
+    fn default() -> Self {
+        Self {
+            pixels_per_frame: 1.0,
+            viewport_x: 0.0,
+            viewport_y: 0.0,
+        }
+    }
+}
+
 /// Project/window lifecycle state that does not depend on a GUI framework.
 pub struct ApplicationModel {
     projects: Vec<ProjectEntry>,
@@ -85,6 +103,7 @@ struct ProjectEntry {
     workspace: WorkspaceModel,
     untitled_name: String,
     recovery: ProjectRecoveryState,
+    timeline_view: TimelineViewState,
 }
 
 struct ProjectRecoveryState {
@@ -393,6 +412,7 @@ impl ApplicationModel {
             workspace,
             untitled_name,
             recovery: ProjectRecoveryState::new(),
+            timeline_view: TimelineViewState::default(),
         });
         self.current_project = Some(index);
         index
@@ -409,6 +429,7 @@ impl ApplicationModel {
             workspace.set_undo_limit(self.undo_limit);
             self.projects[index].instance_id = self.allocate_project_instance_id();
             self.projects[index].workspace = workspace;
+            self.projects[index].timeline_view = TimelineViewState::default();
             return Ok(index);
         }
         Ok(self.add_project_session(project))
@@ -426,6 +447,42 @@ impl ApplicationModel {
         }
         self.current_project = Some(index);
         true
+    }
+
+    /// The zoom and scroll offsets of the active project's timeline.
+    pub fn current_timeline_view(&self) -> Option<TimelineViewState> {
+        self.current_project
+            .and_then(|index| self.projects.get(index))
+            .map(|project| project.timeline_view)
+    }
+
+    /// Keeps a timeline scroll or zoom with the project it belongs to.
+    ///
+    /// Each open tab has its own view, so panning a long project past its end
+    /// cannot leave a shorter project looking empty when it is selected.
+    pub fn remember_timeline_view(
+        &mut self,
+        pixels_per_frame: f32,
+        viewport_x: f32,
+        viewport_y: f32,
+    ) {
+        if !pixels_per_frame.is_finite()
+            || pixels_per_frame <= 0.0
+            || !viewport_x.is_finite()
+            || !viewport_y.is_finite()
+        {
+            return;
+        }
+        if let Some(entry) = self
+            .current_project
+            .and_then(|index| self.projects.get_mut(index))
+        {
+            entry.timeline_view = TimelineViewState {
+                pixels_per_frame,
+                viewport_x,
+                viewport_y,
+            };
+        }
     }
 
     pub fn request_save_current_project(&mut self) -> LifecycleStep {
@@ -968,6 +1025,50 @@ mod tests {
         assert_eq!(app.current_project_index(), Some(1));
         assert_eq!(app.current_project_instance_id(), Some(third_id));
         assert_eq!(app.tabs()[1].name, "Untitled 3");
+    }
+
+    #[test]
+    fn timeline_view_is_remembered_per_project() {
+        let mut app = ApplicationModel::default();
+        assert_eq!(app.current_timeline_view(), None);
+        app.create_project(ProjectDefaults::default());
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState::default())
+        );
+        // A long project panned well past the short project's end.
+        app.remember_timeline_view(0.75, -934.0, -68.0);
+        app.create_project(ProjectDefaults::default());
+        // The new tab starts at its own origin instead of inheriting the pan.
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState::default())
+        );
+        app.remember_timeline_view(2.0, -120.0, 0.0);
+        assert!(app.select_project(0));
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 0.75,
+                viewport_x: -934.0,
+                viewport_y: -68.0,
+            })
+        );
+        assert!(app.select_project(1));
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 2.0,
+                viewport_x: -120.0,
+                viewport_y: 0.0,
+            })
+        );
+        // Invalid UI numbers never poison the saved view.
+        app.remember_timeline_view(f32::NAN, -50.0, 0.0);
+        app.remember_timeline_view(0.0, -50.0, 0.0);
+        app.remember_timeline_view(1.0, f32::INFINITY, 0.0);
+        assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 2.0);
+        assert_eq!(app.current_timeline_view().unwrap().viewport_x, -120.0);
     }
 
     #[test]

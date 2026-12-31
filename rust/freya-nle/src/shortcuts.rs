@@ -238,6 +238,13 @@ pub(super) fn install_keyboard_shortcuts(
             .note_release(alt, control, shift, meta);
     });
 
+    let view_model = model.clone();
+    timeline.on_timeline_view_changed(move |pixels_per_frame, viewport_x, viewport_y| {
+        view_model
+            .borrow_mut()
+            .remember_timeline_view(pixels_per_frame, viewport_x, viewport_y);
+    });
+
     let scroll_window = timeline.as_weak();
     let scroll_settings = settings.clone();
     timeline.on_timeline_scrolled(
@@ -781,6 +788,14 @@ fn dispatch_shortcut(
                 -1
             };
             step_timeline_zoom(&timeline_window, &settings.borrow(), direction);
+            let view = model.borrow().current_timeline_view();
+            if let Some(view) = view {
+                model.borrow_mut().remember_timeline_view(
+                    timeline_window.get_pixels_per_frame(),
+                    view.viewport_x,
+                    view.viewport_y,
+                );
+            }
         }
         ShortcutAction::MarkNote => timeline_window.invoke_edit_mark_note(),
         ShortcutAction::Copy

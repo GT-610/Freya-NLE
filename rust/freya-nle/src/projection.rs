@@ -42,6 +42,13 @@ pub(super) fn sync_transport_weak(
 
 pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: &ApplicationModel) {
     sync_project_tabs(main, timeline, model);
+    // Zoom and scroll are per project. Re-applying the active project's view
+    // also replaces a longer tab's pan when the selection changes.
+    if let Some(view) = model.current_timeline_view() {
+        timeline.set_pixels_per_frame(view.pixels_per_frame);
+        timeline.set_viewport_x(view.viewport_x);
+        timeline.set_viewport_y(view.viewport_y);
+    }
 
     let Some(workspace) = model.current_workspace() else {
         update_vec_model(&main.get_missing_media(), Vec::new());
