@@ -225,7 +225,6 @@ impl ApplicationModel {
         let claimed = self
             .projects
             .iter()
-            .filter(|project| project.recovery.claimed_id.is_some())
             .flat_map(|project| {
                 [
                     Some(project.recovery.id.as_str()),
@@ -247,9 +246,7 @@ impl ApplicationModel {
     pub fn recover_project(&mut self, id: &str) -> Result<usize, String> {
         if self.suppressed_recovery_ids.contains(id)
             || self.projects.iter().any(|project| {
-                project.recovery.claimed_id.is_some()
-                    && (project.recovery.claimed_id.as_deref() == Some(id)
-                        || project.recovery.id == id)
+                project.recovery.claimed_id.as_deref() == Some(id) || project.recovery.id == id
             })
         {
             return Err("the recovery snapshot is already in use".to_owned());
@@ -1598,7 +1595,13 @@ mod tests {
         interrupted.projects[index].recovery.last_backup = Instant::now() - Duration::from_secs(2);
         assert!(interrupted.update_recovery().is_empty());
         interrupted.flush_recovery();
-        assert_eq!(interrupted.recovery_entries().len(), 1);
+        assert_eq!(interrupted.recovery_store.entries().len(), 1);
+        assert!(
+            interrupted.recovery_entries().is_empty(),
+            "a snapshot belonging to an open project is not an orphan to recover"
+        );
+        let live_id = interrupted.projects[index].recovery.id.clone();
+        assert!(interrupted.recover_project(&live_id).is_err());
         drop(interrupted);
 
         let mut restarted = ApplicationModel::with_recovery_root(root.clone());
@@ -1704,7 +1707,7 @@ mod tests {
             app.workspace_mut(index).unwrap().project_mut().dirty = true;
             assert_eq!(app.request_recovery_backup(index), Ok(true));
             app.flush_recovery();
-            let normal = app.recovery_entries().pop().unwrap();
+            let normal = app.recovery_store.entries().pop().unwrap();
             let orphan_name = format!("{}-{}.aviqtl", normal.id, generate_recovery_id());
             let orphan_path = root.join(&orphan_name);
             let mut snapshot: serde_json::Value =
@@ -1765,7 +1768,8 @@ mod tests {
             assert_eq!(app.request_recovery_backup(index), Ok(true));
         }
         app.flush_recovery();
-        assert_eq!(app.recovery_entries().len(), 2);
+        assert_eq!(app.recovery_store.entries().len(), 2);
+        assert!(app.recovery_entries().is_empty());
 
         assert!(matches!(
             app.request_close_project(0),
@@ -1776,7 +1780,8 @@ mod tests {
             LifecycleStep::ProjectClosed { project_index: 0 }
         );
         app.flush_recovery();
-        assert_eq!(app.recovery_entries().len(), 1);
+        assert_eq!(app.recovery_store.entries().len(), 1);
+        assert!(app.recovery_entries().is_empty());
 
         assert_eq!(app.request_quit(false), LifecycleStep::QuitReady);
         app.flush_recovery();
