@@ -748,6 +748,9 @@ fn text_object(
             Value::from(format!("#{}", color.trim())),
         );
     }
+    if let Some(alignment) = effect.value("文字揃え").and_then(aup2_text_alignment) {
+        params.insert("alignment".to_owned(), Value::from(alignment));
+    }
     if let Some(decoration) = effect.value("文字装飾") {
         let decoration = decoration.to_owned();
         let shadow = effect.value("影・縁色").filter(|color| is_color(color));
@@ -779,6 +782,36 @@ fn text_object(
         clip_type: "text".to_owned(),
         effect: effect_document,
     })
+}
+
+/// Translates the horizontal part of an AviUtl2 alignment label.
+///
+/// AviUtl2 stores the label itself (`左寄せ[上]`, centre, right, justify, and
+/// vertical-writing variants). Freya's alignment is the Qt horizontal flag, so
+/// only the horizontal choice has a counterpart; vertical writing is left at
+/// the default and stays available in the original items.
+fn aup2_text_alignment(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if value.starts_with('縦') || lower.starts_with("vertical") {
+        return None;
+    }
+    if value.starts_with('左') || lower.starts_with("left") {
+        Some(1)
+    } else if value.starts_with('右') || lower.starts_with("right") {
+        Some(2)
+    } else if value.starts_with("中央")
+        || value.starts_with("居中")
+        || lower.starts_with("center")
+        || lower.starts_with("centre")
+    {
+        Some(4)
+    } else if value.starts_with("両端") || value.starts_with("均等") || lower.starts_with("justify")
+    {
+        Some(8)
+    } else {
+        None
+    }
 }
 
 fn figure_object(
@@ -1362,7 +1395,7 @@ video.scale=1\naudio.rate=48000\ndisplay.tempo.bpm=120.000000\ndisplay.tempo.bea
 display.tempo.offset=0.000000\n\
 [0]\nlayer=0\nframe=0,29\n\
 [0.0]\neffect.name=テキスト\nテキスト=見出し\\n二行目\nフォント=Yu Gothic UI\nサイズ=64.00\n\
-文字色=ff0000\n文字装飾=標準文字\n\
+文字色=ff0000\n文字揃え=左寄せ[上]\n文字装飾=標準文字\n\
 [0.1]\neffect.name=標準描画\nX=100.00\nY=-50.00\nZ=0.00\n中心X=0.00\n中心Y=0.00\n中心Z=0.00\n\
 X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0.00\n透明度=25.00\n合成モード=乗算\n\
 [1]\nlayer=1\nframe=10,39\n\
@@ -1410,6 +1443,7 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
         assert_eq!(text.params["fontFamily"], Value::from("Yu Gothic UI"));
         assert_eq!(text.params["fontSize"], Value::from(64.0));
         assert_eq!(text.params["color"], Value::from("#ff0000"));
+        assert_eq!(text.params["alignment"], Value::from(1));
         let transform = clip
             .effects
             .iter()
@@ -1422,6 +1456,21 @@ X軸回転=0.00\nY軸回転=0.00\nZ軸回転=15.00\n拡大率=50.00\n縦横比=0
         assert_eq!(transform.params["opacity"], Value::from(0.75));
         assert_eq!(transform.params["aspect"], Value::from(0.0));
         assert_eq!(transform.params["blendMode"], Value::from("乗算"));
+    }
+
+    #[test]
+    fn aup2_text_alignment_keeps_its_horizontal_choice() {
+        assert_eq!(aup2_text_alignment("左寄せ[上]"), Some(1));
+        assert_eq!(aup2_text_alignment("中央揃え[中]"), Some(4));
+        assert_eq!(aup2_text_alignment("右寄せ[下]"), Some(2));
+        assert_eq!(aup2_text_alignment("両端揃え[上]"), Some(8));
+        assert_eq!(aup2_text_alignment("Left [top]"), Some(1));
+        assert_eq!(aup2_text_alignment("centre"), Some(4));
+        // Vertical writing has no counterpart; guessing horizontal alignment
+        // would lay out every column with the wrong anchor.
+        assert_eq!(aup2_text_alignment("縦書き左寄せ[上]"), None);
+        assert_eq!(aup2_text_alignment("Vertical center"), None);
+        assert_eq!(aup2_text_alignment(""), None);
     }
 
     #[test]
