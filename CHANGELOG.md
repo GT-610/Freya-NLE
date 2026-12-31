@@ -56,6 +56,11 @@ All notable changes to Freya NLE are documented in this file.
 - Choosing Editing, Animation or Audio layout from the merged workspace now
   leaves merged mode as well: the inline preview is removed, the standalone
   preview window returns, and the menu offers "Merge workspace" again.
+- Merging the workspace after starting with a short timeline restores the
+  preview pane's remembered height instead of leaving it at the 120px minimum.
+  The requested height is kept separately from the window-clamped visible pane,
+  so growing the window reveals the preview rather than freezing the startup
+  clamp.
 - AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
   right or justified); vertical-writing labels stay at the default and remain
   available in the original items.
