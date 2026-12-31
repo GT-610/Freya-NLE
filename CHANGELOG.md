@@ -68,6 +68,12 @@ All notable changes to Freya NLE are documented in this file.
 - The Objects panel now refreshes the objects at the current frame and its kind
   filter while seeking, scrubbing, stepping frames or playing, instead of keeping
   the rows from the last full window sync.
+- The export dialog's "Batch Output" heading, the object-kind filter label and
+  the palette controls now have Simplified Chinese and Japanese translations
+  instead of falling back to English. Parameterised accessibility labels such
+  as "Recover {}", the version-history actions and the plain "Save" action are
+  translated too. A unit test checks every `@tr` message in the Slint sources,
+  including contextual and parameterised forms, against both catalogs.
 - AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
   right or justified); vertical-writing labels stay at the default and remain
   available in the original items.
