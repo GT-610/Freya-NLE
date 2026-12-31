@@ -74,6 +74,10 @@ All notable changes to Freya NLE are documented in this file.
   as "Recover {}", the version-history actions and the plain "Save" action are
   translated too. A unit test checks every `@tr` message in the Slint sources,
   including contextual and parameterised forms, against both catalogs.
+- Switching the theme now also updates the Layer Settings, mark-note and
+  version-history dialogs. Those three windows were missing from the live
+  theme refresh, so they kept the previous theme (for example a dark Layer
+  Settings dialog over a light timeline).
 - AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
   right or justified); vertical-writing labels stay at the default and remain
   available in the original items.
