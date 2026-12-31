@@ -227,14 +227,6 @@ pub(super) fn install_export_callbacks(
         let Some(window) = start_window.upgrade() else {
             return;
         };
-        let plugins_restoring = {
-            let application = start_model.borrow();
-            audio_plugin_restoration_pending(&application, &start_discovery)
-        };
-        if plugins_restoring {
-            show_export_result(&window, false, &plugin_restore_pending_message());
-            return;
-        }
         let Some((project_instance_id, project)) = current_export_project(&start_model.borrow())
         else {
             show_export_result(
@@ -255,6 +247,16 @@ pub(super) fn install_export_callbacks(
                 return;
             }
         };
+        if request.mode == ExportMode::Video {
+            let plugins_restoring = {
+                let application = start_model.borrow();
+                audio_plugin_restoration_pending(&application, &start_discovery)
+            };
+            if plugins_restoring {
+                show_export_result(&window, false, &plugin_restore_pending_message());
+                return;
+            }
+        }
         let runtime_settings = export_runtime_settings(&start_settings.borrow());
         match start_manager.borrow_mut().start(
             project_instance_id,
@@ -618,7 +620,12 @@ pub(super) fn install_export_callbacks(
             sync_batch(&window, &batch_start_queue.borrow());
             return;
         }
-        let plugins_restoring = {
+        let processes_audio = batch_start_queue
+            .borrow()
+            .items()
+            .iter()
+            .any(|item| item.request.mode == ExportMode::Video);
+        let plugins_restoring = processes_audio && {
             let application = batch_start_model.borrow();
             audio_plugin_restoration_pending(&application, &batch_start_discovery)
         };
@@ -698,7 +705,12 @@ pub(super) fn install_export_callbacks(
         let Some(window) = batch_resume_window.upgrade() else {
             return;
         };
-        let plugins_restoring = {
+        let processes_audio = batch_resume_queue
+            .borrow()
+            .items()
+            .iter()
+            .any(|item| item.request.mode == ExportMode::Video);
+        let plugins_restoring = processes_audio && {
             let application = batch_resume_model.borrow();
             audio_plugin_restoration_pending(&application, &batch_resume_discovery)
         };

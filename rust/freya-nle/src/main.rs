@@ -798,19 +798,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .retry_deferred_audio_plugin_hydration(&catalog)
         };
         if let Some(hydration) = deferred_hydration {
+            let mut status_parts = Vec::new();
             if hydration.hydrated > 0 {
+                status_parts.push(format!("restored {} project plugin(s)", hydration.hydrated));
                 log::info!(
                     target: "plugin",
                     "Restored {} deferred audio plugin(s)",
                     hydration.hydrated
                 );
-                if let Some(window) = animation_settings.upgrade() {
+            }
+            if hydration.deferred > 0 {
+                status_parts.push(format!(
+                    "waiting for the current edit to finish to restore {} project plugin(s)",
+                    hydration.deferred
+                ));
+            }
+            if !hydration.errors.is_empty() {
+                status_parts.push(format!(
+                    "{} project plugin(s) unavailable",
+                    hydration.errors.len()
+                ));
+            }
+            let status = if status_parts.is_empty() {
+                "Audio plugins · ready".to_owned()
+            } else {
+                format!("Audio plugins · {}", status_parts.join(" · "))
+            };
+            for error in &hydration.errors {
+                log::warn!(target: "plugin", "Audio plugin restore warning: {error}");
+            }
+            if let Some(window) = animation_settings.upgrade() {
+                window.set_plugin_scan_status(SharedString::from(status));
+                if hydration.hydrated > 0 {
                     let effect_catalog = animation_effect_catalog.borrow();
                     sync_object_settings(&window, &animation_model.borrow(), &effect_catalog);
                 }
-            }
-            for error in hydration.errors {
-                log::warn!(target: "plugin", "Audio plugin restore warning: {error}");
             }
         }
         {
