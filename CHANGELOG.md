@@ -78,6 +78,15 @@ All notable changes to Freya NLE are documented in this file.
   version-history dialogs. Those three windows were missing from the live
   theme refresh, so they kept the previous theme (for example a dark Layer
   Settings dialog over a light timeline).
+- Lowering the timeline zoom limits now clamps the remembered view of every
+  open project, including inactive tabs, and restoring a view stays within
+  the active limits instead of undoing the clamp on the next window sync.
+- Dragging the built-in scrollbars in the timeline, ruler or layer column now
+  updates the project's remembered pan/scroll position too, so selecting a
+  clip or syncing the window no longer jumps the view back.
+- Import notes for ExEdit scripts rejected by the source budget now keep
+  script names containing spaces intact and translate the known budget
+  reasons in both Simplified Chinese and Japanese.
 - AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
   right or justified); vertical-writing labels stay at the default and remain
   available in the original items.
