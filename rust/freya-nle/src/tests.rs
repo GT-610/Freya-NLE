@@ -108,6 +108,34 @@ fn an_overflowing_project_strip_reveals_the_new_active_tab() {
 }
 
 #[test]
+fn choosing_an_editor_layout_leaves_the_merged_workspace() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    timeline.show().expect("show timeline");
+    timeline.set_preview_visible(true);
+    crate::lifecycle::sync_workspace_presentation(&main, &timeline);
+    assert!(main.get_merged_workspace());
+    assert!(!main.window().is_visible());
+    assert!(timeline.get_preview_visible());
+
+    // Editing, animation and audio layouts all separate the preview, so they
+    // must clear the inline preview and the menu's merged state together.
+    assert!(crate::lifecycle::leave_merged_workspace_for_editor_layout(
+        &main, &timeline
+    ));
+    assert!(!timeline.get_preview_visible());
+    assert!(!main.get_merged_workspace());
+    assert!(main.window().is_visible());
+    assert!(
+        !crate::lifecycle::leave_merged_workspace_for_editor_layout(&main, &timeline),
+        "an already separate workspace needs no mode change"
+    );
+}
+
+#[test]
 fn workspace_presets_keep_window_origins_on_the_current_monitor() {
     for screen in [
         WindowGeometry::new(-1920, 0, 1920, 1000),

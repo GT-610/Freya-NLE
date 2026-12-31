@@ -119,6 +119,24 @@ pub(super) fn sync_workspace_presentation(main: &MainWindow, timeline: &Timeline
     }
 }
 
+/// Editor layouts place the preview in its own window.
+///
+/// Choosing one from the merged workspace must therefore leave that mode as
+/// well as moving the windows: otherwise the preview window reappears while
+/// the timeline keeps its inline copy and the menu still offers "separate".
+/// Returns whether the merged mode was turned off, so the caller can persist it.
+pub(super) fn leave_merged_workspace_for_editor_layout(
+    main: &MainWindow,
+    timeline: &TimelineWindow,
+) -> bool {
+    if !timeline.get_preview_visible() {
+        return false;
+    }
+    timeline.set_preview_visible(false);
+    sync_workspace_presentation(main, timeline);
+    true
+}
+
 pub(super) struct WindowRefs<'a> {
     pub(super) launcher: &'a ProjectLauncherWindow,
     pub(super) recovery: &'a ProjectRecoveryWindow,
@@ -523,6 +541,15 @@ impl LifecycleUi {
                 apply_window_geometry(window, geometry, reference_scale);
             }
             return;
+        }
+        if matches!(action, "editing" | "animation" | "audio")
+            && leave_merged_workspace_for_editor_layout(&main, &timeline)
+        {
+            let mut settings = self.settings.borrow().snapshot();
+            settings.insert("timelinePreviewVisible".into(), serde_json::json!(false));
+            if let Err(message) = self.settings.borrow_mut().apply(settings) {
+                crate::dialogs::show_error_dialog(&message);
+            }
         }
         let defaults = editor_layout(screen, action);
         let saved = self
