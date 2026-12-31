@@ -313,7 +313,7 @@ fn hide_window<W: slint::ComponentHandle>(window: &slint::Weak<W>) {
 /// OS appearance cannot leave a light titlebar above dark content.
 ///
 /// A macro rather than a function because `ComponentHandle::global` is bound to
-/// the component type, and these are seventeen different generated types.
+/// the component type, and these are eighteen different generated types.
 macro_rules! apply_theme {
     ($windows:expr, $window:ident, $theme_index:expr, $dark:expr) => {
         if let Some(window) = $windows.$window.upgrade() {
@@ -1247,6 +1247,8 @@ impl LifecycleUi {
         apply_theme!(self, launcher, theme_index, dark);
         apply_theme!(self, recovery, theme_index, dark);
         apply_theme!(self, save_confirmation, theme_index, dark);
+        apply_theme!(self, mark_note, theme_index, dark);
+        apply_theme!(self, backup_history, theme_index, dark);
         apply_theme!(self, main, theme_index, dark);
         apply_theme!(self, timeline, theme_index, dark);
         if language_changed && let Some(window) = self.timeline.upgrade() {
@@ -1272,6 +1274,7 @@ impl LifecycleUi {
         }
         apply_theme!(self, project_settings, theme_index, dark);
         apply_theme!(self, scene_settings, theme_index, dark);
+        apply_theme!(self, layer_settings, theme_index, dark);
         apply_theme!(self, system_settings, theme_index, dark);
         apply_theme!(self, export, theme_index, dark);
         if language_changed
@@ -1688,6 +1691,44 @@ fn sync_recovery_entries(
 #[cfg(test)]
 mod tests {
     use super::import_notes_report;
+
+    /// Every independent window on `LifecycleUi` must be included when the
+    /// theme changes. A window left out keeps the previous theme until the app
+    /// restarts (the layer settings dialog stayed dark in a light workspace).
+    #[test]
+    fn every_lifecycle_window_receives_the_theme_change() {
+        let source = include_str!("lifecycle.rs");
+        let struct_start = source
+            .find("pub(super) struct LifecycleUi {")
+            .expect("struct");
+        let struct_body = &source[struct_start..];
+        let struct_end = struct_body.find("\n}").expect("struct end");
+        let mut window_fields = Vec::new();
+        for line in struct_body[..struct_end].lines() {
+            if let Some(rest) = line.trim().strip_prefix("pub(super) ")
+                && let Some((name, _)) = rest.split_once(": slint::Weak<")
+            {
+                window_fields.push(name.trim().to_owned());
+            }
+        }
+        assert!(window_fields.len() >= 18, "{window_fields:?}");
+        let theme_block = source
+            .split("let theme_index = system_theme_index(&settings);")
+            .nth(1)
+            .expect("theme application block");
+        let mut themed = Vec::new();
+        for line in theme_block.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("apply_theme!(self, ")
+                && let Some((name, _)) = rest.split_once(',')
+            {
+                themed.push(name.trim().to_owned());
+            }
+        }
+        window_fields.sort();
+        themed.sort();
+        assert_eq!(window_fields, themed);
+    }
 
     #[test]
     fn import_notes_group_repeats_and_keep_the_total() {
