@@ -87,6 +87,13 @@ All notable changes to Freya NLE are documented in this file.
 - Import notes for ExEdit scripts rejected by the source budget now keep
   script names containing spaces intact and translate the known budget
   reasons in both Simplified Chinese and Japanese.
+- Effect display names containing `: ` now preserve the full name when a
+  known diagnostic is translated, and the Japanese budget reason uses the
+  attributive form `超えている` before `ため`.
+- When the window widens or the timeline's content or layer list shrinks, an
+  out-of-range horizontal or vertical scroll offset is clamped and reported
+  back to the active project, so the remembered view matches the displayed
+  position and a later selection or project switch does not jump away.
 - AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
   right or justified); vertical-writing labels stay at the default and remain
   available in the original items.
