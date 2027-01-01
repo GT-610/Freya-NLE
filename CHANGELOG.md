@@ -45,6 +45,65 @@ All notable changes to Freya NLE are documented in this file.
   [developer notes](https://aviqtl.gt610.dpdns.org/developer/aup2-project-files).
 
 ### Fixed
+- Disabled AviUtl2 placeholder effects now show their preserved `aup2Items`
+  parameters as read-only rows in object settings. The values were already kept
+  in the project, but the panel only expanded classic `exoTracks` and `exoChecks`
+  groups, so an unmapped filter appeared with no settings at all.
+- Each open project keeps its own timeline zoom and scroll offsets. Panning a
+  long project past its end no longer leaves a shorter tab selected with an
+  empty-looking timeline view. The project tab strip also scrolls the newly
+  selected tab into view when more than five projects overflow the strip.
+- Choosing Editing, Animation or Audio layout from the merged workspace now
+  leaves merged mode as well: the inline preview is removed, the standalone
+  preview window returns, and the menu offers "Merge workspace" again.
+- Merging the workspace after starting with a short timeline restores the
+  preview pane's remembered height instead of leaving it at the 120px minimum.
+  The requested height is kept separately from the window-clamped visible pane,
+  so growing the window reveals the preview rather than freezing the startup
+  clamp.
+- Layer visibility/lock indicators, effect drag handles and the Objects panel's
+  object-kind icons are now vector images instead of font glyphs that could show
+  as empty replacement squares. Visibility uses an eye/eye-off pair and locked
+  layers show a padlock, coloured from the active theme.
+- The Objects panel now refreshes the objects at the current frame and its kind
+  filter while seeking, scrubbing, stepping frames or playing, instead of keeping
+  the rows from the last full window sync.
+- The export dialog's "Batch Output" heading, the object-kind filter label and
+  the palette controls now have Simplified Chinese and Japanese translations
+  instead of falling back to English. Parameterised accessibility labels such
+  as "Recover {}", the version-history actions and the plain "Save" action are
+  translated too. A unit test checks every `@tr` message in the Slint sources,
+  including contextual and parameterised forms, against both catalogs.
+- Switching the theme now also updates the Layer Settings, mark-note and
+  version-history dialogs. Those three windows were missing from the live
+  theme refresh, so they kept the previous theme (for example a dark Layer
+  Settings dialog over a light timeline).
+- Lowering the timeline zoom limits now clamps the remembered view of every
+  open project, including inactive tabs, and restoring a view stays within
+  the active limits instead of undoing the clamp on the next window sync.
+- Dragging the built-in scrollbars in the timeline, ruler or layer column now
+  updates the project's remembered pan/scroll position too, so selecting a
+  clip or syncing the window no longer jumps the view back.
+- Import notes for ExEdit scripts rejected by the source budget now keep
+  script names containing spaces intact and translate the known budget
+  reasons in both Simplified Chinese and Japanese.
+- Effect display names containing `: ` now preserve the full name when a
+  known diagnostic is translated, and the Japanese budget reason uses the
+  attributive form `超えている` before `ため`.
+- When the window widens or the timeline's content or layer list shrinks, an
+  out-of-range horizontal or vertical scroll offset is clamped and reported
+  back to the active project, so the remembered view matches the displayed
+  position and a later selection or project switch does not jump away.
+- AviUtl2 text objects import their horizontal `文字揃え` choice (left, centre,
+  right or justified); vertical-writing labels stay at the default and remain
+  available in the original items.
+- Recovery no longer lists snapshots belonging to projects that are still open.
+  Those live snapshots were being shown as "recovered after an abnormal
+  interruption" when the launcher was opened from File → New Project.
+- Import report notes and the clean "Export complete" result are shown in
+  Simplified Chinese and Japanese. Imported effect names, script names and
+  technical identifiers stay verbatim; an unrecognised diagnostic is left
+  unchanged rather than partly rewritten.
 - Timeline audio decoders now carry the source file's modified time and length;
   replacing an audio file at the same path reopens the decoder and updates script
   audio on the next preview mix while ordinary edits keep the warm decoder. A

@@ -18,6 +18,7 @@ use crate::settings::{
     project_defaults, sync_text_palette, sync_text_presets, sync_timeline_runtime_settings,
     system_theme_index,
 };
+use crate::shortcuts::reconcile_timeline_zoom;
 use crate::{
     AboutWindow, AppTheme, BackupEntryData, BackupHistoryWindow, BackupProjectData,
     EasingConfigWindow, ExportWindow, LayerSettingsWindow, LogWindow, MainWindow, MarkNoteWindow,
@@ -119,6 +120,24 @@ pub(super) fn sync_workspace_presentation(main: &MainWindow, timeline: &Timeline
     }
 }
 
+/// Editor layouts place the preview in its own window.
+///
+/// Choosing one from the merged workspace must therefore leave that mode as
+/// well as moving the windows: otherwise the preview window reappears while
+/// the timeline keeps its inline copy and the menu still offers "separate".
+/// Returns whether the merged mode was turned off, so the caller can persist it.
+pub(super) fn leave_merged_workspace_for_editor_layout(
+    main: &MainWindow,
+    timeline: &TimelineWindow,
+) -> bool {
+    if !timeline.get_preview_visible() {
+        return false;
+    }
+    timeline.set_preview_visible(false);
+    sync_workspace_presentation(main, timeline);
+    true
+}
+
 pub(super) struct WindowRefs<'a> {
     pub(super) launcher: &'a ProjectLauncherWindow,
     pub(super) recovery: &'a ProjectRecoveryWindow,
@@ -195,12 +214,13 @@ pub(super) fn show_fragment_report(model: &mut ApplicationModel) {
 /// A single unsupported filter is repeated once for every object that carries
 /// it, so the raw list for a large project is hundreds of identical lines.
 fn import_notes_report(notes: &[String]) -> String {
-    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for note in notes {
-        *counts.entry(note.as_str()).or_insert(0) += 1;
+        let note = crate::localization::localized_import_note(note);
+        *counts.entry(note).or_insert(0) += 1;
     }
     let mut groups = counts.into_iter().collect::<Vec<_>>();
-    groups.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    groups.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     let header = localized(
         "{} import note(s); repeated notes are grouped:",
         "导入说明共 {} 条（重复的已合并）：",
@@ -294,7 +314,7 @@ fn hide_window<W: slint::ComponentHandle>(window: &slint::Weak<W>) {
 /// OS appearance cannot leave a light titlebar above dark content.
 ///
 /// A macro rather than a function because `ComponentHandle::global` is bound to
-/// the component type, and these are seventeen different generated types.
+/// the component type, and these are eighteen different generated types.
 macro_rules! apply_theme {
     ($windows:expr, $window:ident, $theme_index:expr, $dark:expr) => {
         if let Some(window) = $windows.$window.upgrade() {
@@ -523,6 +543,15 @@ impl LifecycleUi {
                 apply_window_geometry(window, geometry, reference_scale);
             }
             return;
+        }
+        if matches!(action, "editing" | "animation" | "audio")
+            && leave_merged_workspace_for_editor_layout(&main, &timeline)
+        {
+            let mut settings = self.settings.borrow().snapshot();
+            settings.insert("timelinePreviewVisible".into(), serde_json::json!(false));
+            if let Err(message) = self.settings.borrow_mut().apply(settings) {
+                crate::dialogs::show_error_dialog(&message);
+            }
         }
         let defaults = editor_layout(screen, action);
         let saved = self
@@ -1167,6 +1196,10 @@ impl LifecycleUi {
 
     pub(super) fn sync_live_settings(&self) {
         let settings = self.settings.borrow();
+        // Lowering the zoom limit also has to clamp the viewports of open
+        // projects, not just the active window, so a project selected later
+        // cannot restore a zoom the new limits no longer allow.
+        reconcile_timeline_zoom(&mut self.model.borrow_mut(), &settings);
         let previous_language = current_ui_language();
         let language_changed = match select_bundled_ui_translation(&settings) {
             Ok(language) => language != previous_language,
@@ -1219,6 +1252,8 @@ impl LifecycleUi {
         apply_theme!(self, launcher, theme_index, dark);
         apply_theme!(self, recovery, theme_index, dark);
         apply_theme!(self, save_confirmation, theme_index, dark);
+        apply_theme!(self, mark_note, theme_index, dark);
+        apply_theme!(self, backup_history, theme_index, dark);
         apply_theme!(self, main, theme_index, dark);
         apply_theme!(self, timeline, theme_index, dark);
         if language_changed && let Some(window) = self.timeline.upgrade() {
@@ -1244,6 +1279,7 @@ impl LifecycleUi {
         }
         apply_theme!(self, project_settings, theme_index, dark);
         apply_theme!(self, scene_settings, theme_index, dark);
+        apply_theme!(self, layer_settings, theme_index, dark);
         apply_theme!(self, system_settings, theme_index, dark);
         apply_theme!(self, export, theme_index, dark);
         if language_changed
@@ -1660,6 +1696,44 @@ fn sync_recovery_entries(
 #[cfg(test)]
 mod tests {
     use super::import_notes_report;
+
+    /// Every independent window on `LifecycleUi` must be included when the
+    /// theme changes. A window left out keeps the previous theme until the app
+    /// restarts (the layer settings dialog stayed dark in a light workspace).
+    #[test]
+    fn every_lifecycle_window_receives_the_theme_change() {
+        let source = include_str!("lifecycle.rs");
+        let struct_start = source
+            .find("pub(super) struct LifecycleUi {")
+            .expect("struct");
+        let struct_body = &source[struct_start..];
+        let struct_end = struct_body.find("\n}").expect("struct end");
+        let mut window_fields = Vec::new();
+        for line in struct_body[..struct_end].lines() {
+            if let Some(rest) = line.trim().strip_prefix("pub(super) ")
+                && let Some((name, _)) = rest.split_once(": slint::Weak<")
+            {
+                window_fields.push(name.trim().to_owned());
+            }
+        }
+        assert!(window_fields.len() >= 18, "{window_fields:?}");
+        let theme_block = source
+            .split("let theme_index = system_theme_index(&settings);")
+            .nth(1)
+            .expect("theme application block");
+        let mut themed = Vec::new();
+        for line in theme_block.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("apply_theme!(self, ")
+                && let Some((name, _)) = rest.split_once(',')
+            {
+                themed.push(name.trim().to_owned());
+            }
+        }
+        window_fields.sort();
+        themed.sort();
+        assert_eq!(window_fields, themed);
+    }
 
     #[test]
     fn import_notes_group_repeats_and_keep_the_total() {

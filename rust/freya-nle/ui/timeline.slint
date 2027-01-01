@@ -20,8 +20,9 @@ import { MediaBinPanel } from "media-bin.slint";
 import { ObjectListPanel } from "object-list.slint";
 import { Button, ComboBox, LineEdit, RadioGroup, ScrollView, SpinBox } from "std-widgets.slint";
 import { AppTheme, TimelineMetrics } from "theme.slint";
-import { ProjectTab, SceneTab, LayerHeaderItem, TimelineClipItem } from "timeline-items.slint";
+import { SceneTab, LayerHeaderItem, TimelineClipItem } from "timeline-items.slint";
 import { TabAddButton } from "widgets.slint";
+import { ProjectTabStrip } from "project-tabs.slint";
 
 export component TimelineWindow inherits Window {
     title: @tr("Timeline");
@@ -38,12 +39,21 @@ export component TimelineWindow inherits Window {
     // the window's own preferred width back into its layout constraints.
     private property <length> workspace-width: 1280px;
     private property <length> workspace-height: 500px;
+    // Array properties do not emit `changed` for model row updates, so track
+    // the reactive length to notice a project/layer list shrinking.
+    private property <int> layer-count: root.layers.length;
     init => {
         root.workspace-width = root.width;
         root.workspace-height = root.height;
     }
-    changed width => { root.workspace-width = root.width; }
-    changed height => { root.workspace-height = root.height; }
+    changed width => {
+        root.workspace-width = root.width;
+        root.clamp-view-to-bounds();
+    }
+    changed height => {
+        root.workspace-height = root.height;
+        root.clamp-view-to-bounds();
+    }
     private property <bool> drag-active: false;
     private property <TimelineDragFeedback> drag-feedback;
     callback preview-clip-drag(string, int, float, float, bool) -> TimelineDragFeedback;
@@ -129,7 +139,10 @@ export component TimelineWindow inherits Window {
     // own height calculation (a ratio read of `root.height` there forms a loop).
     in-out property <length> preview-pane-height: 320px;
     // Keep the requested height when a temporary resize constrains the pane.
-    private property <length> visible-preview-height:
+    // Requested height stays independent of the current window: a short window
+    // clamps only what is shown, so merging the workspace later can reveal the
+    // pane at its remembered height instead of keeping a startup 120px floor.
+    out property <length> visible-preview-height:
         clamp(root.preview-pane-height, 120px, root.preview-height-ceiling());
     // Footer readings. The host projects the selected scene alongside the
     // playhead, mirroring AviUtl2's footer format (style.conf [Format]):
@@ -151,8 +164,14 @@ export component TimelineWindow inherits Window {
     in-out property <int> skimmer-frame: 0;
     in-out property <int> skimmer-layer: 0;
     in-out property <bool> file-drop-active: false;
-    private property <length> shared-viewport-x: 0px;
-    private property <length> shared-viewport-y: 0px;
+    in-out property <length> viewport-x: 0px;
+    in-out property <length> viewport-y: 0px;
+    // The offsets the timeline last accepted from the host or reported back.
+    // The ScrollView can clamp its viewport by itself when the window widens
+    // or the layer list shrinks; comparing against these notices that clamp
+    // while a programmatic restore that lands on its target stays silent.
+    private property <length> synced-viewport-x: 0px;
+    private property <length> synced-viewport-y: 0px;
     private property <bool> box-active: false;
     private property <bool> box-dragging: false;
     private property <int> box-start-frame: 0;
@@ -197,7 +216,7 @@ export component TimelineWindow inherits Window {
         ? root.grid-offset * root.grid-fps
         : 0;
     private property <int> first-visible-grid-index: floor(
-        ((-root.shared-viewport-x / (root.timeline-scale * 1px))
+        ((-root.viewport-x / (root.timeline-scale * 1px))
             - root.visible-grid-offset) / max(root.visible-grid-step, 0.01)
     ) - 1;
     private property <int> visible-grid-line-count: min(
@@ -315,6 +334,9 @@ export component TimelineWindow inherits Window {
     callback keyboard-shortcut(string, bool, bool, bool, bool, bool) -> bool;
     callback keyboard-shortcut-released(bool, bool, bool, bool);
     callback timeline-scrolled(float, float, float, float, float, float, float, float, float, float, bool, bool, bool, bool) -> TimelineViewportData;
+    // Emitted when the active project's viewport or zoom changes, so the host can keep
+    // one view per open project instead of letting a long tab's pan leak into a short one.
+    callback timeline-view-changed(float, float, float);
     callback begin-scrub();
     callback scrub-to(float);
     callback end-scrub();
@@ -326,6 +348,7 @@ export component TimelineWindow inherits Window {
     // commands the preview window uses (see the wiring in callbacks.rs).
     in property <[keys]> menu-shortcuts;
     private property <keys> no-shortcut;
+
     // The timeline carries its own menu bar because macOS shows the menus of
     // the focused window only. Accelerators step aside while a popup or a layer
     // dialog holds the keyboard, exactly as they do in the preview window; the
@@ -583,16 +606,82 @@ export component TimelineWindow inherits Window {
         let bounded = round(percent).clamp(root.zoom-min, root.zoom-max);
         let old-scale = max(root.pixels-per-frame, 0.0001);
         let anchor-x = timeline-scroll.visible-width / 2;
-        let anchor-frame = (-root.shared-viewport-x + anchor-x) / (old-scale * 1px);
+        let anchor-frame = (-root.viewport-x + anchor-x) / (old-scale * 1px);
         let new-scale = root.zoom-percent-to-scale(bounded);
         let new-viewport-width = max(root.duration * new-scale * 1px, timeline-scroll.visible-width);
         root.pixels-per-frame = new-scale;
-        root.shared-viewport-x = max(
+        root.viewport-x = max(
             timeline-scroll.visible-width - new-viewport-width,
             min(0px, anchor-x - anchor-frame * new-scale * 1px)
         );
         root.zoom-percent-text = bounded;
+        root.report-timeline-view();
     }
+
+    // Reports a user-driven view change to the host so it is remembered with
+    // the active project. Programmatic restoration only sets the bound
+    // properties and does not fire the ScrollView `scrolled` callback.
+    function report-timeline-view() {
+        root.synced-viewport-x = root.viewport-x;
+        root.synced-viewport-y = root.viewport-y;
+        root.timeline-view-changed(root.pixels-per-frame, root.viewport-x / 1px, root.viewport-y / 1px);
+    }
+
+    // Keeps the displayed offsets inside the scrollable range after the
+    // window, timeline content or layer list changes size. The Flickable and
+    // ScrollView do not report every such bounds change as a user gesture, so
+    // remember the bounded offset here and keep the stored view in sync.
+    function clamp-view-to-bounds() {
+        let max-x = min(
+            0px,
+            timeline-scroll.visible-width - root.duration * root.pixels-per-frame * 1px
+        );
+        let max-y = min(
+            0px,
+            layer-scroll.visible-height - root.layers.length * root.timeline-track-height * 1px
+        );
+        let bounded-x = clamp(root.viewport-x, max-x, 0px);
+        let bounded-y = clamp(root.viewport-y, max-y, 0px);
+        if (bounded-x != root.viewport-x) {
+            root.viewport-x = bounded-x;
+        }
+        if (bounded-y != root.viewport-y) {
+            root.viewport-y = bounded-y;
+        }
+        if (root.viewport-x != root.synced-viewport-x || root.viewport-y != root.synced-viewport-y) {
+            root.report-timeline-view();
+        }
+    }
+
+    // Restores a project's remembered view without echoing it back as a user
+    // change. If the target lies outside the current bounds, clamp-view-to-
+    // bounds (or a ScrollView clamp) reports the bounded offset back.
+    public function restore-timeline-view(pixels-per-frame: float, viewport-x: float, viewport-y: float) {
+        root.synced-viewport-x = viewport-x * 1px;
+        root.synced-viewport-y = viewport-y * 1px;
+        root.pixels-per-frame = pixels-per-frame;
+        root.viewport-x = viewport-x * 1px;
+        root.viewport-y = viewport-y * 1px;
+    }
+
+    // A layout change (wider window, shorter layer list) can make the
+    // ScrollView clamp the viewport without a user gesture. The changed
+    // callbacks are queued on the next event-loop turn, after the sync that
+    // assigned the viewports has released the project model. A restored view
+    // that matches its target is silent; only a differing (clamped) offset is
+    // reported so the remembered view follows the displayed one.
+    changed viewport-x => {
+        if (root.viewport-x != root.synced-viewport-x) {
+            root.report-timeline-view();
+        }
+    }
+    changed viewport-y => {
+        if (root.viewport-y != root.synced-viewport-y) {
+            root.report-timeline-view();
+        }
+    }
+    changed duration => { root.clamp-view-to-bounds(); }
+    changed layer-count => { root.clamp-view-to-bounds(); }
 
     changed pixels-per-frame => {
         // Do not overwrite what the user is typing in the zoom field. Qt only
@@ -600,6 +689,7 @@ export component TimelineWindow inherits Window {
         if !zoom-field.has-focus {
             root.zoom-percent-text = round(root.scale-to-zoom-percent(root.pixels-per-frame));
         }
+        root.clamp-view-to-bounds();
     }
 
     function update-skimmer(frame: float, layer: int, ignore-snap: bool) {
@@ -743,12 +833,12 @@ export component TimelineWindow inherits Window {
     }
 
     function file-drop-frame(window-x: float) -> float {
-        let content-x = window-x * 1px - timeline-scroll.absolute-position.x - root.shared-viewport-x;
+        let content-x = window-x * 1px - timeline-scroll.absolute-position.x - root.viewport-x;
         return max(0, content-x / (root.pixels-per-frame * 1px));
     }
 
     function file-drop-layer(window-y: float) -> int {
-        let content-y = window-y * 1px - timeline-scroll.absolute-position.y - root.shared-viewport-y;
+        let content-y = window-y * 1px - timeline-scroll.absolute-position.y - root.viewport-y;
         return min(root.maximum-layers - 1, max(0, floor(content-y / (root.timeline-track-height * 1px))));
     }
 
@@ -798,8 +888,8 @@ export component TimelineWindow inherits Window {
             delta-x / 1px,
             delta-y / 1px,
             content-x / 1px,
-            root.shared-viewport-x / 1px,
-            root.shared-viewport-y / 1px,
+            root.viewport-x / 1px,
+            root.viewport-y / 1px,
             timeline-scroll.visible-width / 1px,
             timeline-scroll.viewport-width / 1px,
             timeline-scroll.visible-height / 1px,
@@ -811,14 +901,16 @@ export component TimelineWindow inherits Window {
             ruler-zoom
         );
         root.pixels-per-frame = result.pixels-per-frame;
-        root.shared-viewport-x = result.viewport-x * 1px;
-        root.shared-viewport-y = result.viewport-y * 1px;
+        root.viewport-x = result.viewport-x * 1px;
+        root.viewport-y = result.viewport-y * 1px;
+        root.report-timeline-view();
         return true;
     }
 
     function scroll-layers(delta-y: length) -> bool {
         let minimum = min(0px, layer-scroll.visible-height - layer-scroll.viewport-height);
-        root.shared-viewport-y = max(minimum, min(0px, root.shared-viewport-y + delta-y));
+        root.viewport-y = max(minimum, min(0px, root.viewport-y + delta-y));
+        root.report-timeline-view();
         return true;
     }
 
@@ -871,28 +963,13 @@ export component TimelineWindow inherits Window {
                 if root.preview-visible && root.project-tabs.length > 1 : Rectangle {
                 height: root.project-tab-height * 1px;
                 background: AppTheme.raised-background;
-                HorizontalLayout {
-                    spacing: 0px;
-                    project-tab-scroll := ScrollView {
-                        horizontal-stretch: 1;
-                        height: 100%;
-                        viewport-width: max(project-tab-list.preferred-width, self.visible-width);
-                        viewport-height: self.visible-height;
-                        mouse-drag-pan-enabled: false;
-                        project-tab-list := HorizontalLayout {
-                            spacing: 0px;
-                            accessible-role: tab-list;
-                            accessible-label: @tr("Project");
-                            for tab[index] in root.project-tabs: ProjectTab {
-                                label: tab.name + (tab.dirty ? " *" : "");
-                                selected: root.current-project == index;
-                                tab-height: root.project-tab-height * 1px;
-                                activate => { root.select-project(index); }
-                                close => { root.close-project(index); }
-                            }
-                        }
-                    }
-                    TabAddButton { accessible-name: @tr("New Project"); clicked => { root.new-project(); } }
+                ProjectTabStrip {
+                    tabs: root.project-tabs;
+                    current-project: root.current-project;
+                    tab-height: root.project-tab-height;
+                    select-project(index) => { root.select-project(index); }
+                    close-project(index) => { root.close-project(index); }
+                    new-project => { root.new-project(); }
                 }
             }
             Rectangle {
@@ -1136,8 +1213,11 @@ export component TimelineWindow inherits Window {
                 height: parent.height;
                 viewport-width: max(root.duration * root.pixels-per-frame * 1px, self.visible-width);
                 viewport-height: self.visible-height;
-                viewport-x <=> root.shared-viewport-x;
+                viewport-x <=> root.viewport-x;
                 mouse-drag-pan-enabled: false;
+                // Dragging the built-in scrollbar thumb changes viewport-x
+                // directly, so report it like any other user scroll.
+                scrolled => { root.report-timeline-view(); }
                 for tick in root.ruler-tick-count: Rectangle {
                     x: tick * root.ruler-tick-interval * root.pixels-per-frame * 1px;
                     width: 1px;
@@ -1224,11 +1304,11 @@ export component TimelineWindow inherits Window {
                 }
                 clicked => {
                     root.begin-scrub();
-                    root.scrub-to((self.mouse-x - root.shared-viewport-x) / (root.pixels-per-frame * 1px));
+                    root.scrub-to((self.mouse-x - root.viewport-x) / (root.pixels-per-frame * 1px));
                     root.end-scrub();
                 }
                 pointer-event(event) => {
-                    let content-x = self.mouse-x - root.shared-viewport-x;
+                    let content-x = self.mouse-x - root.viewport-x;
                     if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                         root.ruler-scrubbing = true;
                         root.begin-scrub();
@@ -1251,7 +1331,7 @@ export component TimelineWindow inherits Window {
                     root.apply-timeline-scroll(
                         event.delta-x,
                         event.delta-y,
-                        self.mouse-x - root.shared-viewport-x,
+                        self.mouse-x - root.viewport-x,
                         false,
                         false,
                         false,
@@ -1270,7 +1350,10 @@ export component TimelineWindow inherits Window {
                 accessible-label: @tr("Layers");
                 viewport-width: self.visible-width;
                 viewport-height: root.layers.length * root.timeline-track-height * 1px;
-                viewport-y <=> root.shared-viewport-y;
+                viewport-y <=> root.viewport-y;
+                // Wheel scrolling goes through scroll-requested above;
+                // dragging the vertical scrollbar only fires `scrolled`.
+                scrolled => { root.report-timeline-view(); }
                 for layer in root.layers: LayerHeaderItem {
                     select-contents(layer) => { root.layer-select-contents(layer); }
                     y: layer.index * root.timeline-track-height * 1px;
@@ -1304,13 +1387,16 @@ export component TimelineWindow inherits Window {
                 vertical-stretch: 1;
                 viewport-width: max(root.duration * root.pixels-per-frame * 1px, self.visible-width);
                 viewport-height: root.layers.length * root.timeline-track-height * 1px;
-                viewport-x <=> root.shared-viewport-x;
-                viewport-y <=> root.shared-viewport-y;
+                viewport-x <=> root.viewport-x;
+                viewport-y <=> root.viewport-y;
                 mouse-drag-pan-enabled: false;
+                // Built-in horizontal and vertical scrollbar drags update the
+                // bound viewports without calling apply-timeline-scroll.
+                scrolled => { root.report-timeline-view(); }
 
                 background-touch := TouchArea {
-                        x: -root.shared-viewport-x;
-                        y: -root.shared-viewport-y;
+                        x: -root.viewport-x;
+                        y: -root.viewport-y;
                         width: timeline-scroll.visible-width;
                         height: timeline-scroll.visible-height;
                         accessible-role: main;
@@ -1319,22 +1405,22 @@ export component TimelineWindow inherits Window {
                         pointer-event(event) => {
                             if event.kind == PointerEventKind.move {
                                 root.update-skimmer(
-                                    (self.mouse-x - root.shared-viewport-x) / (root.pixels-per-frame * 1px),
-                                    floor((self.mouse-y - root.shared-viewport-y) / (root.timeline-track-height * 1px)),
+                                    (self.mouse-x - root.viewport-x) / (root.pixels-per-frame * 1px),
+                                    floor((self.mouse-y - root.viewport-y) / (root.timeline-track-height * 1px)),
                                     event.modifiers.shift
                                 );
                             }
                             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                                 root.empty-clicked(
-                                    floor((self.mouse-x - root.shared-viewport-x) / (root.pixels-per-frame * 1px)),
-                                    floor((self.mouse-y - root.shared-viewport-y) / (root.timeline-track-height * 1px))
+                                    floor((self.mouse-x - root.viewport-x) / (root.pixels-per-frame * 1px)),
+                                    floor((self.mouse-y - root.viewport-y) / (root.timeline-track-height * 1px))
                                 );
                             }
                             if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                                 root.box-active = true;
                                 root.box-dragging = false;
-                                root.context-frame = max(0, floor((self.mouse-x - root.shared-viewport-x) / (root.pixels-per-frame * 1px)));
-                                root.context-layer = min(root.maximum-layers - 1, max(0, floor((self.mouse-y - root.shared-viewport-y) / (root.timeline-track-height * 1px))));
+                                root.context-frame = max(0, floor((self.mouse-x - root.viewport-x) / (root.pixels-per-frame * 1px)));
+                                root.context-layer = min(root.maximum-layers - 1, max(0, floor((self.mouse-y - root.viewport-y) / (root.timeline-track-height * 1px))));
                                 root.box-start-frame = root.context-frame;
                                 root.box-start-layer = root.context-layer;
                                 root.box-current-frame = root.box-start-frame;
@@ -1348,8 +1434,8 @@ export component TimelineWindow inherits Window {
                                 );
                             }
                             if event.kind == PointerEventKind.move && root.box-active {
-                                root.box-current-frame = max(0, floor((self.mouse-x - root.shared-viewport-x) / (root.pixels-per-frame * 1px)));
-                                root.box-current-layer = min(root.maximum-layers - 1, max(0, floor((self.mouse-y - root.shared-viewport-y) / (root.timeline-track-height * 1px))));
+                                root.box-current-frame = max(0, floor((self.mouse-x - root.viewport-x) / (root.pixels-per-frame * 1px)));
+                                root.box-current-layer = min(root.maximum-layers - 1, max(0, floor((self.mouse-y - root.viewport-y) / (root.timeline-track-height * 1px))));
                                 if abs(self.mouse-x - root.box-press-x) >= 3px || abs(self.mouse-y - root.box-press-y) >= 3px {
                                     root.box-dragging = true;
                                     root.box-selection-updated(root.box-current-frame, root.box-current-layer);
@@ -1363,8 +1449,8 @@ export component TimelineWindow inherits Window {
                                     root.open-context-popup(
                                         0,
                                         -1,
-                                        timeline-scroll.absolute-position.x + self.mouse-x - root.shared-viewport-x,
-                                        timeline-scroll.absolute-position.y + self.mouse-y - root.shared-viewport-y,
+                                        timeline-scroll.absolute-position.x + self.mouse-x - root.viewport-x,
+                                        timeline-scroll.absolute-position.y + self.mouse-y - root.viewport-y,
                                         false
                                     );
                                 }
@@ -1381,7 +1467,7 @@ export component TimelineWindow inherits Window {
                             root.apply-timeline-scroll(
                                 event.delta-x,
                                 event.delta-y,
-                                self.mouse-x - root.shared-viewport-x,
+                                self.mouse-x - root.viewport-x,
                                 event.modifiers.alt,
                                 event.modifiers.control,
                                 event.modifiers.shift,
@@ -1527,8 +1613,8 @@ export component TimelineWindow inherits Window {
                     background: AppTheme.danger;
                 }
                 if root.file-drop-active : Rectangle {
-                    x: -root.shared-viewport-x;
-                    y: -root.shared-viewport-y;
+                    x: -root.viewport-x;
+                    y: -root.viewport-y;
                     width: timeline-scroll.visible-width;
                     height: timeline-scroll.visible-height;
                     background: AppTheme.hover-background;

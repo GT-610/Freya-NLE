@@ -60,6 +60,24 @@ pub struct ProjectTab {
     pub dirty: bool,
 }
 
+/// The timeline viewport and zoom a project was last shown with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineViewState {
+    pub pixels_per_frame: f32,
+    pub viewport_x: f32,
+    pub viewport_y: f32,
+}
+
+impl Default for TimelineViewState {
+    fn default() -> Self {
+        Self {
+            pixels_per_frame: 1.0,
+            viewport_x: 0.0,
+            viewport_y: 0.0,
+        }
+    }
+}
+
 /// Project/window lifecycle state that does not depend on a GUI framework.
 pub struct ApplicationModel {
     projects: Vec<ProjectEntry>,
@@ -85,6 +103,7 @@ struct ProjectEntry {
     workspace: WorkspaceModel,
     untitled_name: String,
     recovery: ProjectRecoveryState,
+    timeline_view: TimelineViewState,
 }
 
 struct ProjectRecoveryState {
@@ -206,7 +225,6 @@ impl ApplicationModel {
         let claimed = self
             .projects
             .iter()
-            .filter(|project| project.recovery.claimed_id.is_some())
             .flat_map(|project| {
                 [
                     Some(project.recovery.id.as_str()),
@@ -228,9 +246,7 @@ impl ApplicationModel {
     pub fn recover_project(&mut self, id: &str) -> Result<usize, String> {
         if self.suppressed_recovery_ids.contains(id)
             || self.projects.iter().any(|project| {
-                project.recovery.claimed_id.is_some()
-                    && (project.recovery.claimed_id.as_deref() == Some(id)
-                        || project.recovery.id == id)
+                project.recovery.claimed_id.as_deref() == Some(id) || project.recovery.id == id
             })
         {
             return Err("the recovery snapshot is already in use".to_owned());
@@ -393,6 +409,7 @@ impl ApplicationModel {
             workspace,
             untitled_name,
             recovery: ProjectRecoveryState::new(),
+            timeline_view: TimelineViewState::default(),
         });
         self.current_project = Some(index);
         index
@@ -409,6 +426,7 @@ impl ApplicationModel {
             workspace.set_undo_limit(self.undo_limit);
             self.projects[index].instance_id = self.allocate_project_instance_id();
             self.projects[index].workspace = workspace;
+            self.projects[index].timeline_view = TimelineViewState::default();
             return Ok(index);
         }
         Ok(self.add_project_session(project))
@@ -426,6 +444,64 @@ impl ApplicationModel {
         }
         self.current_project = Some(index);
         true
+    }
+
+    /// The zoom and scroll offsets of the active project's timeline.
+    pub fn current_timeline_view(&self) -> Option<TimelineViewState> {
+        self.current_project
+            .and_then(|index| self.projects.get(index))
+            .map(|project| project.timeline_view)
+    }
+
+    /// Keeps a timeline scroll or zoom with the project it belongs to.
+    ///
+    /// Each open tab has its own view, so panning a long project past its end
+    /// cannot leave a shorter project looking empty when it is selected.
+    pub fn remember_timeline_view(
+        &mut self,
+        pixels_per_frame: f32,
+        viewport_x: f32,
+        viewport_y: f32,
+    ) {
+        if !pixels_per_frame.is_finite()
+            || pixels_per_frame <= 0.0
+            || !viewport_x.is_finite()
+            || !viewport_y.is_finite()
+        {
+            return;
+        }
+        if let Some(entry) = self
+            .current_project
+            .and_then(|index| self.projects.get_mut(index))
+        {
+            entry.timeline_view = TimelineViewState {
+                pixels_per_frame,
+                viewport_x,
+                viewport_y,
+            };
+        }
+    }
+
+    /// Keeps every open project's remembered zoom inside the active limits.
+    ///
+    /// The zoom preferences can change while several projects are open. A
+    /// project that is not active when the maximum is lowered still has to be
+    /// reconciled, otherwise selecting its tab would restore a zoom the
+    /// current limits no longer allow.
+    pub fn clamp_timeline_zoom(&mut self, minimum_scale: f32, maximum_scale: f32) {
+        if !minimum_scale.is_finite()
+            || !maximum_scale.is_finite()
+            || minimum_scale <= 0.0
+            || maximum_scale < minimum_scale
+        {
+            return;
+        }
+        for project in &mut self.projects {
+            let scale = &mut project.timeline_view.pixels_per_frame;
+            if scale.is_finite() {
+                *scale = scale.clamp(minimum_scale, maximum_scale);
+            }
+        }
     }
 
     pub fn request_save_current_project(&mut self) -> LifecycleStep {
@@ -971,6 +1047,87 @@ mod tests {
     }
 
     #[test]
+    fn timeline_view_is_remembered_per_project() {
+        let mut app = ApplicationModel::default();
+        assert_eq!(app.current_timeline_view(), None);
+        app.create_project(ProjectDefaults::default());
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState::default())
+        );
+        // A long project panned well past the short project's end.
+        app.remember_timeline_view(0.75, -934.0, -68.0);
+        app.create_project(ProjectDefaults::default());
+        // The new tab starts at its own origin instead of inheriting the pan.
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState::default())
+        );
+        app.remember_timeline_view(2.0, -120.0, 0.0);
+        assert!(app.select_project(0));
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 0.75,
+                viewport_x: -934.0,
+                viewport_y: -68.0,
+            })
+        );
+        assert!(app.select_project(1));
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 2.0,
+                viewport_x: -120.0,
+                viewport_y: 0.0,
+            })
+        );
+        // Invalid UI numbers never poison the saved view.
+        app.remember_timeline_view(f32::NAN, -50.0, 0.0);
+        app.remember_timeline_view(0.0, -50.0, 0.0);
+        app.remember_timeline_view(1.0, f32::INFINITY, 0.0);
+        assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 2.0);
+        assert_eq!(app.current_timeline_view().unwrap().viewport_x, -120.0);
+    }
+
+    #[test]
+    fn clamping_timeline_zoom_covers_active_and_inactive_projects() {
+        let mut app = ApplicationModel::default();
+        app.create_project(ProjectDefaults::default());
+        app.remember_timeline_view(10.0, -500.0, -20.0);
+        app.create_project(ProjectDefaults::default());
+        app.remember_timeline_view(4.0, -30.0, 0.0);
+        // The second project is active while the maximum zoom is lowered.
+        app.clamp_timeline_zoom(0.5, 1.0);
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 1.0,
+                viewport_x: -30.0,
+                viewport_y: 0.0,
+            })
+        );
+        // The inactive first project is reconciled too, so selecting it later
+        // cannot bring the old 400% zoom back.
+        assert!(app.select_project(0));
+        assert_eq!(
+            app.current_timeline_view(),
+            Some(TimelineViewState {
+                pixels_per_frame: 1.0,
+                viewport_x: -500.0,
+                viewport_y: -20.0,
+            })
+        );
+        // Raising the limit later keeps the reconciled value.
+        app.clamp_timeline_zoom(0.5, 10.0);
+        assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+        // Invalid limits are ignored rather than corrupting every view.
+        app.clamp_timeline_zoom(2.0, 1.0);
+        app.clamp_timeline_zoom(f32::NAN, 1.0);
+        assert_eq!(app.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+    }
+
+    #[test]
     fn invalid_project_selection_preserves_current_tab() {
         let mut app = ApplicationModel::default();
         app.create_project(ProjectDefaults::default());
@@ -1497,7 +1654,13 @@ mod tests {
         interrupted.projects[index].recovery.last_backup = Instant::now() - Duration::from_secs(2);
         assert!(interrupted.update_recovery().is_empty());
         interrupted.flush_recovery();
-        assert_eq!(interrupted.recovery_entries().len(), 1);
+        assert_eq!(interrupted.recovery_store.entries().len(), 1);
+        assert!(
+            interrupted.recovery_entries().is_empty(),
+            "a snapshot belonging to an open project is not an orphan to recover"
+        );
+        let live_id = interrupted.projects[index].recovery.id.clone();
+        assert!(interrupted.recover_project(&live_id).is_err());
         drop(interrupted);
 
         let mut restarted = ApplicationModel::with_recovery_root(root.clone());
@@ -1603,7 +1766,7 @@ mod tests {
             app.workspace_mut(index).unwrap().project_mut().dirty = true;
             assert_eq!(app.request_recovery_backup(index), Ok(true));
             app.flush_recovery();
-            let normal = app.recovery_entries().pop().unwrap();
+            let normal = app.recovery_store.entries().pop().unwrap();
             let orphan_name = format!("{}-{}.aviqtl", normal.id, generate_recovery_id());
             let orphan_path = root.join(&orphan_name);
             let mut snapshot: serde_json::Value =
@@ -1664,7 +1827,8 @@ mod tests {
             assert_eq!(app.request_recovery_backup(index), Ok(true));
         }
         app.flush_recovery();
-        assert_eq!(app.recovery_entries().len(), 2);
+        assert_eq!(app.recovery_store.entries().len(), 2);
+        assert!(app.recovery_entries().is_empty());
 
         assert!(matches!(
             app.request_close_project(0),
@@ -1675,7 +1839,8 @@ mod tests {
             LifecycleStep::ProjectClosed { project_index: 0 }
         );
         app.flush_recovery();
-        assert_eq!(app.recovery_entries().len(), 1);
+        assert_eq!(app.recovery_store.entries().len(), 1);
+        assert!(app.recovery_entries().is_empty());
 
         assert_eq!(app.request_quit(false), LifecycleStep::QuitReady);
         app.flush_recovery();

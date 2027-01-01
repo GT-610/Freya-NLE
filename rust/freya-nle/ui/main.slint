@@ -2,8 +2,7 @@ import { ProjectTabData, MissingMediaData, TimelineMarkData } from "models.slint
 import { Button, ScrollView } from "std-widgets.slint";
 import { FooterBar } from "chrome.slint";
 import { AppTheme } from "theme.slint";
-import { ProjectTab } from "timeline-items.slint";
-import { TabAddButton } from "widgets.slint";
+import { ProjectTabStrip } from "project-tabs.slint";
 import { TransportBar } from "transport-bar.slint";
 
 export component MainWindow inherits Window {
@@ -46,6 +45,7 @@ export component MainWindow inherits Window {
     in-out property <bool> merged-workspace: false;
     in-out property <bool> missing-media-dialog-visible: false;
     in property <int> project-tab-height: 28;
+    out property <length> project-tab-viewport-offset: project-tabs-strip.viewport-offset;
 
     callback new-project();
     callback open-project();
@@ -259,31 +259,13 @@ export component MainWindow inherits Window {
             Rectangle {
             height: root.project-tab-height * 1px;
             background: AppTheme.raised-background;
-            HorizontalLayout {
-                spacing: 0px;
-                // Many open projects overflow the strip, so the tabs scroll
-                // horizontally while the add button stays pinned, as Qt does
-                // with its ScrollView plus trailing button (MainWindow.qml:827-929).
-                project-tab-scroll := ScrollView {
-                    horizontal-stretch: 1;
-                    height: 100%;
-                    viewport-width: max(project-tab-list.preferred-width, self.visible-width);
-                    viewport-height: self.visible-height;
-                    mouse-drag-pan-enabled: false;
-                    project-tab-list := HorizontalLayout {
-                        spacing: 0px;
-                        accessible-role: tab-list;
-                        accessible-label: @tr("Project");
-                        for tab[index] in root.project-tabs: ProjectTab {
-                            label: tab.name + (tab.dirty ? " *" : "");
-                            selected: root.current-project == index;
-                            tab-height: root.project-tab-height * 1px;
-                            activate => { root.select-project(index); }
-                            close => { root.close-project(index); }
-                        }
-                    }
-                }
-                TabAddButton { accessible-name: @tr("New Project"); clicked => { root.new-project(); } }
+            project-tabs-strip := ProjectTabStrip {
+                tabs: root.project-tabs;
+                current-project: root.current-project;
+                tab-height: root.project-tab-height;
+                select-project(index) => { root.select-project(index); }
+                close-project(index) => { root.close-project(index); }
+                new-project => { root.new-project(); }
             }
         }
             Rectangle {

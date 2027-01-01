@@ -1,0 +1,70 @@
+import { ProjectTabData } from "models.slint";
+import { ScrollView } from "std-widgets.slint";
+import { AppTheme } from "theme.slint";
+import { ProjectTab } from "timeline-items.slint";
+import { TabAddButton } from "widgets.slint";
+
+// The project strip shared by the preview window and the merged timeline.
+// Many open projects overflow it, so the tabs scroll horizontally while the
+// add button stays pinned, and the selected tab is brought back into view.
+export component ProjectTabStrip inherits Rectangle {
+    in property <[ProjectTabData]> tabs;
+    in property <int> current-project: -1;
+    in property <int> tab-height: 28;
+    // Public so tests can observe that a newly selected overflow tab was
+    // revealed without depending on the private scroll element.
+    out property <length> viewport-offset: project-tab-scroll.viewport-x;
+    callback select-project(int);
+    callback close-project(int);
+    callback new-project();
+
+    height: root.tab-height * 1px;
+    background: AppTheme.raised-background;
+    // Every ProjectTab has a 120px preferred/min width and zero spacing, so
+    // index * 120px is its exact position in the strip.
+    private property <length> item-width: 120px;
+
+    function reveal-project-tab(index: int) {
+        if index < 0 || index >= root.tabs.length || project-tab-scroll.visible-width <= 0px {
+            return;
+        }
+        let left = index * root.item-width;
+        let right = left + root.item-width;
+        let current = project-tab-scroll.viewport-x;
+        let wanted = left < -current
+            ? -left
+            : right > -current + project-tab-scroll.visible-width
+                ? project-tab-scroll.visible-width - right
+                : current;
+        let minimum = min(0px, project-tab-scroll.visible-width - project-tab-scroll.viewport-width);
+        project-tab-scroll.viewport-x = clamp(wanted, minimum, 0px);
+    }
+    changed tabs => { root.reveal-project-tab(root.current-project); }
+    changed current-project => { root.reveal-project-tab(root.current-project); }
+
+    HorizontalLayout {
+        spacing: 0px;
+        project-tab-scroll := ScrollView {
+            horizontal-stretch: 1;
+            height: 100%;
+            viewport-width: max(project-tab-list.preferred-width, self.visible-width);
+            viewport-height: self.visible-height;
+            mouse-drag-pan-enabled: false;
+            changed visible-width => { root.reveal-project-tab(root.current-project); }
+            project-tab-list := HorizontalLayout {
+                spacing: 0px;
+                changed width => { root.reveal-project-tab(root.current-project); }
+                accessible-role: tab-list;
+                accessible-label: @tr("Project");
+                for tab[index] in root.tabs: ProjectTab {
+                    label: tab.name + (tab.dirty ? " *" : "");
+                    selected: root.current-project == index;
+                    tab-height: root.tab-height * 1px;
+                    activate => { root.select-project(index); }
+                    close => { root.close-project(index); }
+                }
+            }
+        }
+        TabAddButton { accessible-name: @tr("New Project"); clicked => { root.new-project(); } }
+    }
+}

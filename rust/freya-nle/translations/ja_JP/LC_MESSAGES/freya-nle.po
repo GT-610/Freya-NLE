@@ -1128,6 +1128,9 @@ msgctxt "save-project"
 msgid "Save"
 msgstr "上書き保存"
 
+msgid "Save"
+msgstr "保存"
+
 msgid "Save As"
 msgstr "名前を付けて保存"
 
@@ -1760,3 +1763,45 @@ msgstr "AviUtl パッケージのフォルダは絶対パスで指定してく�
 
 msgid "Plugin search path changes take effect after restart"
 msgstr "プラグイン検索パスの変更は再起動後に反映されます"
+
+msgid "Batch Output"
+msgstr "バッチ出力"
+
+msgid "Filter by object kind"
+msgstr "オブジェクトの種類で絞り込み"
+
+msgid "New palette name"
+msgstr "新しいパレット名"
+
+msgid "New"
+msgstr "新規"
+
+msgid "Palette"
+msgstr "パレット"
+
+msgid "X * 2 + Blur.size"
+msgstr "X * 2 + Blur.size"
+
+msgid "X:"
+msgstr "X:"
+
+msgid "Y:"
+msgstr "Y:"
+
+msgid "Z:"
+msgstr "Z:"
+
+msgid "Clear the history of {}"
+msgstr "{} の履歴を消去"
+
+msgid "Delete the version saved {}"
+msgstr "{} に保存されたバージョンを削除"
+
+msgid "Discard the recovery snapshot {}"
+msgstr "{} の復元スナップショットを破棄"
+
+msgid "Open the version saved {}"
+msgstr "{} に保存されたバージョンを開く"
+
+msgid "Recover {}"
+msgstr "{} を復元"

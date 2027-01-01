@@ -1128,6 +1128,9 @@ msgctxt "save-project"
 msgid "Save"
 msgstr "覆盖保存"
 
+msgid "Save"
+msgstr "保存"
+
 msgid "Save As"
 msgstr "另存为"
 
@@ -1760,3 +1763,45 @@ msgstr "AviUtl 包文件夹必须是绝对路径。"
 
 msgid "Plugin search path changes take effect after restart"
 msgstr "插件搜索路径的更改将在重启后生效"
+
+msgid "Batch Output"
+msgstr "批量输出"
+
+msgid "Filter by object kind"
+msgstr "按对象类型筛选"
+
+msgid "New palette name"
+msgstr "新调色板名称"
+
+msgid "New"
+msgstr "新建"
+
+msgid "Palette"
+msgstr "调色板"
+
+msgid "X * 2 + Blur.size"
+msgstr "X * 2 + Blur.size"
+
+msgid "X:"
+msgstr "X:"
+
+msgid "Y:"
+msgstr "Y:"
+
+msgid "Z:"
+msgstr "Z:"
+
+msgid "Clear the history of {}"
+msgstr "清除 {} 的历史记录"
+
+msgid "Delete the version saved {}"
+msgstr "删除保存于 {} 的版本"
+
+msgid "Discard the recovery snapshot {}"
+msgstr "丢弃 {} 的恢复快照"
+
+msgid "Open the version saved {}"
+msgstr "打开保存于 {} 的版本"
+
+msgid "Recover {}"
+msgstr "恢复 {}"

@@ -14,6 +14,167 @@ fn clearing_a_shortcut_disables_it_instead_of_restoring_the_default() {
 }
 
 #[test]
+fn switching_projects_restores_each_timeline_view_without_carrying_a_pan() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let model = Rc::new(RefCell::new(freya_nle_app::ApplicationModel::default()));
+    {
+        let model = model.clone();
+        timeline.on_timeline_view_changed(move |pixels, viewport_x, viewport_y| {
+            model
+                .borrow_mut()
+                .remember_timeline_view(pixels, viewport_x, viewport_y);
+        });
+    }
+    model
+        .borrow_mut()
+        .create_project(freya_nle_app::ProjectDefaults::default());
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(timeline.get_viewport_x(), 0.0);
+    // The timeline reports user pans/zooms through this callback; Rust keeps
+    // the value with the active project.
+    timeline.invoke_timeline_view_changed(1.75, -820.0, -64.0);
+    assert_eq!(
+        model.borrow().current_timeline_view(),
+        Some(freya_nle_app::TimelineViewState {
+            pixels_per_frame: 1.75,
+            viewport_x: -820.0,
+            viewport_y: -64.0,
+        })
+    );
+
+    // Selecting a new short tab must start at its own origin and zoom instead
+    // of inheriting the long project's scroll offset.
+    model
+        .borrow_mut()
+        .create_project(freya_nle_app::ProjectDefaults::default());
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(timeline.get_viewport_x(), 0.0);
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+    timeline.invoke_timeline_view_changed(0.5, -10.0, 0.0);
+
+    // Returning restores both the zoom and the pan of that project.
+    assert!(model.borrow_mut().select_project(0));
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 1.75);
+    assert_eq!(timeline.get_viewport_x(), -820.0);
+    assert_eq!(timeline.get_viewport_y(), -64.0);
+    assert!(model.borrow_mut().select_project(1));
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert_eq!(timeline.get_pixels_per_frame(), 0.5);
+    assert_eq!(timeline.get_viewport_x(), -10.0);
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+}
+
+#[test]
+fn an_overflowing_project_strip_reveals_the_new_active_tab() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    main.window().set_size(slint::PhysicalSize::new(640, 400));
+    let tabs = (0..6)
+        .map(|index| crate::ProjectTabData {
+            name: format!("Project {}", index + 1).into(),
+            dirty: false,
+        })
+        .collect::<Vec<_>>();
+    main.set_project_tabs(slint::ModelRc::new(slint::VecModel::from(tabs)));
+    main.set_current_project(0);
+    main.show().expect("show preview");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert_eq!(main.get_project_tab_viewport_offset(), 0.0);
+
+    // The sixth tab sits past the 640px strip's right edge; selecting it must
+    // scroll the strip left rather than leaving the active project hidden.
+    main.set_current_project(5);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert!(
+        main.get_project_tab_viewport_offset() < -60.0,
+        "selected tab should be scrolled into view, offset was {}",
+        main.get_project_tab_viewport_offset()
+    );
+
+    // Selecting the first tab brings the strip back to its origin.
+    main.set_current_project(0);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert_eq!(main.get_project_tab_viewport_offset(), 0.0);
+}
+
+#[test]
+fn choosing_an_editor_layout_leaves_the_merged_workspace() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    timeline.show().expect("show timeline");
+    timeline.set_preview_visible(true);
+    crate::lifecycle::sync_workspace_presentation(&main, &timeline);
+    assert!(main.get_merged_workspace());
+    assert!(!main.window().is_visible());
+    assert!(timeline.get_preview_visible());
+
+    // Editing, animation and audio layouts all separate the preview, so they
+    // must clear the inline preview and the menu's merged state together.
+    assert!(crate::lifecycle::leave_merged_workspace_for_editor_layout(
+        &main, &timeline
+    ));
+    assert!(!timeline.get_preview_visible());
+    assert!(!main.get_merged_workspace());
+    assert!(main.window().is_visible());
+    assert!(
+        !crate::lifecycle::leave_merged_workspace_for_editor_layout(&main, &timeline),
+        "an already separate workspace needs no mode change"
+    );
+}
+
+#[test]
+fn merging_restores_the_requested_preview_height_after_a_short_start() {
+    use slint::ComponentHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(1280, 332));
+    timeline.show().expect("show timeline");
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let temp = tempfile::tempdir().expect("temporary settings folder");
+    let (settings, _) = freya_nle_app::settings::SettingsStore::load_from(
+        temp.path().join("settings.json"),
+        serde_json::Map::new(),
+    );
+    let requested = crate::settings::preview_pane_height(&settings);
+    assert_eq!(requested, 320);
+    timeline.set_preview_pane_height(requested as f32);
+    // In a short separate timeline only the visible pane is clamped.
+    assert_eq!(timeline.get_visible_preview_height(), 120.0);
+    assert_eq!(timeline.get_preview_pane_height(), 320.0);
+
+    // Merging grows the timeline to the merged minimum, which must reveal the
+    // remembered pane height rather than leave the startup 120px sliver.
+    timeline.set_preview_visible(true);
+    crate::lifecycle::sync_workspace_presentation(&main, &timeline);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let visible = timeline.get_visible_preview_height();
+    assert!(
+        visible >= 220.0,
+        "visible {visible}, window {:?}, requested {}",
+        timeline.window().size(),
+        timeline.get_preview_pane_height()
+    );
+    assert_eq!(timeline.get_preview_pane_height(), 320.0);
+}
+
+#[test]
 fn workspace_presets_keep_window_origins_on_the_current_monitor() {
     for screen in [
         WindowGeometry::new(-1920, 0, 1920, 1000),
@@ -2313,4 +2474,314 @@ fn the_command_line_opens_a_project_and_explains_itself() {
         error.contains("Usage:"),
         "the refusal repeats the usage: {error}"
     );
+}
+
+#[test]
+fn lowering_the_zoom_limit_clamps_remembered_project_views() {
+    use freya_nle_app::settings::SettingsStore;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let mut model = ApplicationModel::default();
+    model.create_project(ProjectDefaults::default());
+    model.remember_timeline_view(10.0, -640.0, -32.0); // 400%
+    model.create_project(ProjectDefaults::default());
+    model.remember_timeline_view(4.0, -90.0, 0.0); // 200%
+    assert!(model.select_project(0));
+
+    let temp = tempfile::tempdir().expect("temporary settings folder");
+    let (mut store, _) =
+        SettingsStore::load_from(temp.path().join("settings.json"), serde_json::Map::new());
+    let mut values = store.snapshot();
+    values.insert("timelineZoomMin".to_owned(), json!(10));
+    values.insert("timelineZoomMax".to_owned(), json!(100));
+    store.apply(values).expect("zoom settings save");
+
+    // The active timeline was at 400%; applying a 100% limit clamps it.
+    timeline.set_pixels_per_frame(10.0);
+    crate::shortcuts::sync_timeline_zoom_settings(&timeline, &store);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+
+    // Applying settings reconciles the stored view, so the next full window
+    // sync keeps the clamp instead of restoring the old 400%.
+    crate::shortcuts::reconcile_timeline_zoom(&mut model, &store);
+    crate::projection::sync_windows(&main, &timeline, &model);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(model.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+    // The pan is kept while only the zoom is clamped.
+    assert_eq!(timeline.get_viewport_x(), -640.0);
+    assert_eq!(timeline.get_viewport_y(), -32.0);
+
+    // A project that was inactive during the settings change is reconciled
+    // too, so selecting it cannot bring the higher zoom back.
+    assert!(model.select_project(1));
+    crate::projection::sync_windows(&main, &timeline, &model);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+    assert_eq!(model.current_timeline_view().unwrap().pixels_per_frame, 1.0);
+    assert_eq!(timeline.get_viewport_x(), -90.0);
+
+    // Even a stale stored zoom is bounded by the active limits when restored.
+    model.remember_timeline_view(10.0, -90.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model);
+    assert_eq!(timeline.get_pixels_per_frame(), 1.0);
+}
+
+#[test]
+fn dragging_a_builtin_scrollbar_updates_the_remembered_timeline_view() {
+    use slint::ComponentHandle;
+    use slint::platform::{PointerEventButton::Left, WindowEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let model = Rc::new(RefCell::new(ApplicationModel::default()));
+    model
+        .borrow_mut()
+        .create_project(ProjectDefaults::default());
+    {
+        let model = model.clone();
+        timeline.on_timeline_view_changed(move |pixels, viewport_x, viewport_y| {
+            model
+                .borrow_mut()
+                .remember_timeline_view(pixels, viewport_x, viewport_y);
+        });
+    }
+    // The layer column has its own vertical ScrollView; give it layers so
+    // both it and the timeline expose vertical scrollbars.
+    timeline.set_layers(slint::ModelRc::new(
+        slint::VecModel::<crate::LayerData>::default(),
+    ));
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(800, 600));
+    timeline.show().expect("show timeline");
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    assert_eq!(timeline.get_viewport_x(), 0.0);
+
+    // The 3600-frame timeline is wider than the 704px editor area, so the
+    // built-in ScrollView draws a horizontal scrollbar at the bottom of the
+    // timeline area (above the 24px footer). Drag its thumb to the right to
+    // scroll further into the timeline.
+    let window = timeline.window();
+    let y = 600.0 - 24.0 - 7.0;
+    let start = slint::LogicalPosition::new(150.0, y);
+    let end = slint::LogicalPosition::new(260.0, y);
+    window.dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: Left,
+    });
+    window.dispatch_event(WindowEvent::PointerMoved { position: end });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button: Left,
+    });
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+
+    let scrolled = timeline.get_viewport_x();
+    assert!(
+        scrolled < -50.0,
+        "dragging the horizontal scrollbar should pan the timeline, got {scrolled}"
+    );
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored")
+        .viewport_x;
+    assert!(
+        (remembered - scrolled).abs() < 0.01,
+        "the scrollbar position must be remembered: timeline {scrolled}, model {remembered}"
+    );
+
+    // A full window sync (as triggered by selecting a clip or changing
+    // settings) must keep the user's scrollbar position instead of restoring
+    // the stale origin and jumping away.
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    assert!(
+        (timeline.get_viewport_x() - scrolled).abs() < 0.01,
+        "a full sync reverted the scrollbar position to {}",
+        timeline.get_viewport_x()
+    );
+
+    // The timeline's own vertical scrollbar (at the right edge of the tracks
+    // area) reports vertical pans too.
+    model.borrow_mut().remember_timeline_view(1.0, 0.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    let drag = |x: f32, from_y: f32, to_y: f32| {
+        let start = slint::LogicalPosition::new(x, from_y);
+        let end = slint::LogicalPosition::new(x, to_y);
+        window.dispatch_event(WindowEvent::PointerMoved { position: start });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button: Left,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved { position: end });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: end,
+            button: Left,
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    };
+    drag(793.0, 100.0, 180.0);
+    let scrolled_y = timeline.get_viewport_y();
+    assert!(
+        scrolled_y < -50.0,
+        "dragging the timeline's vertical scrollbar should pan the layers, got {scrolled_y}"
+    );
+    let remembered_y = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored")
+        .viewport_y;
+    assert!(
+        (remembered_y - scrolled_y).abs() < 0.01,
+        "the vertical scrollbar position must be remembered: timeline {scrolled_y}, model {remembered_y}"
+    );
+
+    // The layer column's own vertical scrollbar drives the same viewport and
+    // reports its drags as well.
+    model.borrow_mut().remember_timeline_view(1.0, 0.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    drag(89.0, 100.0, 180.0);
+    let layer_scrolled_y = timeline.get_viewport_y();
+    assert!(
+        layer_scrolled_y < -50.0,
+        "dragging the layer column scrollbar should pan the layers, got {layer_scrolled_y}"
+    );
+    let remembered_y = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored")
+        .viewport_y;
+    assert!(
+        (remembered_y - layer_scrolled_y).abs() < 0.01,
+        "the layer scrollbar position must be remembered: timeline {layer_scrolled_y}, model {remembered_y}"
+    );
+}
+
+#[test]
+fn automatic_viewport_clamps_update_the_remembered_timeline_view() {
+    use slint::ComponentHandle;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let model = Rc::new(RefCell::new(ApplicationModel::default()));
+    model
+        .borrow_mut()
+        .create_project(ProjectDefaults::default());
+    {
+        let model = model.clone();
+        timeline.on_timeline_view_changed(move |pixels, viewport_x, viewport_y| {
+            model
+                .borrow_mut()
+                .remember_timeline_view(pixels, viewport_x, viewport_y);
+        });
+    }
+    timeline.set_layers(slint::ModelRc::new(
+        slint::VecModel::<crate::LayerData>::default(),
+    ));
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(700, 600));
+    timeline.show().expect("show timeline");
+
+    // Pan far right in a narrow window; the offset fits the range.
+    model.borrow_mut().remember_timeline_view(1.0, -2000.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    assert_eq!(timeline.get_viewport_x(), -2000.0);
+
+    // Widening the window shrinks the scroll range: the ScrollView silently
+    // clamps the offset. The project must record the bounded offset.
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(2000, 600));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    let clamped = timeline.get_viewport_x();
+    assert!(
+        clamped < -1500.0 && clamped > -2000.0,
+        "widening should clamp the old -2000 offset, got {clamped}"
+    );
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored");
+    assert!(
+        (remembered.viewport_x - clamped).abs() < 0.01,
+        "the clamped offset must reach the model: timeline {clamped}, model {}",
+        remembered.viewport_x
+    );
+
+    // Narrowing again must not resurrect the stale -2000 offset on the next
+    // selection/full sync.
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(700, 600));
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert!(
+        (timeline.get_viewport_x() - clamped).abs() < 0.01,
+        "full sync jumped to stale offset {} instead of {clamped}",
+        timeline.get_viewport_x()
+    );
+
+    // Shrinking the timeline content also makes a previously valid offset
+    // fall outside the new range; the bounded offset is remembered again.
+    model.borrow_mut().remember_timeline_view(1.0, -2000.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_x(), -2000.0);
+    timeline.set_duration(1000);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    let shortened = timeline.get_viewport_x();
+    assert!(
+        shortened > -2000.0 && shortened < 0.0,
+        "shrinking the content should clamp the old offset, got {shortened}"
+    );
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored");
+    assert!(
+        (remembered.viewport_x - shortened).abs() < 0.01,
+        "the content-clamped offset must reach the model: timeline {shortened}, model {}",
+        remembered.viewport_x
+    );
+
+    // Vertical offset: with 128 layers the view can be scrolled down.
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(800, 600));
+    model.borrow_mut().remember_timeline_view(1.0, 0.0, -800.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_y(), -800.0);
+
+    // Shrinking the layer list makes the viewport shorter than the visible
+    // layer area, clamping the vertical offset to 0. That clamp must be
+    // remembered as well.
+    timeline.set_maximum_layers(10);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored");
+    assert_eq!(
+        remembered.viewport_y, 0.0,
+        "the clamped vertical offset must reach the model"
+    );
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_y(), 0.0);
 }

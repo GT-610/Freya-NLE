@@ -3505,7 +3505,7 @@ pub(super) fn install_callbacks(
         // The pane cannot take the room the ruler and the layers need, so the
         // ceiling follows the window like the divider drag does.
         let ceiling = preview_pane_max_height(&timeline) as f32;
-        let next = (timeline.get_preview_pane_height() + delta).clamp(120.0, ceiling);
+        let next = (timeline.get_visible_preview_height() + delta).clamp(120.0, ceiling);
         timeline.set_preview_pane_height(next);
         if let Err(error) =
             save_timeline_preview_settings(&adjust_preview_settings, None, Some(next))

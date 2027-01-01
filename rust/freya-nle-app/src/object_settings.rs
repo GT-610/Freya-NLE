@@ -567,7 +567,7 @@ fn placeholder_controls(effect: &EffectDocument) -> Vec<ObjectControl> {
     // `track0`. The value comes from `exoTracks`, which is what this object had the
     // control set to.
     let descriptions = script_param_descriptions(effect);
-    for group in ["exoTracks", "exoChecks"] {
+    for group in ["exoTracks", "exoChecks", "aup2Items"] {
         let Some(entries) = effect.params.get(group).and_then(Value::as_object) else {
             continue;
         };
@@ -1146,6 +1146,50 @@ mod placeholder_tests {
                 .iter()
                 .all(|row| row.kind == ObjectControlKind::Unsupported),
             "a placeholder must not look editable"
+        );
+    }
+
+    #[test]
+    fn aup2_placeholders_expose_their_preserved_items() {
+        let effect = EffectDocument {
+            id: "aviutl.exo.placeholder".to_owned(),
+            name: "クロマキー".to_owned(),
+            enabled: false,
+            params: serde_json::Map::from_iter([
+                ("exoDisplayName".to_owned(), json!("クロマキー")),
+                (
+                    "aup2Items".to_owned(),
+                    json!({
+                        "基準色": "",
+                        "境界補正": "1",
+                        "彩度範囲": "96"
+                    }),
+                ),
+                (
+                    "aup2Reason".to_owned(),
+                    json!("クロマキー: no Freya NLE effect mapping"),
+                ),
+            ]),
+            keyframes: None,
+            extra: BTreeMap::new(),
+        };
+        let controls = placeholder_controls(&effect);
+        let labels: Vec<&str> = controls.iter().map(|row| row.label.as_str()).collect();
+        assert!(labels.contains(&"クロマキー"));
+        assert!(labels.contains(&"基準色"));
+        assert!(labels.contains(&"境界補正"));
+        assert!(labels.contains(&"彩度範囲"));
+        let saturation = controls
+            .iter()
+            .find(|row| row.label == "彩度範囲")
+            .expect("AviUtl2 item row is present");
+        assert_eq!(saturation.value, json!("96"));
+        assert!(controls.iter().all(|row| row.disabled));
+        assert!(
+            controls
+                .iter()
+                .all(|row| row.kind == ObjectControlKind::Unsupported),
+            "preserved AviUtl2 items must stay read-only"
         );
     }
 
