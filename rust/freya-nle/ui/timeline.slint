@@ -39,12 +39,21 @@ export component TimelineWindow inherits Window {
     // the window's own preferred width back into its layout constraints.
     private property <length> workspace-width: 1280px;
     private property <length> workspace-height: 500px;
+    // Array properties do not emit `changed` for model row updates, so track
+    // the reactive length to notice a project/layer list shrinking.
+    private property <int> layer-count: root.layers.length;
     init => {
         root.workspace-width = root.width;
         root.workspace-height = root.height;
     }
-    changed width => { root.workspace-width = root.width; }
-    changed height => { root.workspace-height = root.height; }
+    changed width => {
+        root.workspace-width = root.width;
+        root.clamp-view-to-bounds();
+    }
+    changed height => {
+        root.workspace-height = root.height;
+        root.clamp-view-to-bounds();
+    }
     private property <bool> drag-active: false;
     private property <TimelineDragFeedback> drag-feedback;
     callback preview-clip-drag(string, int, float, float, bool) -> TimelineDragFeedback;
@@ -157,6 +166,12 @@ export component TimelineWindow inherits Window {
     in-out property <bool> file-drop-active: false;
     in-out property <length> viewport-x: 0px;
     in-out property <length> viewport-y: 0px;
+    // The offsets the timeline last accepted from the host or reported back.
+    // The ScrollView can clamp its viewport by itself when the window widens
+    // or the layer list shrinks; comparing against these notices that clamp
+    // while a programmatic restore that lands on its target stays silent.
+    private property <length> synced-viewport-x: 0px;
+    private property <length> synced-viewport-y: 0px;
     private property <bool> box-active: false;
     private property <bool> box-dragging: false;
     private property <int> box-start-frame: 0;
@@ -607,8 +622,66 @@ export component TimelineWindow inherits Window {
     // the active project. Programmatic restoration only sets the bound
     // properties and does not fire the ScrollView `scrolled` callback.
     function report-timeline-view() {
+        root.synced-viewport-x = root.viewport-x;
+        root.synced-viewport-y = root.viewport-y;
         root.timeline-view-changed(root.pixels-per-frame, root.viewport-x / 1px, root.viewport-y / 1px);
     }
+
+    // Keeps the displayed offsets inside the scrollable range after the
+    // window, timeline content or layer list changes size. The Flickable and
+    // ScrollView do not report every such bounds change as a user gesture, so
+    // remember the bounded offset here and keep the stored view in sync.
+    function clamp-view-to-bounds() {
+        let max-x = min(
+            0px,
+            timeline-scroll.visible-width - root.duration * root.pixels-per-frame * 1px
+        );
+        let max-y = min(
+            0px,
+            layer-scroll.visible-height - root.layers.length * root.timeline-track-height * 1px
+        );
+        let bounded-x = clamp(root.viewport-x, max-x, 0px);
+        let bounded-y = clamp(root.viewport-y, max-y, 0px);
+        if (bounded-x != root.viewport-x) {
+            root.viewport-x = bounded-x;
+        }
+        if (bounded-y != root.viewport-y) {
+            root.viewport-y = bounded-y;
+        }
+        if (root.viewport-x != root.synced-viewport-x || root.viewport-y != root.synced-viewport-y) {
+            root.report-timeline-view();
+        }
+    }
+
+    // Restores a project's remembered view without echoing it back as a user
+    // change. If the target lies outside the current bounds, clamp-view-to-
+    // bounds (or a ScrollView clamp) reports the bounded offset back.
+    public function restore-timeline-view(pixels-per-frame: float, viewport-x: float, viewport-y: float) {
+        root.synced-viewport-x = viewport-x * 1px;
+        root.synced-viewport-y = viewport-y * 1px;
+        root.pixels-per-frame = pixels-per-frame;
+        root.viewport-x = viewport-x * 1px;
+        root.viewport-y = viewport-y * 1px;
+    }
+
+    // A layout change (wider window, shorter layer list) can make the
+    // ScrollView clamp the viewport without a user gesture. The changed
+    // callbacks are queued on the next event-loop turn, after the sync that
+    // assigned the viewports has released the project model. A restored view
+    // that matches its target is silent; only a differing (clamped) offset is
+    // reported so the remembered view follows the displayed one.
+    changed viewport-x => {
+        if (root.viewport-x != root.synced-viewport-x) {
+            root.report-timeline-view();
+        }
+    }
+    changed viewport-y => {
+        if (root.viewport-y != root.synced-viewport-y) {
+            root.report-timeline-view();
+        }
+    }
+    changed duration => { root.clamp-view-to-bounds(); }
+    changed layer-count => { root.clamp-view-to-bounds(); }
 
     changed pixels-per-frame => {
         // Do not overwrite what the user is typing in the zoom field. Qt only
@@ -616,6 +689,7 @@ export component TimelineWindow inherits Window {
         if !zoom-field.has-focus {
             root.zoom-percent-text = round(root.scale-to-zoom-percent(root.pixels-per-frame));
         }
+        root.clamp-view-to-bounds();
     }
 
     function update-skimmer(frame: float, layer: int, ignore-snap: bool) {

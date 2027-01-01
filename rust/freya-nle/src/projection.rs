@@ -49,13 +49,12 @@ pub(super) fn sync_windows(main: &MainWindow, timeline: &TimelineWindow, model: 
         // Remembered zooms can predate a lowered zoom limit; restore the view
         // within the limits that are active now instead of reviving the old
         // scale and undoing the clamp applied when the settings changed.
-        timeline.set_pixels_per_frame(clamp_timeline_zoom_scale(
+        let scale = clamp_timeline_zoom_scale(
             view.pixels_per_frame,
             timeline.get_zoom_min(),
             timeline.get_zoom_max(),
-        ));
-        timeline.set_viewport_x(view.viewport_x);
-        timeline.set_viewport_y(view.viewport_y);
+        );
+        timeline.invoke_restore_timeline_view(scale, view.viewport_x, view.viewport_y);
     }
 
     let Some(workspace) = model.current_workspace() else {

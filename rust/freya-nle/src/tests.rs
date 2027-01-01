@@ -2663,3 +2663,125 @@ fn dragging_a_builtin_scrollbar_updates_the_remembered_timeline_view() {
         "the layer scrollbar position must be remembered: timeline {layer_scrolled_y}, model {remembered_y}"
     );
 }
+
+#[test]
+fn automatic_viewport_clamps_update_the_remembered_timeline_view() {
+    use slint::ComponentHandle;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let main = crate::MainWindow::new().expect("preview window");
+    let timeline = crate::TimelineWindow::new().expect("timeline window");
+    let model = Rc::new(RefCell::new(ApplicationModel::default()));
+    model
+        .borrow_mut()
+        .create_project(ProjectDefaults::default());
+    {
+        let model = model.clone();
+        timeline.on_timeline_view_changed(move |pixels, viewport_x, viewport_y| {
+            model
+                .borrow_mut()
+                .remember_timeline_view(pixels, viewport_x, viewport_y);
+        });
+    }
+    timeline.set_layers(slint::ModelRc::new(
+        slint::VecModel::<crate::LayerData>::default(),
+    ));
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(700, 600));
+    timeline.show().expect("show timeline");
+
+    // Pan far right in a narrow window; the offset fits the range.
+    model.borrow_mut().remember_timeline_view(1.0, -2000.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+    assert_eq!(timeline.get_viewport_x(), -2000.0);
+
+    // Widening the window shrinks the scroll range: the ScrollView silently
+    // clamps the offset. The project must record the bounded offset.
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(2000, 600));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    let clamped = timeline.get_viewport_x();
+    assert!(
+        clamped < -1500.0 && clamped > -2000.0,
+        "widening should clamp the old -2000 offset, got {clamped}"
+    );
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored");
+    assert!(
+        (remembered.viewport_x - clamped).abs() < 0.01,
+        "the clamped offset must reach the model: timeline {clamped}, model {}",
+        remembered.viewport_x
+    );
+
+    // Narrowing again must not resurrect the stale -2000 offset on the next
+    // selection/full sync.
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(700, 600));
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert!(
+        (timeline.get_viewport_x() - clamped).abs() < 0.01,
+        "full sync jumped to stale offset {} instead of {clamped}",
+        timeline.get_viewport_x()
+    );
+
+    // Shrinking the timeline content also makes a previously valid offset
+    // fall outside the new range; the bounded offset is remembered again.
+    model.borrow_mut().remember_timeline_view(1.0, -2000.0, 0.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_x(), -2000.0);
+    timeline.set_duration(1000);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    let shortened = timeline.get_viewport_x();
+    assert!(
+        shortened > -2000.0 && shortened < 0.0,
+        "shrinking the content should clamp the old offset, got {shortened}"
+    );
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored");
+    assert!(
+        (remembered.viewport_x - shortened).abs() < 0.01,
+        "the content-clamped offset must reach the model: timeline {shortened}, model {}",
+        remembered.viewport_x
+    );
+
+    // Vertical offset: with 128 layers the view can be scrolled down.
+    timeline
+        .window()
+        .set_size(slint::PhysicalSize::new(800, 600));
+    model.borrow_mut().remember_timeline_view(1.0, 0.0, -800.0);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_y(), -800.0);
+
+    // Shrinking the layer list makes the viewport shorter than the visible
+    // layer area, clamping the vertical offset to 0. That clamp must be
+    // remembered as well.
+    timeline.set_maximum_layers(10);
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+    let remembered = model
+        .borrow()
+        .current_timeline_view()
+        .expect("view is stored");
+    assert_eq!(
+        remembered.viewport_y, 0.0,
+        "the clamped vertical offset must reach the model"
+    );
+    crate::projection::sync_windows(&main, &timeline, &model.borrow());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+    assert_eq!(timeline.get_viewport_y(), 0.0);
+}
