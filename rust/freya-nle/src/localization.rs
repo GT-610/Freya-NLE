@@ -70,6 +70,78 @@ pub(super) fn localized_import_note(note: &str) -> String {
     localized_import_note_for(current_ui_language(), note)
 }
 
+/// Splits a display-name diagnostic at the `": "` that precedes a known
+/// message template. Effect names come straight from `_name` and may contain
+/// `": "` themselves, so the first separator is not necessarily the one
+/// before the diagnostic.
+fn split_display_diagnostic(note: &str) -> Option<(&str, &str)> {
+    note.match_indices(": ").find_map(|(index, separator)| {
+        let (display, message) = (&note[..index], &note[index + separator.len()..]);
+        is_known_display_diagnostic(message).then_some((display, message))
+    })
+}
+
+fn is_known_display_diagnostic(message: &str) -> bool {
+    if matches!(
+        message,
+        "built-in ExEdit effect; not translated yet, kept as a disabled placeholder"
+            | "built-in ExEdit object; not imported yet, its filters stay as disabled placeholders"
+            | "no Freya NLE equivalent, preserved as a disabled placeholder"
+            | "the GroupControl object has no usable layer range"
+            | "波紋数/波紋間隔/増幅減衰回数 settings are not translated yet, preserved as a disabled placeholder"
+    ) {
+        return true;
+    }
+    if message
+        .strip_prefix("needs the ExEdit script ")
+        .and_then(|rest| rest.strip_suffix(", preserved as a disabled placeholder"))
+        .is_some()
+    {
+        return true;
+    }
+    if message
+        .strip_suffix(", preserved as a disabled placeholder")
+        .and_then(|rest| rest.strip_prefix("ExEdit script "))
+        .is_some_and(|rest| script_budget_reason(rest, false).is_some())
+    {
+        return true;
+    }
+    message.strip_prefix("the ").is_some_and(|rest| {
+        rest.strip_suffix(" object is not available").is_some()
+            || rest.strip_suffix(" effect is not available").is_some()
+    })
+}
+
+/// Matches the importer's fixed script-budget reasons from the end of the
+/// message so script names containing spaces stay intact, and returns the
+/// localized reason. Japanese uses the attributive form before `ため`.
+fn script_budget_reason(rest: &str, zh: bool) -> Option<(&str, String)> {
+    if let Some(script) = rest.strip_suffix(" exceeds the aggregate script source budget") {
+        return Some((
+            script,
+            if zh {
+                "超出脚本源码总量上限".to_owned()
+            } else {
+                "スクリプト本文の合計上限を超えている".to_owned()
+            },
+        ));
+    }
+    let (script, limit) = rest
+        .strip_suffix("-byte script body limit")
+        .and_then(|prefix| prefix.rsplit_once(" exceeds the "))
+        .filter(|(_, limit)| {
+            !limit.is_empty() && limit.bytes().all(|byte| byte.is_ascii_digit())
+        })?;
+    Some((
+        script,
+        if zh {
+            format!("超出 {limit} 字节的脚本正文上限")
+        } else {
+            format!("スクリプト本文の上限 {limit} バイトを超えている")
+        },
+    ))
+}
+
 fn localized_import_note_for(language: UiLanguage, note: &str) -> String {
     let english = UiLanguage::English == language;
     if english {
@@ -192,7 +264,7 @@ fn localized_import_note_for(language: UiLanguage, note: &str) -> String {
             format!("文字装飾 {decoration} に対応する設定がありません")
         };
     }
-    if let Some((display, message)) = note.split_once(": ") {
+    if let Some((display, message)) = split_display_diagnostic(note) {
         if message == "built-in ExEdit effect; not translated yet, kept as a disabled placeholder" {
             return if zh {
                 format!("{display}：ExEdit 内置效果，尚未翻译，已保留为禁用占位项")
@@ -255,44 +327,13 @@ fn localized_import_note_for(language: UiLanguage, note: &str) -> String {
         if let Some(rest) = message
             .strip_suffix(", preserved as a disabled placeholder")
             .and_then(|rest| rest.strip_prefix("ExEdit script "))
+            && let Some((script, reason)) = script_budget_reason(rest, zh)
         {
-            // The script name is an arbitrary identifier and may contain
-            // spaces, so match the importer's fixed reason suffixes from the
-            // end instead of splitting at the first space.
-            let (script, reason) = if let Some(script) =
-                rest.strip_suffix(" exceeds the aggregate script source budget")
-            {
-                (
-                    script,
-                    if zh {
-                        "超出脚本源码总量上限".to_owned()
-                    } else {
-                        "スクリプト本文の合計上限を超えています".to_owned()
-                    },
-                )
-            } else if let Some((script, limit)) = rest
-                .strip_suffix("-byte script body limit")
-                .and_then(|prefix| prefix.rsplit_once(" exceeds the "))
-                .filter(|(_, limit)| {
-                    !limit.is_empty() && limit.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            {
-                (
-                    script,
-                    if zh {
-                        format!("超出 {limit} 字节的脚本正文上限")
-                    } else {
-                        format!("スクリプト本文の上限 {limit} バイトを超えています")
-                    },
-                )
-            } else {
-                return note.to_owned();
-            };
             return if zh {
                 format!("{display}：ExEdit 脚本 {script} {reason}，已保留为禁用占位项")
             } else {
                 format!(
-                    "{display}：ExEdit スクリプト {script} は {reason} ため、無効なプレースホルダーとして保持しました"
+                    "{display}：ExEdit スクリプト {script} は {reason}ため、無効なプレースホルダーとして保持しました"
                 )
             };
         }
@@ -651,7 +692,7 @@ mod tests {
         let ja = localized_import_note_for(UiLanguage::Japanese, budget);
         assert_eq!(
             ja,
-            "アニメーション効果：ExEdit スクリプト my effect は スクリプト本文の合計上限を超えています ため、無効なプレースホルダーとして保持しました"
+            "アニメーション効果：ExEdit スクリプト my effect は スクリプト本文の合計上限を超えているため、無効なプレースホルダーとして保持しました"
         );
 
         let body_limit = "filter: ExEdit script long script name exceeds the 65536-byte script body limit, preserved as a disabled placeholder";
@@ -662,7 +703,7 @@ mod tests {
         );
         let ja = localized_import_note_for(UiLanguage::Japanese, body_limit);
         assert!(ja.contains("ExEdit スクリプト long script name は"), "{ja}");
-        assert!(ja.contains("65536 バイトを超えています"), "{ja}");
+        assert!(ja.contains("65536 バイトを超えているため"), "{ja}");
 
         // An unrecognised reason is left alone rather than partly rewritten.
         let unknown = "filter: ExEdit script my effect failed for another reason, preserved as a disabled placeholder";
@@ -670,5 +711,32 @@ mod tests {
             localized_import_note_for(UiLanguage::SimplifiedChinese, unknown),
             unknown
         );
+    }
+
+    #[test]
+    fn display_names_with_colons_keep_known_diagnostics_translatable() {
+        for (display, note) in [
+            (
+                "custom effect",
+                "custom effect: needs the ExEdit script my_effect, preserved as a disabled placeholder",
+            ),
+            (
+                "custom: effect",
+                "custom: effect: needs the ExEdit script my_effect, preserved as a disabled placeholder",
+            ),
+        ] {
+            let zh = localized_import_note_for(UiLanguage::SimplifiedChinese, note);
+            assert_eq!(
+                zh,
+                format!("{display}：需要 ExEdit 脚本 my_effect，已保留为禁用占位项")
+            );
+            let ja = localized_import_note_for(UiLanguage::Japanese, note);
+            assert_eq!(
+                ja,
+                format!(
+                    "{display}：ExEdit スクリプト my_effect が必要なため、無効なプレースホルダーとして保持しました"
+                )
+            );
+        }
     }
 }
